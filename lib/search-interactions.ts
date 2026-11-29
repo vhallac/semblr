@@ -16,6 +16,15 @@ export const DEFAULT_CONTEXT_BUDGET_RATIO = 0.08;
 /** Hard cap on relevance-list entries regardless of budget (issue #106). */
 export const DEFAULT_MAX_RELEVANCE_ENTRIES = 20;
 
+/** RRF constant: rank r in a list contributes 1/(RRF_K + r). */
+export const RRF_K = 60;
+
+/** Default minSimilarity on the RRF scale: a round must rank roughly top-65
+ * in a list to pass (1/(RRF_K + rank) >= 0.008). On the RRF scale the maximum
+ * fused score is 2/(RRF_K+1) ≈ 0.033, so cosine-era defaults like 0.3 would
+ * filter everything out. */
+export const RRF_MIN_SIMILARITY = 0.008;
+
 export type SearchInteractionsMode = "similarity" | "text-match" | "hybrid" | "tool";
 
 export interface SearchInteractionsParams {
@@ -23,7 +32,6 @@ export interface SearchInteractionsParams {
 	minSimilarity?: number;
 	rounds?: string[];
 	mode?: SearchInteractionsMode;
-	alpha?: number;
 }
 
 export interface NormalizedSearchInteractionsParams {
@@ -31,7 +39,6 @@ export interface NormalizedSearchInteractionsParams {
 	threshold: number;
 	scopeRounds: string[] | null;
 	mode: SearchInteractionsMode;
-	alpha: number;
 }
 
 export interface SearchRoundScore {
@@ -50,12 +57,15 @@ export function normalizeSearchInteractionsParams(
 	const validModes: readonly SearchInteractionsMode[] = ["similarity", "text-match", "hybrid", "tool"];
 	return {
 		query: params.query || null,
-		threshold: params.minSimilarity ?? 0.25,
+		// Hybrid mode fuses with RRF, whose scores are two orders of magnitude
+		// smaller than cosine scores (max 2/(RRF_K+1) ≈ 0.033), so its default
+		// threshold is on the RRF scale; other modes keep the cosine-era default.
+		threshold:
+			params.minSimilarity ?? ((params.mode as SearchInteractionsMode) === "hybrid" ? RRF_MIN_SIMILARITY : 0.25),
 		scopeRounds: params.rounds ?? null,
 		mode: validModes.includes(params.mode as SearchInteractionsMode)
 			? (params.mode as SearchInteractionsMode)
 			: "similarity",
-		alpha: Math.max(0, Math.min(1, params.alpha ?? 0.7)),
 	};
 }
 
@@ -117,22 +127,49 @@ function collectSearchRoundScoresWithVector(
 	readRound: (filePath: string) => RoundData | null,
 	options: {
 		bm25Scores?: ReadonlyMap<string, number>;
-		semanticWeight?: number;
 	} = {},
 ): SearchRoundScore[] {
-	const semanticWeight =
-		options.bm25Scores && options.bm25Scores.size > 0 ? Math.max(0, Math.min(1, options.semanticWeight ?? 0.7)) : 1;
+	// Hybrid fusion is reciprocal-rank fusion (RRF): rank positions drive the
+	// score instead of a weighted linear blend of cosine and BM25 values (the
+	// hybridSemanticWeight / alpha knob is gone). A round's score is
+	// Σ 1/(RRF_K + rank) over the ranked lists it appears in — the semantic list
+	// (entries sorted by cosine; first occurrence per round = the round's best
+	// entry, as before) and the BM25 list (rounds with a positive score, best
+	// first). When BM25 supplies no positive score at all, raw semantic cosine
+	// is kept unchanged so scale-sensitive callers behave as before.
+	const bm25Scores = options.bm25Scores;
+	const hybrid = !!bm25Scores && [...bm25Scores.values()].some((v) => v > 0);
 	const scored = index
 		.map((entry) => {
 			const queryVector = queryVectorForEntry(entry);
 			if (!queryVector) return null;
 			const semanticScore = cosineSimilarity(queryVector, entry.vector);
-			const bm25Score = options.bm25Scores?.get(indexRoundFileFromPath(entry.filePath)) ?? 0;
-			const similarity = semanticWeight * semanticScore + (1 - semanticWeight) * bm25Score;
-			return { ...entry, similarity, semanticScore, bm25Score };
+			const bm25Score = bm25Scores?.get(indexRoundFileFromPath(entry.filePath)) ?? 0;
+			return { ...entry, similarity: semanticScore, semanticScore, bm25Score };
 		})
 		.filter((scoredEntry): scoredEntry is NonNullable<typeof scoredEntry> => scoredEntry !== null)
 		.sort((a, b) => b.similarity - a.similarity);
+
+	if (hybrid) {
+		const semRank = new Map<string, number>();
+		for (let i = 0; i < scored.length; i++) {
+			const roundFile = indexRoundFileFromPath(scored[i].filePath);
+			if (!semRank.has(roundFile)) semRank.set(roundFile, i + 1); // 1-based entry rank
+		}
+		const bm25Ranked = [...semRank.keys()]
+			.filter((roundFile) => (bm25Scores?.get(roundFile) ?? 0) > 0)
+			.sort((a, b) => (bm25Scores?.get(b) ?? 0) - (bm25Scores?.get(a) ?? 0));
+		const fusedScore = new Map<string, number>();
+		for (const [roundFile, sRank] of semRank) {
+			let score = 1 / (RRF_K + sRank);
+			const bIdx = bm25Ranked.indexOf(roundFile);
+			if (bIdx >= 0) score += 1 / (RRF_K + bIdx + 1);
+			fusedScore.set(roundFile, score);
+		}
+		for (const entry of scored) {
+			entry.similarity = fusedScore.get(indexRoundFileFromPath(entry.filePath)) ?? entry.similarity;
+		}
+	}
 
 	const roundScores = new Map<string, SearchRoundScore>();
 	for (const entry of scored) {
@@ -159,7 +196,6 @@ export function collectSearchRoundScores(
 	readRound: (filePath: string) => RoundData | null,
 	options: {
 		bm25Scores?: ReadonlyMap<string, number>;
-		semanticWeight?: number;
 	} = {},
 ): SearchRoundScore[] {
 	return collectSearchRoundScoresWithVector(index, () => queryVec, readRound, options);
@@ -172,7 +208,6 @@ export function collectMultiModelSearchRoundScores(
 	readRound: (filePath: string) => RoundData | null,
 	options: {
 		bm25Scores?: ReadonlyMap<string, number>;
-		semanticWeight?: number;
 	} = {},
 ): SearchRoundScore[] {
 	return collectSearchRoundScoresWithVector(

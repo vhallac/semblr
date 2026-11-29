@@ -829,10 +829,7 @@ export default function (pi: ExtensionAPI) {
 			// stays on the derived prompt text, un-cleaned — only the semantic query goes
 			// through buildPromptEmbeddingInput above.
 			const bm25Scores = normalizeBm25Scores(scoreBm25Query(loadSearchBm25Index(), userPrompt));
-			const scoredRounds = collectSearchRoundScores(index, queryVec, readRoundFile, {
-				bm25Scores,
-				semanticWeight: SEMBLR_CONFIG.hybridSemanticWeight,
-			});
+			const scoredRounds = collectSearchRoundScores(index, queryVec, readRoundFile, { bm25Scores });
 			const bestScore = scoredRounds.length > 0 ? scoredRounds[0].bestScore : 0;
 
 			// --- Dynamic budget ---
@@ -1388,7 +1385,7 @@ export default function (pi: ExtensionAPI) {
 			name: "search_interactions",
 			label: "Search Interactions",
 			description:
-				'Search all past user interactions for topics, questions, or discussions. Unlike the built-in search_memory (which searches within the current session), this searches across ALL sessions the user has ever had — every conversation round ever indexed. Use this when you need to find something from a past session, recall prior discussions, or reconnect with knowledge that was established a long time ago.\n\nYou can optionally scope the search to specific round files by passing the `rounds` parameter. This is useful when you want to drill down into a specific subset of rounds.\n\nBy default this searches by semantic similarity (mode: "similarity"). Use "text-match" for BM25 keyword search without an embedding call, "hybrid" to blend semantic and BM25 scores, or "tool" to search tool-use specifics via case-insensitive substring matching.',
+				'Search all past user interactions for topics, questions, or discussions. Unlike the built-in search_memory (which searches within the current session), this searches across ALL sessions the user has ever had — every conversation round ever indexed. Use this when you need to find something from a past session, recall prior discussions, or reconnect with knowledge that was established a long time ago.\n\nYou can optionally scope the search to specific round files by passing the `rounds` parameter. This is useful when you want to drill down into a specific subset of rounds.\n\nBy default this searches by semantic similarity (mode: "similarity"). Use "text-match" for BM25 keyword search without an embedding call, "hybrid" to fuse semantic and BM25 via reciprocal-rank fusion, or "tool" to search tool-use specifics via case-insensitive substring matching.',
 			promptSnippet: "Search past interactions for relevant context",
 			parameters: Type.Object({
 				query: Type.String({ description: "The search query — what you want to find in past conversations" }),
@@ -1414,19 +1411,13 @@ export default function (pi: ExtensionAPI) {
 						],
 						{
 							description:
-								'"similarity" (default) searches semantic vectors; "text-match" searches round text with BM25; "hybrid" blends both using hybridSemanticWeight; "tool" searches tool call names and argument text.',
+								'"similarity" (default) searches semantic vectors; "text-match" searches round text with BM25; "hybrid" fuses both lists with reciprocal-rank fusion (RRF); "tool" searches tool call names and argument text.',
 						},
 					),
 				),
-				alpha: Type.Optional(
-					Type.Number({
-						description:
-							"Blend weight for hybrid mode (0 = pure BM25, 1 = pure semantic, default 0.7). Ignored in all other modes.",
-					}),
-				),
 			}),
 			async execute(_toolCallId, params, _signal, _onUpdate, ctx2) {
-				const { query, threshold, scopeRounds, mode, alpha } = normalizeSearchInteractionsParams(
+				const { query, threshold, scopeRounds, mode } = normalizeSearchInteractionsParams(
 					params as SearchInteractionsParams,
 				);
 				if (!query) {
@@ -1554,10 +1545,7 @@ export default function (pi: ExtensionAPI) {
 					queryVectorsByModel,
 					SEMBLR_CONFIG.embeddingModel,
 					readRoundFile,
-					{
-						bm25Scores: mode === "hybrid" ? bm25Scores : undefined,
-						semanticWeight: alpha,
-					},
+					{ bm25Scores: mode === "hybrid" ? bm25Scores : undefined },
 				);
 				return renderSearchInteractionsToolResult(sorted, threshold, getRoundSize);
 			},

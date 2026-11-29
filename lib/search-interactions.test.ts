@@ -104,7 +104,11 @@ describe("normalizeSearchInteractionsParams", () => {
 		expect(result.threshold).toBe(0.25);
 		expect(result.scopeRounds).toBeNull();
 		expect(result.mode).toBe("similarity");
-		expect(result.alpha).toBe(0.7);
+	});
+
+	it("uses the RRF-scale default threshold in hybrid mode", () => {
+		const result = normalizeSearchInteractionsParams({ query: "test", mode: "hybrid" });
+		expect(result.threshold).toBe(0.008);
 	});
 
 	it("preserves all provided params", () => {
@@ -113,13 +117,11 @@ describe("normalizeSearchInteractionsParams", () => {
 			minSimilarity: 0.5,
 			rounds: ["abc.json", "def.json"],
 			mode: "tool",
-			alpha: 0.4,
 		});
 		expect(result.query).toBe("something");
 		expect(result.threshold).toBe(0.5);
 		expect(result.scopeRounds).toEqual(["abc.json", "def.json"]);
 		expect(result.mode).toBe("tool");
-		expect(result.alpha).toBe(0.4);
 	});
 
 	it("handles empty query", () => {
@@ -145,13 +147,6 @@ describe("normalizeSearchInteractionsParams", () => {
 	it.each(["text-match", "hybrid"] as const)("preserves the %s mode", (mode) => {
 		const result = normalizeSearchInteractionsParams({ query: "test", mode });
 		expect(result.mode).toBe(mode);
-	});
-
-	it.each([
-		[-0.5, 0],
-		[1.5, 1],
-	])("clamps alpha %s to %s", (alpha, expected) => {
-		expect(normalizeSearchInteractionsParams({ alpha }).alpha).toBe(expected);
 	});
 });
 
@@ -286,19 +281,21 @@ describe("collectSearchRoundScores", () => {
 					["rounds/semantic.json", 0],
 					["rounds/exact.json", 1],
 				]),
-				semanticWeight: 0.3,
 			},
 		);
 
 		expect(results.map((result) => result.fileName)).toEqual(["rounds/exact.json", "rounds/semantic.json"]);
 		expect(results[0].semanticScore).toBeLessThan(results[1].semanticScore ?? 0);
 		expect(results[0].bm25Score).toBe(1);
+		// RRF: exact.json is semantic rank 2 + BM25 rank 1; semantic.json is
+		// semantic rank 1 with no BM25 hit.
+		expect(results[0].bestScore).toBeCloseTo(1 / 62 + 1 / 61, 5);
+		expect(results[1].bestScore).toBeCloseTo(1 / 61, 5);
 	});
 
 	it("uses semantic scores unchanged when BM25 has no matches", () => {
 		const results = collectSearchRoundScores(index, [1, 0, 0], readRound, {
 			bm25Scores: new Map(),
-			semanticWeight: 0.3,
 		});
 
 		expect(results[0].bestScore).toBeCloseTo(1);
@@ -354,14 +351,15 @@ describe("collectMultiModelSearchRoundScores", () => {
 					["rounds/a.json", 1],
 					["rounds/b.json", 0],
 				]),
-				semanticWeight: 0.5,
 			},
 		);
 
 		expect(results.map((result) => result.fileName)).toEqual(["rounds/a.json", "rounds/b.json"]);
 		expect(results[0].semanticScore).toBe(1);
-		expect(results[0].bestScore).toBe(1);
-		expect(results[1].bestScore).toBe(0);
+		// RRF: a.json is rank 1 in both lists; b.json is semantic rank 3, absent
+		// from the BM25 list.
+		expect(results[0].bestScore).toBeCloseTo(2 / 61, 5);
+		expect(results[1].bestScore).toBeCloseTo(1 / 63, 5);
 	});
 
 	it("scores with surviving models and skips entries of failed models end to end", async () => {

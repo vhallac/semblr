@@ -4,7 +4,11 @@ import * as path from "node:path";
 import { DEFAULT_MAX_RECENCY_ENTRIES, DEFAULT_PROMPT_TRUNCATION } from "./context-format.ts";
 import { resolveHostId } from "./host-id.ts";
 import { DEFAULT_PROMPT_NOISE_CLEANUP } from "./round-capture.ts";
-import { DEFAULT_CONTEXT_BUDGET_RATIO, DEFAULT_MAX_RELEVANCE_ENTRIES } from "./search-interactions.ts";
+import {
+	DEFAULT_CONTEXT_BUDGET_RATIO,
+	DEFAULT_MAX_RELEVANCE_ENTRIES,
+	RRF_MIN_SIMILARITY,
+} from "./search-interactions.ts";
 
 export interface SemblrConfig {
 	agentDir: string;
@@ -24,7 +28,6 @@ export interface SemblrConfig {
 	embedTimeoutMs: number;
 	embedMaxRetries: number;
 	embedBackoffMs: number;
-	hybridSemanticWeight: number;
 	/** 0 disables the automatic context-size warning; set a positive token count to enable it. */
 	summaryThresholdExtra: number;
 	/** Chars kept from the head of each recency/relevance list prompt; non-positive disables truncation. */
@@ -93,11 +96,10 @@ const DEFAULTS = {
 	defaultEmbeddingApiUrl: "https://openrouter.ai/api/v1/embeddings",
 	embeddingMaxTokens: 8000,
 	groupThreshold: 0.77,
-	minSimilarity: 0.3,
+	minSimilarity: RRF_MIN_SIMILARITY,
 	embedTimeoutMs: 15_000,
 	embedMaxRetries: 3,
 	embedBackoffMs: 1000,
-	hybridSemanticWeight: 0.7,
 	summaryThresholdExtra: 0,
 	contextPromptHeadChars: DEFAULT_PROMPT_TRUNCATION.headChars,
 	contextPromptTailChars: DEFAULT_PROMPT_TRUNCATION.tailChars,
@@ -121,7 +123,6 @@ const ENV_KEYS = {
 	embedTimeoutMs: "SEMBLR_EMBED_TIMEOUT",
 	embedMaxRetries: "SEMBLR_EMBED_RETRIES",
 	embedBackoffMs: "SEMBLR_EMBED_BACKOFF",
-	hybridSemanticWeight: "SEMBLR_HYBRID_SEMANTIC_WEIGHT",
 	summaryThresholdExtra: "SEMBLR_SUMMARY_THRESHOLD_EXTRA",
 	contextPromptHeadChars: "SEMBLR_CONTEXT_PROMPT_HEAD_CHARS",
 	contextPromptTailChars: "SEMBLR_CONTEXT_PROMPT_TAIL_CHARS",
@@ -290,13 +291,6 @@ export function loadSemblrConfig(deps: SemblrConfigDeps = {}): SemblrConfig {
 		embedTimeoutMs: resolveNumber("embedTimeoutMs", DEFAULTS.embedTimeoutMs, env, mergedSettings, {}, warn),
 		embedMaxRetries: resolveNumber("embedMaxRetries", DEFAULTS.embedMaxRetries, env, mergedSettings, {}, warn),
 		embedBackoffMs: resolveNumber("embedBackoffMs", DEFAULTS.embedBackoffMs, env, mergedSettings, {}, warn),
-		hybridSemanticWeight: Math.max(
-			0,
-			Math.min(
-				1,
-				resolveNumber("hybridSemanticWeight", DEFAULTS.hybridSemanticWeight, env, mergedSettings, {}, warn),
-			),
-		),
 		summaryThresholdExtra: resolveNumber(
 			"summaryThresholdExtra",
 			DEFAULTS.summaryThresholdExtra,

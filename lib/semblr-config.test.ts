@@ -29,11 +29,10 @@ describe("loadSemblrConfig", () => {
 			indexPath: "/agent/semblr/rounds/index.csv",
 			hostId: os.hostname(),
 			groupThreshold: 0.77,
-			minSimilarity: 0.3,
+			minSimilarity: 0.008,
 			embedTimeoutMs: 15_000,
 			embedMaxRetries: 3,
 			embedBackoffMs: 1000,
-			hybridSemanticWeight: 0.7,
 			summaryThresholdExtra: 0,
 			contextPromptHeadChars: 260,
 			contextPromptTailChars: 140,
@@ -59,7 +58,6 @@ describe("loadSemblrConfig", () => {
 				SEMBLR_EMBEDDING_PROVIDER: "env-provider",
 				SEMBLR_EMBEDDING_MAX_TOKENS: "3000",
 				SEMBLR_EMBEDDING_API_URL: "https://embeddings.example/v1",
-				SEMBLR_HYBRID_SEMANTIC_WEIGHT: "0.4",
 				SEMBLR_CONTEXT_PROMPT_HEAD_CHARS: "600",
 				SEMBLR_CONTEXT_PROMPT_TAIL_CHARS: "300",
 				SEMBLR_CONTEXT_BUDGET_RATIO: "0.12",
@@ -75,7 +73,6 @@ describe("loadSemblrConfig", () => {
 		expect(config.embeddingProvider).toBe("env-provider");
 		expect(config.embeddingMaxTokens).toBe(3000);
 		expect(config.embeddingApiUrl).toBe("https://embeddings.example/v1");
-		expect(config.hybridSemanticWeight).toBe(0.4);
 		expect(config.contextPromptHeadChars).toBe(600);
 		expect(config.contextPromptTailChars).toBe(300);
 		expect(config.contextBudgetRatio).toBe(0.12);
@@ -195,11 +192,11 @@ describe("loadSemblrConfig", () => {
 		});
 
 		expect(config.embeddingMaxTokens).toBe(8000);
-		expect(config.minSimilarity).toBe(0.3);
+		expect(config.minSimilarity).toBe(0.008);
 		expect(config.summaryThresholdExtra).toBe(0);
 		expect(warnings).toEqual([
 			"Invalid numeric Semblr setting embeddingMaxTokens; using default 8000",
-			"Invalid numeric Semblr setting minSimilarity; using default 0.3",
+			"Invalid numeric Semblr setting minSimilarity; using default 0.008",
 		]);
 	});
 
