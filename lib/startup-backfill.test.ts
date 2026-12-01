@@ -90,8 +90,10 @@ describe("session_start handler wiring (R1.F1, issue #136)", () => {
 	// claim: issue-136-acceptance/acceptance/test_startup_handler_run2_surfaces_stranded_rounds_with_pinned_defer_message
 	// claim text: a startup after a crash-stranding run takes the skippedComplete
 	// early exit, still scans the round directory, and surfaces the stranded
-	// rounds with the pinned message (defer arm; the inline arm is realized by
-	// the crash-stranding-harness tests).
+	// rounds — the defer arm surfaces them with the pinned message here; the
+	// inline arm embeds exactly the pending file list through the real startup
+	// seam (crash-stranding-harness tests). The claim covers both branches
+	// (defer: this test; inline: crash-stranding-harness.test.ts).
 	it("startup handler run 2 surfaces stranded rounds with the pinned defer message (acceptance)", async () => {
 		const lines: object[] = [];
 		for (let i = 0; i < 11; i++) {

@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { forcingReproducibleSuffixes } from "./embed-round.ts";
 import { loadShardVectorIndex } from "./index-io.ts";
+import { ownShardPath } from "./index-shards.ts";
 import { appendIndexRowToShards } from "./index-storage.ts";
 import {
 	backfillMissingRounds,
@@ -12,6 +13,7 @@ import {
 	planStartupPendingScan,
 	startupEmbedStatusMessage,
 } from "./session-backfill.ts";
+import { runStartupInlineEmbed } from "./startup-backfill.ts";
 
 // Issue #136 acceptance condition: the two-run crash-stranding harness.
 //
@@ -29,6 +31,7 @@ import {
 // extension internals.
 
 const CURRENT_MODEL = "text-embedding-3-small";
+const HOST_ID = "crash-stranding-test";
 
 function writeSessionFile(dir: string, lines: object[], name = "session.jsonl"): string {
 	const file = path.join(dir, name);
@@ -76,6 +79,14 @@ describe("two-run crash-stranding harness (issue #136 acceptance)", () => {
 	});
 
 	it("run 2 surfaces rounds stranded by a run-1 crash after round writes before embedding (inline under cap)", async () => {
+		// claim: issue-136-acceptance/acceptance/test_startup_handler_run2_surfaces_stranded_rounds_with_pinned_defer_message
+		// claim text: a startup after a crash-stranding run takes the skippedComplete
+		// early exit, still scans the round directory, and surfaces the stranded
+		// rounds — this test realizes the INLINE arm: exactly the pending file
+		// list is embedded through the real extracted startup seam, every
+		// recovered round gains current-model index rows and its promptEmbedding
+		// marker, and the status reports the embedded count. The claim covers
+		// both branches (defer: startup-backfill.test.ts handler wiring test).
 		// ── Run 1: recover from the previous session, then crash ──
 		const sessionFile = writeSessionFile(tmp, [
 			userMsg("please explain the border provinces dispute in full", "u1"),
@@ -106,19 +117,25 @@ describe("two-run crash-stranding harness (issue #136 acceptance)", () => {
 		);
 		expect(embedPlan).toEqual({ mode: "inline", pendingCount: 1, pendingFiles: [stranded] });
 
-		// The inline pass embeds the pending files: rows land in the host's own
-		// shard and the marker is written — the live-parity write surface.
-		const result = await embedRecoveredRounds(embedPlan.pendingFiles, roundsDir, {
+		// The inline pass runs through the REAL extracted startup arm
+		// (runStartupInlineEmbed — R2.F1 seam), not a re-constructed call site:
+		// rows land in the host's own shard behind the per-run label guard and
+		// the marker is written tmp+rename — the live-parity write surface.
+		const result = await runStartupInlineEmbed({
+			pendingFiles: embedPlan.pendingFiles,
+			roundsDir,
+			ownShardEntries: loadShardVectorIndex(roundsDir, { shards: [ownShardPath(roundsDir, HOST_ID)] }),
+			fs,
+			appendToIndex: (label, vec, model) => appendIndexRowToShards(roundsDir, label, vec, {}, model),
+			embeddingModel: CURRENT_MODEL,
+			ui: { setStatus: () => undefined },
+			getApiKey: () => Promise.resolve("test-key"),
 			embed: (text) => Promise.resolve([text.length, 1]),
-			appendIndexRow: (label, vec) => appendIndexRowToShards(roundsDir, label, vec, {}, CURRENT_MODEL),
-			writeRoundEmbedding: (name, vec) => {
-				const p = path.join(roundsDir, name);
-				const existing = JSON.parse(fs.readFileSync(p, "utf-8"));
-				existing.promptEmbedding = vec;
-				fs.writeFileSync(p, JSON.stringify(existing, null, 2));
-			},
+			hasCurrentModelRows: buildCurrentModelRowPredicate(loadShardVectorIndex(roundsDir), CURRENT_MODEL, forcing),
+			embeddingResponseBytes: 64 * 1024,
+			promptNoiseOptions: { fenceMaxChars: 4, jsonMaxChars: 0, repeatMaxChars: 0 },
+			embeddingMaxTokens: 256,
 		});
-		expect(result).toEqual({ embedded: [stranded], errors: [] });
 		expect(result).toEqual({ embedded: [stranded], errors: [] });
 
 		// After the pass every recovered round has current-model rows (rows are

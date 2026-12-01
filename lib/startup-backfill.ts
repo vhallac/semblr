@@ -50,6 +50,96 @@ export interface StartupBackfillDeps {
 	previousSessionFile?: string;
 }
 
+/**
+ * Seam for the inline embed arm of the startup pending scan (R2.F1, PR !160
+ * review): the embedPlan.pendingFiles.length > 0 branch of
+ * runStartupBackfill, extracted verbatim so the crash-stranding harness
+ * drives the real startup code path instead of re-constructing the call
+ * site. Returns the embed result, or null when the pass did not run (no API
+ * key, or an error — the error status is set here).
+ */
+export interface StartupInlineEmbedDeps {
+	/** The scanned pending file list (embedPlan.pendingFiles). */
+	pendingFiles: string[];
+	roundsDir: string;
+	/** The host's own-shard rows, backing the per-run label guard snapshot. */
+	ownShardEntries: VectorIndexEntry[];
+	fs: Pick<typeof fs, "readFileSync" | "writeFileSync" | "renameSync">;
+	/** Live agent_end append surface — inline rows land in the host's own shard. */
+	appendToIndex: (filePath: string, vector: number[], model: string, embeddingInputHash?: string) => void;
+	embeddingModel: string;
+	ui: { setStatus(source: string, message: string): void };
+	getApiKey: () => Promise<string | null>;
+	embed: (text: string, apiKey: string) => Promise<number[]>;
+	/** Shared current-model rows predicate (issue #140 D1) — same instance as the scan. */
+	hasCurrentModelRows: (fileName: string) => boolean;
+	/** Live-parity response budget for recovered embeddings (EMBEDDING_RESPONSE_MAX_BYTES). */
+	embeddingResponseBytes: number;
+	promptNoiseOptions: PromptNoiseOptions;
+	embeddingMaxTokens: number;
+}
+
+export async function runStartupInlineEmbed(
+	deps: StartupInlineEmbedDeps,
+): Promise<{ embedded: string[]; errors: string[] } | null> {
+	const { fs, roundsDir, ui } = deps;
+	try {
+		const embedKey = await deps.getApiKey();
+		if (!embedKey) return null;
+		// Label guard backed by a single index load: the index is read
+		// once before embedding, kept as an in-memory Set, and updated on
+		// every append. Previously hasIndexRow re-read the full index
+		// file per recovered round (O(n × index size) — minutes of
+		// blocking startup work with a large index).
+		const indexedLabels = new Set(deps.ownShardEntries.map((entry) => entry.filePath));
+		const embedResult = await embedRecoveredRounds(
+			deps.pendingFiles,
+			roundsDir,
+			{
+				embed: (text) => deps.embed(text, embedKey),
+				appendIndexRow: (label, vec, hash) => {
+					deps.appendToIndex(label, vec, deps.embeddingModel, hash);
+					indexedLabels.add(label);
+				},
+				// F4+F6 (PR !131): prompt derivation, clipping, and row labels now
+				// come from the shared core, so recovered rows are in the same domain
+				// as agent_end by construction; only the config is passed here.
+				// F5 (PR !131): label-guard so a re-run after a crash between the
+				// appends and the embedding write does not duplicate index rows.
+				hasIndexRow: (label) => indexedLabels.has(label),
+				writeRoundEmbedding: (fileName, vec) => {
+					const p = `${roundsDir}/${fileName}`;
+					const existing = JSON.parse(fs.readFileSync(p, "utf-8"));
+					existing.promptEmbedding = vec;
+					fs.writeFileSync(p + ".tmp." + process.pid, JSON.stringify(existing, null, 2));
+					fs.renameSync(p + ".tmp." + process.pid, p);
+				},
+			},
+			// F3 (PR !131): live-parity response budget — recovered embeddings are
+			// clipped with the same configured budget as agent_end, not the default.
+			{
+				maxResponseBytes: deps.embeddingResponseBytes,
+				promptNoiseOptions: deps.promptNoiseOptions,
+				promptMaxTokens: deps.embeddingMaxTokens,
+				// Issue #140 (D1): reuse the same current-model rows predicate as
+				// planStartupPendingScan above, so a round counted non-pending is not
+				// re-embedded by this pass (rows authoritative, marker derived).
+				hasCurrentModelRows: deps.hasCurrentModelRows,
+			},
+		);
+		if (embedResult.embedded.length > 0) {
+			ui.setStatus("semblr", `\u{1f9e0} backfill: embedded ${embedResult.embedded.length} pending round(s)`);
+		}
+		for (const message of embedResult.errors) {
+			ui.setStatus("semblr", `\u{1f9e0} backfill embed error: ${message}`);
+		}
+		return embedResult;
+	} catch (err) {
+		ui.setStatus("semblr", `\u{1f9e0} backfill embed failed: ${(err as Error).message}`);
+		return null;
+	}
+}
+
 export interface StartupBackfillOutcome {
 	/**
 	 * Merged index entries captured by the pending scan, reusable for the
@@ -195,65 +285,25 @@ export async function runStartupBackfill(deps: StartupBackfillDeps): Promise<Sta
 			if (embedPlan.mode === "defer") {
 				ui.setStatus("semblr", startupEmbedStatusMessage(embedPlan));
 			} else if (embedPlan.pendingFiles.length > 0) {
-				try {
-					const embedKey = await deps.getApiKey();
-					if (embedKey) {
-						// Label guard backed by a single index load: the index is read
-						// once before embedding, kept as an in-memory Set, and updated on
-						// every append. Previously hasIndexRow re-read the full index
-						// file per recovered round (O(n × index size) — minutes of
-						// blocking startup work with a large index).
-						const indexedLabels = new Set(ownShardEntries.map((entry) => entry.filePath));
-						const embedResult = await embedRecoveredRounds(
-							embedPlan.pendingFiles,
-							roundsDir,
-							{
-								embed: (text) => deps.embed(text, embedKey),
-								appendIndexRow: (label, vec, hash) => {
-									deps.appendToIndex(label, vec, config.embeddingModel, hash);
-									indexedLabels.add(label);
-								},
-								// F4+F6 (PR !131): prompt derivation, clipping, and row labels now
-								// come from the shared core, so recovered rows are in the same domain
-								// as agent_end by construction; only the config is passed here.
-								// F5 (PR !131): label-guard so a re-run after a crash between the
-								// appends and the embedding write does not duplicate index rows.
-								hasIndexRow: (label) => indexedLabels.has(label),
-								writeRoundEmbedding: (fileName, vec) => {
-									const p = `${roundsDir}/${fileName}`;
-									const existing = JSON.parse(fs.readFileSync(p, "utf-8"));
-									existing.promptEmbedding = vec;
-									fs.writeFileSync(p + ".tmp." + process.pid, JSON.stringify(existing, null, 2));
-									fs.renameSync(p + ".tmp." + process.pid, p);
-								},
-							},
-							// F3 (PR !131): live-parity response budget — recovered embeddings are
-							// clipped with the same configured budget as agent_end, not the default.
-							{
-								maxResponseBytes: deps.embeddingResponseBytes,
-								promptNoiseOptions: deps.promptNoiseOptions,
-								promptMaxTokens: config.embeddingMaxTokens,
-								// Issue #140 (D1): reuse the same current-model rows predicate as
-								// planStartupPendingScan above, so a round counted non-pending is not
-								// re-embedded by this pass (rows authoritative, marker derived).
-								hasCurrentModelRows: pendingRowsPredicate,
-							},
-						);
-						// The inline pass may have appended index rows — the hoisted
-						// load is stale; the final status re-reads.
-						mergedIndexForStatus.value = null;
-						if (embedResult.embedded.length > 0) {
-							ui.setStatus(
-								"semblr",
-								`\u{1f9e0} backfill: embedded ${embedResult.embedded.length} pending round(s)`,
-							);
-						}
-						for (const message of embedResult.errors) {
-							ui.setStatus("semblr", `\u{1f9e0} backfill embed error: ${message}`);
-						}
-					}
-				} catch (err) {
-					ui.setStatus("semblr", `\u{1f9e0} backfill embed failed: ${(err as Error).message}`);
+				const embedResult = await runStartupInlineEmbed({
+					pendingFiles: embedPlan.pendingFiles,
+					roundsDir,
+					ownShardEntries,
+					fs,
+					appendToIndex: deps.appendToIndex,
+					embeddingModel: config.embeddingModel,
+					ui,
+					getApiKey: deps.getApiKey,
+					embed: deps.embed,
+					hasCurrentModelRows: pendingRowsPredicate,
+					embeddingResponseBytes: deps.embeddingResponseBytes,
+					promptNoiseOptions: deps.promptNoiseOptions,
+					embeddingMaxTokens: config.embeddingMaxTokens,
+				});
+				if (embedResult !== null) {
+					// The inline pass may have appended index rows — the hoisted
+					// load is stale; the final status re-reads.
+					mergedIndexForStatus.value = null;
 				}
 			}
 		}
