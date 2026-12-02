@@ -46,7 +46,8 @@ import {
 import { embedRound } from "../lib/embed-round.ts";
 import { embedText, getApiKey } from "../lib/embedding-client.ts";
 import { assignToGroup, formatGroupStats } from "../lib/grouping.ts";
-import { indexRoundFileFromPath } from "../lib/index-io.ts";
+import { indexRoundFileFromPath, loadShardVectorIndex } from "../lib/index-io.ts";
+import { ownShardPath } from "../lib/index-shards.ts";
 import {
 	appendIndexRowToShards,
 	buildSessionStartStatus,
@@ -1214,6 +1215,10 @@ export default function (pi: ExtensionAPI) {
 				loadBm25Index: loadSearchBm25Index,
 			}),
 			appendToIndex,
+			// R2.F2 (PR !160 review): the own shard is read lazily — only when the
+			// inline embed pass runs, never on nothing-pending or defer startups.
+			loadOwnShardEntries: () =>
+				loadShardVectorIndex(ROUNDS_DIR, { shards: [ownShardPath(ROUNDS_DIR, SEMBLR_CONFIG.hostId)] }),
 			ui: ctx.ui,
 			getSessionFile: () => ctx.sessionManager?.getSessionFile?.(),
 			getApiKey: () => getApiKey(ctx, { config: SEMBLR_CONFIG }),

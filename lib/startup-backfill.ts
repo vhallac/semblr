@@ -2,7 +2,6 @@ import type * as fs from "node:fs";
 import * as path from "node:path";
 import { FORCING_INDEX_SUFFIXES, forcingReproducibleSuffixes } from "./embed-round.ts";
 import { loadShardVectorIndex, type VectorIndexEntry } from "./index-io.ts";
-import { ownShardPath } from "./index-shards.ts";
 import type { PromptNoiseOptions } from "./round-capture.ts";
 import { readRoundJson } from "./round-io.ts";
 import { saveScanCutoff } from "./scan-register.ts";
@@ -42,6 +41,9 @@ export interface StartupBackfillDeps {
 	recoveryIndexDeps: IndexRecoveredRoundsDeps;
 	/** Live agent_end append surface — recovery rows land in the host's own shard. */
 	appendToIndex: (filePath: string, vector: number[], model: string, embeddingInputHash?: string) => void;
+	/** Own-shard loader (R2.F2): invoked only when the inline embed pass runs,
+	 * so nothing-pending and defer startups never read the own shard. */
+	loadOwnShardEntries: () => VectorIndexEntry[];
 	ui: { setStatus(source: string, message: string): void };
 	getSessionFile: () => string | undefined;
 	getApiKey: () => Promise<string | null>;
@@ -62,8 +64,10 @@ export interface StartupInlineEmbedDeps {
 	/** The scanned pending file list (embedPlan.pendingFiles). */
 	pendingFiles: string[];
 	roundsDir: string;
-	/** The host's own-shard rows, backing the per-run label guard snapshot. */
-	ownShardEntries: VectorIndexEntry[];
+	/** The host's own-shard rows, backing the per-run label guard snapshot.
+	 * R2.F2: injected and called only after the API-key gate passes, so a
+	 * non-embedding startup never reads the own shard. */
+	loadOwnShardEntries: () => VectorIndexEntry[];
 	fs: Pick<typeof fs, "readFileSync" | "writeFileSync" | "renameSync">;
 	/** Live agent_end append surface — inline rows land in the host's own shard. */
 	appendToIndex: (filePath: string, vector: number[], model: string, embeddingInputHash?: string) => void;
@@ -86,12 +90,16 @@ export async function runStartupInlineEmbed(
 	try {
 		const embedKey = await deps.getApiKey();
 		if (!embedKey) return null;
+		// R2.F2 (PR !160 review): the own shard is read only here — when the
+		// inline pass actually runs — never on nothing-pending or defer
+		// startups. The loader is injected so tests can count reads.
+		const ownShardEntries = deps.loadOwnShardEntries();
 		// Label guard backed by a single index load: the index is read
 		// once before embedding, kept as an in-memory Set, and updated on
 		// every append. Previously hasIndexRow re-read the full index
 		// file per recovered round (O(n × index size) — minutes of
 		// blocking startup work with a large index).
-		const indexedLabels = new Set(deps.ownShardEntries.map((entry) => entry.filePath));
+		const indexedLabels = new Set(ownShardEntries.map((entry) => entry.filePath));
 		const embedResult = await embedRecoveredRounds(
 			deps.pendingFiles,
 			roundsDir,
@@ -233,15 +241,6 @@ export async function runStartupBackfill(deps: StartupBackfillDeps): Promise<Sta
 			// model must not be re-embedded locally on every startup.
 			const indexEntries = loadShardVectorIndex(roundsDir);
 			mergedIndexForStatus.value = indexEntries;
-			// Issue #149 (D-006 scope): the live label guard consults only the
-			// host's own shard — the post-adoption write surface.
-			// Issue #154 (PR !151 R1.F4): the own-shard startup read must tolerate
-			// corrupt rows like merged reads do — skip with a warning instead of
-			// crashing startup; the sweep's strict reload catches corruption at
-			// write time.
-			const ownShardEntries = loadShardVectorIndex(roundsDir, {
-				shards: [ownShardPath(roundsDir, config.hostId)],
-			});
 			// F2 (PR !141 review): the pending count and the `just index` sweep must
 			// classify a recovered round alike. The sweep derives the *forcing*
 			// suffix set per round from the round file (a short prompt's `:prompt`
@@ -288,7 +287,9 @@ export async function runStartupBackfill(deps: StartupBackfillDeps): Promise<Sta
 				const embedResult = await runStartupInlineEmbed({
 					pendingFiles: embedPlan.pendingFiles,
 					roundsDir,
-					ownShardEntries,
+					// R2.F2 (PR !160 review): the own shard is read lazily — only when
+					// the inline pass runs (nothing-pending and defer startups skip it).
+					loadOwnShardEntries: deps.loadOwnShardEntries,
 					fs,
 					appendToIndex: deps.appendToIndex,
 					embeddingModel: config.embeddingModel,

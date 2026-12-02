@@ -121,10 +121,16 @@ describe("two-run crash-stranding harness (issue #136 acceptance)", () => {
 		// (runStartupInlineEmbed — R2.F1 seam), not a re-constructed call site:
 		// rows land in the host's own shard behind the per-run label guard and
 		// the marker is written tmp+rename — the live-parity write surface.
+		// R2.F2: the loader is injected and lazy — count that the inline pass
+		// reads the own shard exactly once.
+		let ownShardReads = 0;
 		const result = await runStartupInlineEmbed({
 			pendingFiles: embedPlan.pendingFiles,
 			roundsDir,
-			ownShardEntries: loadShardVectorIndex(roundsDir, { shards: [ownShardPath(roundsDir, HOST_ID)] }),
+			loadOwnShardEntries: () => {
+				ownShardReads++;
+				return loadShardVectorIndex(roundsDir, { shards: [ownShardPath(roundsDir, HOST_ID)] });
+			},
 			fs,
 			appendToIndex: (label, vec, model) => appendIndexRowToShards(roundsDir, label, vec, {}, model),
 			embeddingModel: CURRENT_MODEL,
@@ -137,6 +143,7 @@ describe("two-run crash-stranding harness (issue #136 acceptance)", () => {
 			embeddingMaxTokens: 256,
 		});
 		expect(result).toEqual({ embedded: [stranded], errors: [] });
+		expect(ownShardReads).toBe(1);
 
 		// After the pass every recovered round has current-model rows (rows are
 		// truth — issue #140 D1), and a third run would count zero pending.
