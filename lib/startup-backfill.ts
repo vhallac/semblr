@@ -114,6 +114,16 @@ export async function runStartupInlineEmbed(
 				// as agent_end by construction; only the config is passed here.
 				// F5 (PR !131): label-guard so a re-run after a crash between the
 				// appends and the embedding write does not duplicate index rows.
+				// R2.F3 (PR !160 review): indexedLabels is a per-run snapshot of the
+				// rows committed when this pass started. That is safe when embedding
+				// passes do not overlap — a later pass re-reads the rows an earlier
+				// pass committed, so staggered instances are fine — but two
+				// overlapping passes on the same host (two startup inline arms
+				// mid-embed, or `just index` running while an inline arm embeds) can
+				// both embed the same stranded round, leaving duplicate rows until a
+				// sweep re-upserts them. The inline pass can run for minutes (up to
+				// the defer threshold of network embeds), so start-time distance
+				// alone does not guarantee non-overlap.
 				hasIndexRow: (label) => indexedLabels.has(label),
 				writeRoundEmbedding: (fileName, vec) => {
 					const p = `${roundsDir}/${fileName}`;
