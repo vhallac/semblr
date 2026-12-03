@@ -79,7 +79,7 @@ describe("two-run crash-stranding harness (issue #136 acceptance)", () => {
 	});
 
 	it("run 2 surfaces rounds stranded by a run-1 crash after round writes before embedding (inline under cap)", async () => {
-		// claim: issue-136-acceptance/acceptance/test_startup_handler_run2_surfaces_stranded_rounds_with_pinned_defer_message
+		// claim: issue-136-acceptance/acceptance/test_run2_surfaces_stranded_rounds_inline_under_cap
 		// claim text: a startup after a crash-stranding run takes the skippedComplete
 		// early exit, still scans the round directory, and surfaces the stranded
 		// rounds — this test realizes the INLINE arm: exactly the pending file

@@ -72,10 +72,9 @@ async function runSessionStart(sessionFile: string, currentFile = sessionFile): 
 }
 
 describe("session_start handler wiring (R1.F1, issue #136)", () => {
-	// The issue-136-EXT-3a claim now sits on the no-own-shard-read unit test
-	// below (test_startup_no_own_shard_read_when_not_embedding_inline), which
-	// drives the real runStartupBackfill seam; this handler test keeps the
-	// wiring coverage for the same behavior at the session_start level.
+	// claim: issue-136-EXT-3a/EXT-3a/test_startup_handler_scan_finds_nothing_pending_startup_is_unchanged
+	// claim text: a startup whose pending scan finds nothing proceeds exactly
+	// as today — no pending-embedding message and no inline embed status.
 	it("startup handler scan finds nothing pending — startup is unchanged (EXT-3a)", async () => {
 		const sessionDir = path.join(agentDir, "sessions-empty");
 		fs.mkdirSync(sessionDir, { recursive: true });
@@ -153,10 +152,8 @@ describe("runStartupBackfill own-shard read cost (R2.F2, issue #136)", () => {
 		fs.rmSync(path.join(agentDir, "state"), { recursive: true, force: true });
 	});
 
-	// claim: issue-136-EXT-3a/EXT-3a/test_startup_no_own_shard_read_when_not_embedding_inline
-	// claim text: a startup that does not embed inline reads no own shard —
-	// nothing-pending or defer startups cost one merged shard-index read plus
-	// one readdirSync, and nothing else (amended cost clause, unit-006).
+	// A startup that does not embed inline reads no own shard — nothing-pending
+	// or defer startups.
 	it("no own-shard read when the startup does not embed inline (EXT-3a)", async () => {
 		// A closed previous session whose last round is already on disk with
 		// current-model rows → skippedComplete early exit, the scan runs, and
