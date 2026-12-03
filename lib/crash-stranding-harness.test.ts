@@ -148,6 +148,11 @@ describe("two-run crash-stranding harness (issue #136 acceptance)", () => {
 		// After the pass every recovered round has current-model rows (rows are
 		// truth — issue #140 D1), and a third run would count zero pending.
 		expect(hasCurrentModelRows(roundsDir, stranded, forcing)).toBe(true);
+		// R3.F1 (PR !160 review): the claim text's marker clause is asserted —
+		// the pass writes the round's promptEmbedding marker to disk.
+		const marker = JSON.parse(fs.readFileSync(path.join(roundsDir, stranded), "utf-8")).promptEmbedding;
+		expect(Array.isArray(marker)).toBe(true);
+		expect(marker).toHaveLength(2);
 		const after = planStartupPendingScan(
 			roundFileNames,
 			(fileName) => hasCurrentModelRows(roundsDir, fileName, forcing),

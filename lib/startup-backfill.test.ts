@@ -2,6 +2,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { loadShardVectorIndex } from "./index-io.ts";
+import { ownShardPath } from "./index-shards.ts";
 import { appendIndexRowToShards } from "./index-storage.ts";
 import { backfillMissingRounds } from "./session-backfill.ts";
 import { runStartupBackfill } from "./startup-backfill.ts";
@@ -30,6 +32,22 @@ function userMsg(text: string, id: string, timestamp = 1000) {
 
 function assistantMsg(text: string) {
 	return { type: "message", message: { role: "assistant", content: [{ type: "text", text }] } };
+}
+
+// R3.F1 (PR !160 review): the observable surface of a runStartup run — the
+// inline embed arm's production wiring must be assertable at the call site,
+// not just its own-shard read count.
+const HOST_ID = "r2f2-test";
+
+interface StartupProbe {
+	ownShardReads: number;
+	statuses: string[];
+	embedTexts: string[];
+	appendedLabels: string[];
+}
+
+function newProbe(): StartupProbe {
+	return { ownShardReads: 0, statuses: [], embedTexts: [], appendedLabels: [] };
 }
 
 beforeAll(async () => {
@@ -123,28 +141,37 @@ describe("session_start handler wiring (R1.F1, issue #136)", () => {
 
 describe("runStartupBackfill own-shard read cost (R2.F2, issue #136)", () => {
 	// Runs the real runStartupBackfill against the shared temp rounds dir with
-	// a counting own-shard loader injected, so the read count is observable.
-	async function runStartup(ownShardReads: { count: number }, sessionDir: string): Promise<void> {
+	// observable seams (R3.F1): recorded statuses and embed calls, a real
+	// capturing appendToIndex (rows land in the host's own shard, like the
+	// handler), and a counting own-shard loader reading the real own shard —
+	// the label guard's per-run snapshot sees the committed rows.
+	async function runStartup(probe: StartupProbe, sessionDir: string): Promise<void> {
 		await runStartupBackfill({
 			reason: "startup",
 			fs,
 			roundsDir,
 			semblrDir: path.join(agentDir, "state"),
-			config: { hostId: "r2f2-test", embeddingModel: "text-embedding-3-small", embeddingMaxTokens: 256 },
+			config: { hostId: HOST_ID, embeddingModel: "text-embedding-3-small", embeddingMaxTokens: 256 },
 			embeddingResponseBytes: 64 * 1024,
 			promptNoiseOptions: { fenceMaxChars: 4, jsonMaxChars: 0, repeatMaxChars: 0 },
 			recoveryIndexDeps: {} as never, // unused: recoveredFiles is empty on these paths
-			appendToIndex: () => undefined,
-			loadOwnShardEntries: () => {
-				ownShardReads.count++;
-				return [];
+			appendToIndex: (filePath, vector, model, embeddingInputHash) => {
+				probe.appendedLabels.push(filePath);
+				appendIndexRowToShards(roundsDir, filePath, vector, { hostname: HOST_ID }, model, embeddingInputHash);
 			},
-			ui: { setStatus: () => undefined },
+			loadOwnShardEntries: () => {
+				probe.ownShardReads++;
+				return loadShardVectorIndex(roundsDir, { shards: [ownShardPath(roundsDir, HOST_ID)] });
+			},
+			ui: { setStatus: (_source: string, message: string) => probe.statuses.push(message) },
 			// Like the handler: the current session file need not exist on disk;
 			// the dir scan finds the aged closed session in its directory.
 			getSessionFile: () => path.join(sessionDir, "current.jsonl"),
 			getApiKey: () => Promise.resolve("test-key"),
-			embed: (text) => Promise.resolve([text.length, 1]),
+			embed: (text) => {
+				probe.embedTexts.push(text);
+				return Promise.resolve([text.length, 1]);
+			},
 		});
 	}
 
@@ -171,13 +198,19 @@ describe("runStartupBackfill own-shard read cost (R2.F2, issue #136)", () => {
 		// Coverage needs both a current-model :prompt and :response row.
 		const recovered = run1.recoveredFiles[0];
 		if (!recovered) throw new Error("expected one recovered round");
-		appendIndexRowToShards(roundsDir, `${recovered}:prompt`, [1, 2], {}, "text-embedding-3-small");
-		appendIndexRowToShards(roundsDir, `${recovered}:response`, [3, 4], {}, "text-embedding-3-small");
+		appendIndexRowToShards(roundsDir, `${recovered}:prompt`, [1, 2], { hostname: HOST_ID }, "text-embedding-3-small");
+		appendIndexRowToShards(
+			roundsDir,
+			`${recovered}:response`,
+			[3, 4],
+			{ hostname: HOST_ID },
+			"text-embedding-3-small",
+		);
 		const old = new Date(Date.now() - 6 * 60 * 1000);
 		fs.utimesSync(sessionFile, old, old);
-		const ownShardReads = { count: 0 };
-		await runStartup(ownShardReads, sessionDir);
-		expect(ownShardReads.count).toBe(0);
+		const probe = newProbe();
+		await runStartup(probe, sessionDir);
+		expect(probe.ownShardReads).toBe(0);
 	});
 
 	it("one own-shard read when the inline embed pass runs", async () => {
@@ -187,15 +220,62 @@ describe("runStartupBackfill own-shard read cost (R2.F2, issue #136)", () => {
 		const sessionDir = path.join(agentDir, "sessions-inline");
 		fs.mkdirSync(sessionDir, { recursive: true });
 		const sessionFile = writeSessionFile(sessionDir, [
-			userMsg("a stranded single exchange", "u1"),
+			userMsg(
+				"please explain the full stranded border province dispute in enough detail that this prompt clearly survives the short prompt embedding drop",
+				"u1",
+			),
 			assistantMsg("a stranded single answer"),
 		]);
 		const run1 = backfillMissingRounds(sessionFile, roundsDir, undefined, { liveWindowMs: 0 });
 		expect(run1.recoveredFiles).toHaveLength(1);
+		const recovered = run1.recoveredFiles[0];
+		if (!recovered) throw new Error("expected one recovered round");
 		const old = new Date(Date.now() - 6 * 60 * 1000);
 		fs.utimesSync(sessionFile, old, old);
-		const ownShardReads = { count: 0 };
-		await runStartup(ownShardReads, sessionDir);
-		expect(ownShardReads.count).toBe(1);
+		const probe = newProbe();
+		await runStartup(probe, sessionDir);
+		expect(probe.ownShardReads).toBe(1);
+		// R3.F1 (PR !160 review): the production wiring's observable effect —
+		// the stranded round gains current-model `:prompt` and `:response` rows
+		// (real appends into the host's own shard), its promptEmbedding marker
+		// lands on disk, and the status reports the embedded count.
+		const rows = loadShardVectorIndex(roundsDir);
+		const currentLabels = new Set(
+			rows.filter((entry) => entry.model === "text-embedding-3-small").map((entry) => entry.filePath),
+		);
+		expect(currentLabels.has(`${recovered}:prompt`)).toBe(true);
+		expect(currentLabels.has(`${recovered}:response`)).toBe(true);
+		const marker = JSON.parse(fs.readFileSync(path.join(roundsDir, recovered), "utf-8")).promptEmbedding;
+		expect(Array.isArray(marker)).toBe(true);
+		expect(probe.statuses).toContainEqual("\u{1f9e0} backfill: embedded 1 pending round(s)");
+	});
+
+	it("label guard appends only the missing label's row (R3.F1)", async () => {
+		// A stranded round whose own shard already holds a row for exactly one
+		// label (`:prompt`, stale model — so the round is a retrieval gap the scan
+		// still counts pending). The inline pass embeds it, but the per-run label
+		// guard suppresses the already-indexed label: only the missing `:response`
+		// row is appended, and the embedding call count is exactly the long-prompt
+		// triple (prompt input, response, combined).
+		const sessionDir = path.join(agentDir, "sessions-label-guard");
+		fs.mkdirSync(sessionDir, { recursive: true });
+		const sessionFile = writeSessionFile(sessionDir, [
+			userMsg(
+				"please explain the full stranded border province dispute in enough detail that this prompt clearly survives the short prompt embedding drop",
+				"u1",
+			),
+			assistantMsg("a stranded answer with a pre-indexed prompt label"),
+		]);
+		const run1 = backfillMissingRounds(sessionFile, roundsDir, undefined, { liveWindowMs: 0 });
+		expect(run1.recoveredFiles).toHaveLength(1);
+		const recovered = run1.recoveredFiles[0];
+		if (!recovered) throw new Error("expected one recovered round");
+		appendIndexRowToShards(roundsDir, `${recovered}:prompt`, [1, 2], { hostname: HOST_ID }, "text-embedding-2");
+		const old = new Date(Date.now() - 6 * 60 * 1000);
+		fs.utimesSync(sessionFile, old, old);
+		const probe = newProbe();
+		await runStartup(probe, sessionDir);
+		expect(probe.appendedLabels).toEqual([`${recovered}:response`]);
+		expect(probe.embedTexts).toHaveLength(3);
 	});
 });
