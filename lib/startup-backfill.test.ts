@@ -90,9 +90,11 @@ async function runSessionStart(sessionFile: string, currentFile = sessionFile): 
 }
 
 describe("session_start handler wiring (R1.F1, issue #136)", () => {
-	// claim: issue-136-EXT-3a/EXT-3a/test_startup_handler_scan_finds_nothing_pending_startup_is_unchanged
-	// claim text: a startup whose pending scan finds nothing proceeds exactly
-	// as today — no pending-embedding message and no inline embed status.
+	// R5.F3 (PR !160 review): this handler test is unclaimed wiring coverage —
+	// it passes the only session as the current session, so the dir scan
+	// excludes it and the pending scan never runs here. The EXT-3a claim block
+	// lives on the runStartupBackfill nothing-pending test that does reach the
+	// scan ("no own-shard read when the startup does not embed inline").
 	it("startup handler scan finds nothing pending — startup is unchanged (EXT-3a)", async () => {
 		const sessionDir = path.join(agentDir, "sessions-empty");
 		fs.mkdirSync(sessionDir, { recursive: true });
@@ -102,7 +104,7 @@ describe("session_start handler wiring (R1.F1, issue #136)", () => {
 		]);
 		const statuses = await runSessionStart(sessionFile);
 		expect(statuses.some((m) => m.includes("pending embedding backfill"))).toBe(false);
-		expect(statuses.some((m) => m.includes("embedded") && m.includes("pending round"))).toBe(false);
+		expect(statuses.some((m) => m.includes("embedded") && m.includes("round"))).toBe(false);
 	});
 
 	// claim: issue-136-acceptance/acceptance/test_startup_handler_run2_surfaces_stranded_rounds_with_pinned_defer_message
@@ -179,6 +181,13 @@ describe("runStartupBackfill own-shard read cost (R2.F2, issue #136)", () => {
 		fs.rmSync(path.join(agentDir, "state"), { recursive: true, force: true });
 	});
 
+	// claim: issue-136-EXT-3a/EXT-3a/test_no_own_shard_read_when_the_startup_does_not_embed_inline_ext_3a
+	// claim text: a startup whose pending scan finds nothing proceeds exactly
+	// as today — no pending-embedding message, no inline embed status, and no
+	// backfill failure. This is the runStartupBackfill nothing-pending test
+	// that actually reaches the scan (the session_start handler wiring test
+	// passes the only session as current, so the dir scan excludes it and the
+	// scan never runs there).
 	// A startup that does not embed inline reads no own shard — nothing-pending
 	// or defer startups.
 	it("no own-shard read when the startup does not embed inline (EXT-3a)", async () => {
@@ -211,6 +220,12 @@ describe("runStartupBackfill own-shard read cost (R2.F2, issue #136)", () => {
 		const probe = newProbe();
 		await runStartup(probe, sessionDir);
 		expect(probe.ownShardReads).toBe(0);
+		// R5.F3: the nothing-pending scan path emits no statuses — no
+		// pending-embedding (defer) message, no inline embed status, and no
+		// swallowed backfill failure.
+		expect(probe.statuses.some((m) => m.includes("pending embedding backfill"))).toBe(false);
+		expect(probe.statuses.some((m) => m.includes("embedded") && m.includes("round"))).toBe(false);
+		expect(probe.statuses.some((m) => m.includes("backfill failed"))).toBe(false);
 	});
 
 	it("one own-shard read when the inline embed pass runs", async () => {
@@ -247,7 +262,7 @@ describe("runStartupBackfill own-shard read cost (R2.F2, issue #136)", () => {
 		expect(currentLabels.has(`${recovered}:response`)).toBe(true);
 		const marker = JSON.parse(fs.readFileSync(path.join(roundsDir, recovered), "utf-8")).promptEmbedding;
 		expect(Array.isArray(marker)).toBe(true);
-		expect(probe.statuses).toContainEqual("\u{1f9e0} backfill: embedded 1 pending round(s)");
+		expect(probe.statuses).toContainEqual("\u{1f9e0} backfill: embedded 1 recovered round(s)");
 	});
 
 	it("label guard appends only the missing label's row (R3.F1)", async () => {

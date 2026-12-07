@@ -146,7 +146,7 @@ export async function runStartupInlineEmbed(
 			},
 		);
 		if (embedResult.embedded.length > 0) {
-			ui.setStatus("semblr", `\u{1f9e0} backfill: embedded ${embedResult.embedded.length} pending round(s)`);
+			ui.setStatus("semblr", `\u{1f9e0} backfill: embedded ${embedResult.embedded.length} recovered round(s)`);
 		}
 		for (const message of embedResult.errors) {
 			ui.setStatus("semblr", `\u{1f9e0} backfill embed error: ${message}`);
