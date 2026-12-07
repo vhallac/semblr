@@ -110,11 +110,7 @@ describe("two-run crash-stranding harness (issue #136 acceptance)", () => {
 		// stranded round pending and — under the inline cap — queues it.
 		const forcing = forcingSuffixesFor(roundsDir);
 		const roundFileNames = fs.readdirSync(roundsDir).filter((fn) => fn.endsWith(".json") && !fn.startsWith("index"));
-		const embedPlan = planStartupPendingScan(
-			roundFileNames,
-			() => false,
-			(name) => JSON.parse(fs.readFileSync(path.join(roundsDir, name), "utf-8")),
-		);
+		const embedPlan = planStartupPendingScan(roundFileNames, () => false);
 		expect(embedPlan).toEqual({ mode: "inline", pendingCount: 1, pendingFiles: [stranded] });
 
 		// The inline pass runs through the REAL extracted startup arm
@@ -153,10 +149,8 @@ describe("two-run crash-stranding harness (issue #136 acceptance)", () => {
 		const marker = JSON.parse(fs.readFileSync(path.join(roundsDir, stranded), "utf-8")).promptEmbedding;
 		expect(Array.isArray(marker)).toBe(true);
 		expect(marker).toHaveLength(2);
-		const after = planStartupPendingScan(
-			roundFileNames,
-			(fileName) => hasCurrentModelRows(roundsDir, fileName, forcing),
-			(name) => JSON.parse(fs.readFileSync(path.join(roundsDir, name), "utf-8")),
+		const after = planStartupPendingScan(roundFileNames, (fileName) =>
+			hasCurrentModelRows(roundsDir, fileName, forcing),
 		);
 		expect(after).toEqual({ mode: "inline", pendingCount: 0, pendingFiles: [] });
 	});
@@ -181,11 +175,7 @@ describe("two-run crash-stranding harness (issue #136 acceptance)", () => {
 		expect(run2.skippedComplete).toBe(true);
 		const forcing = forcingSuffixesFor(roundsDir);
 		const roundFileNames = fs.readdirSync(roundsDir).filter((fn) => fn.endsWith(".json") && !fn.startsWith("index"));
-		const embedPlan = planStartupPendingScan(
-			roundFileNames,
-			() => false,
-			(name) => JSON.parse(fs.readFileSync(path.join(roundsDir, name), "utf-8")),
-		);
+		const embedPlan = planStartupPendingScan(roundFileNames, () => false);
 		expect(embedPlan.mode).toBe("defer");
 		expect(embedPlan.pendingCount).toBe(11);
 		expect(startupEmbedStatusMessage(embedPlan)).toBe("🧠 11 rounds pending embedding backfill — run just index");

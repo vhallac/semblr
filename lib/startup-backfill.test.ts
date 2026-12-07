@@ -266,12 +266,15 @@ describe("runStartupBackfill own-shard read cost (R2.F2, issue #136)", () => {
 	});
 
 	it("label guard appends only the missing label's row (R3.F1)", async () => {
-		// A stranded round whose own shard already holds a row for exactly one
-		// label (`:prompt`, stale model — so the round is a retrieval gap the scan
-		// still counts pending). The inline pass embeds it, but the per-run label
-		// guard suppresses the already-indexed label: only the missing `:response`
-		// row is appended, and the embedding call count is exactly the long-prompt
-		// triple (prompt input, response, combined).
+		// A stranded round whose own shard already holds a CURRENT-model row for
+		// exactly one label (`:prompt`), plus a STALE-model `:response` row: the
+		// stale `:response` is a forcing-row gap, so the scan counts the round
+		// pending. The inline pass embeds it, but the per-run label guard
+		// suppresses the already-indexed current-model label (decision 006
+		// same-label idempotence) — the stale row is NOT current-model, so it does
+		// not suppress. Only the missing `:response` row is appended, and the
+		// embedding call count is exactly the long-prompt triple (prompt input,
+		// response, combined).
 		const sessionDir = path.join(agentDir, "sessions-label-guard");
 		fs.mkdirSync(sessionDir, { recursive: true });
 		const sessionFile = writeSessionFile(sessionDir, [
@@ -285,12 +288,60 @@ describe("runStartupBackfill own-shard read cost (R2.F2, issue #136)", () => {
 		expect(run1.recoveredFiles).toHaveLength(1);
 		const recovered = run1.recoveredFiles[0];
 		if (!recovered) throw new Error("expected one recovered round");
-		appendIndexRowToShards(roundsDir, `${recovered}:prompt`, [1, 2], { hostname: HOST_ID }, "text-embedding-2");
+		appendIndexRowToShards(roundsDir, `${recovered}:prompt`, [1, 2], { hostname: HOST_ID }, "text-embedding-3-small");
+		appendIndexRowToShards(roundsDir, `${recovered}:response`, [3, 4], { hostname: HOST_ID }, "text-embedding-2");
 		const old = new Date(Date.now() - 6 * 60 * 1000);
 		fs.utimesSync(sessionFile, old, old);
 		const probe = newProbe();
 		await runStartup(probe, sessionDir);
 		expect(probe.appendedLabels).toEqual([`${recovered}:response`]);
 		expect(probe.embedTexts).toHaveLength(3);
+	});
+
+	it("inline pass converges a marker-present round with stale rows (R5.F1)", async () => {
+		// A round stranded by a model change: its own shard holds STALE-model
+		// rows and the file carries a surviving promptEmbedding marker. The
+		// rows-only scan counts it pending (rows missing for the current model —
+		// the marker is never read as a done-signal), and the inline pass embeds
+		// it: the model-aware label guard does NOT let the stale labels suppress
+		// the current-model rows, so both forcing rows land and the marker is
+		// rewritten.
+		const sessionDir = path.join(agentDir, "sessions-stale-rows");
+		fs.mkdirSync(sessionDir, { recursive: true });
+		const sessionFile = writeSessionFile(sessionDir, [
+			userMsg(
+				"please explain the full stale-model border province dispute in enough detail that this prompt clearly survives the short prompt embedding drop",
+				"u1",
+			),
+			assistantMsg("a stranded answer with stale rows and a surviving marker"),
+		]);
+		const run1 = backfillMissingRounds(sessionFile, roundsDir, undefined, { liveWindowMs: 0 });
+		expect(run1.recoveredFiles).toHaveLength(1);
+		const recovered = run1.recoveredFiles[0];
+		if (!recovered) throw new Error("expected one recovered round");
+		// Stale-model rows + a surviving marker: the crash left the marker from
+		// the old model's embed, the rows are old-model.
+		appendIndexRowToShards(roundsDir, `${recovered}:prompt`, [1, 2], { hostname: HOST_ID }, "text-embedding-2");
+		appendIndexRowToShards(roundsDir, `${recovered}:response`, [3, 4], { hostname: HOST_ID }, "text-embedding-2");
+		const roundPath = path.join(roundsDir, recovered);
+		const round = JSON.parse(fs.readFileSync(roundPath, "utf-8"));
+		round.promptEmbedding = [9, 9];
+		fs.writeFileSync(roundPath, JSON.stringify(round, null, 2));
+		const old = new Date(Date.now() - 6 * 60 * 1000);
+		fs.utimesSync(sessionFile, old, old);
+		const probe = newProbe();
+		await runStartup(probe, sessionDir);
+		// Both current-model forcing rows appended (stale labels did not
+		// suppress them), the marker rewritten, and the status reports the pass.
+		expect(probe.appendedLabels.sort()).toEqual([`${recovered}:prompt`, `${recovered}:response`].sort());
+		expect(probe.statuses).toContainEqual("\u{1f9e0} backfill: embedded 1 recovered round(s)");
+		const rows = loadShardVectorIndex(roundsDir);
+		const currentLabels = new Set(
+			rows.filter((entry) => entry.model === "text-embedding-3-small").map((entry) => entry.filePath),
+		);
+		expect(currentLabels.has(`${recovered}:prompt`)).toBe(true);
+		expect(currentLabels.has(`${recovered}:response`)).toBe(true);
+		const marker = JSON.parse(fs.readFileSync(roundPath, "utf-8")).promptEmbedding;
+		expect(Array.isArray(marker)).toBe(true);
 	});
 });

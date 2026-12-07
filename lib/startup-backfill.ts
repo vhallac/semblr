@@ -99,7 +99,18 @@ export async function runStartupInlineEmbed(
 		// every append. Previously hasIndexRow re-read the full index
 		// file per recovered round (O(n × index size) — minutes of
 		// blocking startup work with a large index).
-		const indexedLabels = new Set(ownShardEntries.map((entry) => entry.filePath));
+		// R5.F1 (PR !160 review): the snapshot is MODEL-AWARE. Only current-model
+		// labels (legacy model-less rows count as current, issue #62) are
+		// already-indexed: a stale-model label does NOT suppress the current-model
+		// row the scan says is missing (decision 010 rows-are-truth; the guard
+		// preserves decision 006 same-label idempotence within the current model).
+		// A stale row for a label stays on disk until the sweep replaces it —
+		// the own shard's rows, never a foreign shard's.
+		const indexedLabels = new Set(
+			ownShardEntries
+				.filter((entry) => entry.model === undefined || entry.model === deps.embeddingModel)
+				.map((entry) => entry.filePath),
+		);
 		const embedResult = await embedRecoveredRounds(
 			deps.pendingFiles,
 			roundsDir,
@@ -255,10 +266,11 @@ export async function runStartupBackfill(deps: StartupBackfillDeps): Promise<Sta
 			// classify a recovered round alike. The sweep derives the *forcing*
 			// suffix set per round from the round file (a short prompt's `:prompt`
 			// row is non-reproducible; `:summary` never forces a reindex).
-			// R1.F6 (PR !160 review): one parsed-round cache backs both the suffix
-			// derivation (via the coverage predicate) and the pending-scan reader,
-			// so a row-failing candidate is read once per startup — the scan
-			// callback receives the already-parsed round instead of re-reading it.
+			// R1.F6 (PR !160 review): one parsed-round cache backs the suffix
+			// derivation, so a row-failing candidate is read once per startup.
+			// R5.F1 (PR !160 review): the scan is rows-only, so the cache now
+			// backs the coverage predicate's suffix derivation alone — no
+			// marker-reader callback, and no per-round parse for row-less rounds.
 			const roundsByFile = new Map<string, Record<string, unknown> | null>();
 			const readRoundMemo = (fileName: string): Record<string, unknown> | null => {
 				if (roundsByFile.has(fileName)) return roundsByFile.get(fileName) ?? null;
@@ -286,11 +298,9 @@ export async function runStartupBackfill(deps: StartupBackfillDeps): Promise<Sta
 				config.embeddingModel,
 				forcingSuffixesFor,
 			);
-			const embedPlan = planStartupPendingScan(
-				roundFileNames,
-				pendingRowsPredicate,
-				(fileName) => readRoundMemo(fileName) as { promptEmbedding?: unknown } | null,
-			);
+			// R5.F1 (PR !160 review): rows-only scan — no marker reader; a round
+			// lacking current-model rows is pending regardless of its marker.
+			const embedPlan = planStartupPendingScan(roundFileNames, pendingRowsPredicate);
 			if (embedPlan.mode === "defer") {
 				ui.setStatus("semblr", startupEmbedStatusMessage(embedPlan));
 			} else if (embedPlan.pendingFiles.length > 0) {

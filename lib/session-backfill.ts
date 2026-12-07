@@ -739,18 +739,16 @@ export interface StartupPendingScanPlan extends StartupEmbedPlan {
  * Issue #136: decide how a later startup should handle rounds stranded by a
  * mid-embedding crash from an earlier run. A pure scan over the round
  * directory's file names: a round is pending when it is not covered by
- * current-model vector-index rows AND carries no `promptEmbedding` marker —
- * the count and the
- * `embedRecoveredRounds` pass cannot disagree (issue #140 D1, decision 010:
- * rows are truth; the marker is derived).
+ * current-model vector-index rows — the count and the `embedRecoveredRounds`
+ * pass cannot disagree (issue #140 D1, decision 010: rows are truth).
  *
- * `readRound` supplies the parsed round for candidates lacking current-model
- * rows: the scan checks only its `promptEmbedding` marker. R1.F6 (PR !160
- * review): the call site backs this reader with the same parsed-round cache
- * the coverage predicate's forcing-suffix derivation uses, so a row-failing
- * candidate is read once per startup rather than twice — once for suffix
- * derivation, once for the marker check. A missing/unreadable round is always
- * pending. Pure — no I/O beyond the injected predicate/reader.
+ * R5.F1 (PR !160 review): the scan is ROWS-ONLY. The `promptEmbedding`
+ * marker is never read as a done-signal, so a round whose marker survived a
+ * crash (marker present, rows missing or stale) is still pending — decision
+ * 010's "a marker present with rows missing is a real gap and is re-embedded"
+ * now holds for the startup scan itself. The scan reads no round file; the
+ * only round reads at the call site are the coverage predicate's
+ * forcing-suffix derivations. Pure — no I/O beyond the injected predicate.
  *
  * Must not change (decision 011): the defer threshold, the pinned defer
  * message, and the `just index` sweep are untouched — only the trigger
@@ -759,17 +757,13 @@ export interface StartupPendingScanPlan extends StartupEmbedPlan {
 export function planStartupPendingScan(
 	roundFileNames: readonly string[],
 	hasCurrentModelRows: (fileName: string) => boolean,
-	readRound: (fileName: string) => { promptEmbedding?: unknown } | null,
 ): StartupPendingScanPlan {
 	let pendingCount = 0;
 	const pendingFiles: string[] = [];
 	for (const fileName of roundFileNames) {
 		if (hasCurrentModelRows(fileName)) continue;
-		const round = readRound(fileName);
-		if (!round?.promptEmbedding) {
-			pendingCount++;
-			pendingFiles.push(fileName);
-		}
+		pendingCount++;
+		pendingFiles.push(fileName);
 	}
 	return {
 		mode: pendingCount > STARTUP_EMBED_INLINE_MAX ? "defer" : "inline",
@@ -794,15 +788,16 @@ export async function embedRecoveredRounds(
 	for (const fileName of fileNames) {
 		try {
 			// Issue #140 (D1): a round covered by current-model index rows is not
-			// re-embedded, even when its promptEmbedding marker is missing — the
-			// same predicate the start-up count uses (planStartupPendingScan), so the
-			// count and the pass cannot disagree. A row written without a marker
-			// (e.g. a crash between appends and the marker write) must not spend an
-			// embedding call. Omitted by callers with no index loaded, preserving
-			// marker-only behaviour.
+			// re-embedded — the same predicate the start-up count uses
+			// (planStartupPendingScan), so the count and the pass cannot disagree.
+			// A row written without a marker (e.g. a crash between appends and the
+			// marker write) must not spend an embedding call. Omitted by callers
+			// with no index loaded.
 			if (opts.hasCurrentModelRows?.(fileName)) continue;
+			// R5.F1 (PR !160 review): no marker gate. The promptEmbedding marker is
+			// derived state, never a done-signal (decision 010) — a marker present
+			// with rows missing or stale is a real retrieval gap and IS embedded.
 			const round = JSON.parse(fs.readFileSync(path.join(roundsDir, fileName), "utf-8")) as RoundData;
-			if (round.promptEmbedding) continue;
 			await embedRound(
 				{
 					fileName,

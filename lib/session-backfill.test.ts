@@ -386,7 +386,7 @@ describe("session-backfill", () => {
 			expect(written.promptEmbedding).not.toEqual(responseRowVec);
 		});
 
-		it("skips rounds that already have a promptEmbedding, and reports per-round errors", async () => {
+		it("skips a rows-covered round with no marker and reports per-round errors", async () => {
 			const sessionFile = writeSessionFile(tmp, [userMsg("q"), assistantMsg("a")]);
 			const roundsDir = path.join(tmp, "rounds");
 			const outcome = backfillMissingRounds(sessionFile, roundsDir, undefined, { liveWindowMs: 0 });
@@ -403,11 +403,26 @@ describe("session-backfill", () => {
 				},
 			});
 			expect(first.embedded).toEqual([fileName]);
-			const second = await embedRecoveredRounds(outcome.recoveredFiles, roundsDir, {
-				embed: () => Promise.resolve([1]),
-				appendIndexRow: () => {},
-				writeRoundEmbedding: () => {},
-			});
+			// The rows-only predicate (R5.F1): the second pass skips the round
+			// because its rows were appended by the first pass — never because of
+			// the promptEmbedding marker, which is derived state (decision 010).
+			const second = await embedRecoveredRounds(
+				outcome.recoveredFiles,
+				roundsDir,
+				{
+					embed: () => Promise.resolve([1]),
+					appendIndexRow: () => {},
+					writeRoundEmbedding: () => {},
+				},
+				{
+					hasCurrentModelRows: buildCurrentModelRowPredicate(
+						first.embedded.flatMap((name) => [
+							{ vector: [0.1], filePath: `${name}:prompt`, model: "text-embedding-3-small" },
+						]),
+						"text-embedding-3-small",
+					),
+				},
+			);
 			expect(second.embedded).toEqual([]);
 		});
 
@@ -430,9 +445,7 @@ describe("session-backfill", () => {
 				[{ vector: [0.1], filePath: `${fileName}:prompt`, model: "text-embedding-3-small" }],
 				"text-embedding-3-small",
 			);
-			const plan = planStartupPendingScan(outcome.recoveredFiles, hasCurrentModelRows, (name) =>
-				JSON.parse(fs.readFileSync(path.join(roundsDir, name), "utf-8")),
-			);
+			const plan = planStartupPendingScan(outcome.recoveredFiles, hasCurrentModelRows);
 			expect(plan).toEqual({ mode: "inline", pendingCount: 0, pendingFiles: [] });
 			const embedCalls: string[] = [];
 			const result = await embedRecoveredRounds(
@@ -452,6 +465,40 @@ describe("session-backfill", () => {
 			// and no error is reported for the skipped round.
 			expect(embedCalls).toEqual([]);
 			expect(result).toEqual({ embedded: [], errors: [] });
+		});
+
+		// R5.F1 (PR !160 review): the marker is never a done-signal. A marker
+		// present with rows missing is a real retrieval gap (decision 010) and IS
+		// embedded — count and pass agree because the scan is rows-only too.
+		it("embeds a marker-present round when its rows are missing (R5.F1)", async () => {
+			const sessionFile = writeSessionFile(tmp, [
+				userMsg(
+					"a long enough prompt that certainly survives the short-prompt drop with comfortably more than twenty words in total right here so the prompt row is reproduced",
+					"u-r5f1",
+				),
+				assistantMsg("a-r5f1"),
+			]);
+			const roundsDir = path.join(tmp, "rounds");
+			const outcome = backfillMissingRounds(sessionFile, roundsDir, undefined, { liveWindowMs: 0 });
+			const fileName = outcome.recoveredFiles[0];
+			// Plant the marker: a crash AFTER the marker write but with the rows
+			// gone (or a path that writes the marker without rows).
+			const p = path.join(roundsDir, fileName);
+			const existing = JSON.parse(fs.readFileSync(p, "utf-8"));
+			existing.promptEmbedding = [9, 9];
+			fs.writeFileSync(p, JSON.stringify(existing, null, 2));
+			// The scan (rows-only) counts the round pending...
+			const plan = planStartupPendingScan(outcome.recoveredFiles, () => false);
+			expect(plan).toEqual({ mode: "inline", pendingCount: 1, pendingFiles: [fileName] });
+			// ...and the pass embeds it despite the surviving marker.
+			const rows: string[] = [];
+			const result = await embedRecoveredRounds(outcome.recoveredFiles, roundsDir, {
+				embed: (text) => Promise.resolve([text.length, 1]),
+				appendIndexRow: (label) => rows.push(label),
+				writeRoundEmbedding: () => {},
+			});
+			expect(result).toEqual({ embedded: [fileName], errors: [] });
+			expect(rows).toEqual([`${fileName}:prompt`, `${fileName}:response`]);
 		});
 
 		// The rows predicate must not override the marker-based skip's intent: a
@@ -633,17 +680,24 @@ describe("session-backfill", () => {
 				{ liveWindowMs: 0 },
 			);
 			const fileName = outcome.recoveredFiles[0];
-			// pre-embed the round so it is skipped on this pass
-			const pre = path.join(roundsDir, fileName);
-			const preRound = JSON.parse(fs.readFileSync(pre, "utf-8"));
-			preRound.promptEmbedding = [1];
-			fs.writeFileSync(pre, JSON.stringify(preRound, null, 2));
-			const failing = await embedRecoveredRounds([fileName, "missing-round.json"], roundsDir, {
-				embed: () => Promise.resolve([1]),
-				appendIndexRow: () => {},
-				writeRoundEmbedding: () => {},
-			});
-			// already-embedded round is skipped, missing round is reported
+			// The round is rows-covered (R5.F1: the marker is never the skip
+			// reason — the rows predicate is, exactly as the startup call site
+			// supplies it).
+			const hasCurrentModelRows = buildCurrentModelRowPredicate(
+				[{ vector: [0.1], filePath: `${fileName}:prompt`, model: "text-embedding-3-small" }],
+				"text-embedding-3-small",
+			);
+			const failing = await embedRecoveredRounds(
+				[fileName, "missing-round.json"],
+				roundsDir,
+				{
+					embed: () => Promise.resolve([1]),
+					appendIndexRow: () => {},
+					writeRoundEmbedding: () => {},
+				},
+				{ hasCurrentModelRows },
+			);
+			// rows-covered round is skipped, missing round is reported
 			expect(failing.embedded).toEqual([]);
 			expect(failing.errors).toHaveLength(1);
 			expect(failing.errors[0]).toContain("missing-round.json");
@@ -746,22 +800,24 @@ describe("planStartupPendingScan (issue #133 cases moved)", () => {
 			[{ vector: [0.1], filePath: "stale-model.json:prompt", model: "text-embedding-ada-002" }],
 			"text-embedding-3-small",
 		);
-		const plan = planStartupPendingScan(["stale-model.json"], hasRows, () => ({}));
+		const plan = planStartupPendingScan(["stale-model.json"], hasRows);
 		expect(plan).toEqual({ mode: "inline", pendingCount: 1, pendingFiles: ["stale-model.json"] });
 	});
 
-	it("treats a legacy model-less row as current so a marked round stays non-pending (issue #62)", () => {
+	it("treats a legacy model-less row as current even on a marked round (issue #62)", () => {
 		const hasRows = buildCurrentModelRowPredicate(
 			[{ vector: [0.1], filePath: "legacy.json:prompt" }],
 			"text-embedding-3-small",
 		);
-		const plan = planStartupPendingScan(["legacy.json"], hasRows, () => ({ promptEmbedding: [0.1] }));
+		// The scan is rows-only (R5.F1): the marker never reads the verdict — the
+		// legacy model-less row counts as current, so the round stays non-pending.
+		const plan = planStartupPendingScan(["legacy.json"], hasRows);
 		expect(plan).toEqual({ mode: "inline", pendingCount: 0, pendingFiles: [] });
 	});
 
 	it("still counts a missing round file as pending even when a rows predicate is supplied", () => {
 		const hasRows = buildCurrentModelRowPredicate([{ vector: [0.1], filePath: "a.json:prompt", model: "m" }], "m");
-		const plan = planStartupPendingScan(["a.json", "missing.json"], hasRows, () => null);
+		const plan = planStartupPendingScan(["a.json", "missing.json"], hasRows);
 		expect(plan).toEqual({ mode: "inline", pendingCount: 1, pendingFiles: ["missing.json"] });
 	});
 
@@ -776,7 +832,7 @@ describe("planStartupPendingScan (issue #133 cases moved)", () => {
 			"text-embedding-3-small",
 		);
 		expect(hasRows("mixed.json")).toBe(false);
-		const plan = planStartupPendingScan(["mixed.json"], hasRows, () => ({}));
+		const plan = planStartupPendingScan(["mixed.json"], hasRows);
 		expect(plan).toEqual({ mode: "inline", pendingCount: 1, pendingFiles: ["mixed.json"] });
 	});
 });
@@ -791,15 +847,14 @@ describe("planStartupPendingScan (issue #133 cases moved)", () => {
 describe("planStartupPendingScan (issue #136)", () => {
 	const unmarked = (n: number): string[] => Array.from({ length: n }, (_, i) => `p${i}.json`);
 	const noRows = () => false;
-	const unreadable = () => null;
 
 	it("keeps the scan inline when the pending count is exactly at the cap (boundary: 10)", () => {
-		const plan = planStartupPendingScan(unmarked(10), noRows, unreadable);
+		const plan = planStartupPendingScan(unmarked(10), noRows);
 		expect(plan).toEqual({ mode: "inline", pendingCount: 10, pendingFiles: unmarked(10) });
 	});
 
 	it("defers with the pending count when just above the cap (boundary: 11)", () => {
-		const plan = planStartupPendingScan(unmarked(11), noRows, unreadable);
+		const plan = planStartupPendingScan(unmarked(11), noRows);
 		// Feeds the pinned message: `🧠 11 rounds pending embedding backfill — run just index`
 		expect(plan).toEqual({ mode: "defer", pendingCount: 11, pendingFiles: unmarked(11) });
 		expect(startupEmbedStatusMessage(plan)).toBe("🧠 11 rounds pending embedding backfill — run just index");
@@ -816,31 +871,37 @@ describe("planStartupPendingScan (issue #136)", () => {
 			[{ vector: [0.1], filePath: "rows-only.json:prompt", model: "text-embedding-3-small" }],
 			"text-embedding-3-small",
 		);
-		const plan = planStartupPendingScan(["rows-only.json"], hasRows, () => ({}));
+		const plan = planStartupPendingScan(["rows-only.json"], hasRows);
 		expect(plan).toEqual({ mode: "inline", pendingCount: 0, pendingFiles: [] });
 	});
 
-	it("treats an unreadable round file as pending and lists it for the embed pass", () => {
-		const plan = planStartupPendingScan(["missing.json"], noRows, unreadable);
-		expect(plan).toEqual({ mode: "inline", pendingCount: 1, pendingFiles: ["missing.json"] });
+	// R5.F1 (PR !160 review): the scan is rows-only — the marker is never read
+	// as a done-signal. A marker present with rows missing is a real gap
+	// (decision 010) and counts pending like any uncovered round.
+	it("counts a marker-present round with rows missing as pending (R5.F1)", () => {
+		const plan = planStartupPendingScan(["marked-no-rows.json"], noRows);
+		expect(plan).toEqual({ mode: "inline", pendingCount: 1, pendingFiles: ["marked-no-rows.json"] });
 	});
 
-	// R1.F4+F5: the fixture includes a round covered by a current-model row;
-	// it is classified covered and never read.
-	it("reads only uncovered candidates — a rows-covered round is skipped without a read", () => {
-		const reads: string[] = [];
-		const files = new Map<string, { promptEmbedding?: unknown } | null>([
-			["marked.json", { promptEmbedding: [0.1] }],
-			["bare.json", {}],
-		]);
-		const hasRows = (f: string) => f === "covered.json";
-		const plan = planStartupPendingScan(["marked.json", "bare.json", "covered.json"], hasRows, (f) => {
-			reads.push(f);
-			return files.get(f) ?? null;
-		});
-		expect(plan).toEqual({ mode: "inline", pendingCount: 1, pendingFiles: ["bare.json"] });
-		// Only candidates lacking rows are read — no parse for covered rounds.
-		expect(reads).toEqual(["marked.json", "bare.json"]);
+	// A marker present with STALE-model rows is likewise pending — the
+	// stale-model case above (issue #133 moved) already pins the predicate
+	// verdict; this pins that no marker read can rescue it.
+	it("counts a marker-present round with stale-model rows as pending (R5.F1)", () => {
+		const hasRows = buildCurrentModelRowPredicate(
+			[{ vector: [0.1], filePath: "stale-marked.json:prompt", model: "text-embedding-ada-002" }],
+			"text-embedding-3-small",
+		);
+		expect(hasRows("stale-marked.json")).toBe(false);
+		const plan = planStartupPendingScan(["stale-marked.json"], hasRows);
+		expect(plan).toEqual({ mode: "inline", pendingCount: 1, pendingFiles: ["stale-marked.json"] });
+	});
+
+	it("treats an unreadable round file as pending and lists it for the embed pass", () => {
+		// The rows-only scan needs no round content: a missing file has no rows,
+		// so it is pending and listed for the embed pass (which reports the read
+		// error per round).
+		const plan = planStartupPendingScan(["missing.json"], noRows);
+		expect(plan).toEqual({ mode: "inline", pendingCount: 1, pendingFiles: ["missing.json"] });
 	});
 });
 
