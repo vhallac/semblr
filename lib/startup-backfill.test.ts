@@ -2,10 +2,14 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { loadOrRebuildBm25Index, ownBm25IndexPath } from "./bm25-index.ts";
+import { createRoundFilePath } from "./hash.ts";
 import { loadShardVectorIndex } from "./index-io.ts";
 import { ownShardPath } from "./index-shards.ts";
 import { appendIndexRowToShards } from "./index-storage.ts";
-import { backfillMissingRounds } from "./session-backfill.ts";
+import { createRecoveryIndexDeps } from "./recovery-index-deps.ts";
+import { loadToolIndex, ownToolIndexPath } from "./search-tools.ts";
+import { backfillMissingRounds, type IndexRecoveredRoundsDeps } from "./session-backfill.ts";
 import { runStartupBackfill } from "./startup-backfill.ts";
 
 // R1.F1 (PR !160 review): the session_start handler's startup backfill block
@@ -147,7 +151,15 @@ describe("runStartupBackfill own-shard read cost (R2.F2, issue #136)", () => {
 	// capturing appendToIndex (rows land in the host's own shard, like the
 	// handler), and a counting own-shard loader reading the real own shard —
 	// the label guard's per-run snapshot sees the committed rows.
-	async function runStartup(probe: StartupProbe, sessionDir: string): Promise<void> {
+	// R5.F2: recoveryIndexDeps defaults to the empty stub (unused on the
+	// nothing-pending paths the existing tests drive); the recovery test passes
+	// real createRecoveryIndexDeps wiring so the bm25/tool-index effects are
+	// assertable through the production deps shape.
+	async function runStartup(
+		probe: StartupProbe,
+		sessionDir: string,
+		opts: { recoveryIndexDeps?: IndexRecoveredRoundsDeps } = {},
+	): Promise<void> {
 		await runStartupBackfill({
 			reason: "startup",
 			fs,
@@ -156,7 +168,7 @@ describe("runStartupBackfill own-shard read cost (R2.F2, issue #136)", () => {
 			config: { hostId: HOST_ID, embeddingModel: "text-embedding-3-small", embeddingMaxTokens: 256 },
 			embeddingResponseBytes: 64 * 1024,
 			promptNoiseOptions: { fenceMaxChars: 4, jsonMaxChars: 0, repeatMaxChars: 0 },
-			recoveryIndexDeps: {} as never, // unused: recoveredFiles is empty on these paths
+			recoveryIndexDeps: opts.recoveryIndexDeps ?? ({} as IndexRecoveredRoundsDeps), // unused: recoveredFiles is empty on these paths
 			appendToIndex: (filePath, vector, model, embeddingInputHash) => {
 				probe.appendedLabels.push(filePath);
 				appendIndexRowToShards(roundsDir, filePath, vector, { hostname: HOST_ID }, model, embeddingInputHash);
@@ -180,6 +192,32 @@ describe("runStartupBackfill own-shard read cost (R2.F2, issue #136)", () => {
 	beforeEach(() => {
 		fs.rmSync(path.join(agentDir, "state"), { recursive: true, force: true });
 	});
+
+	// Shared fixture builder for the stranded-round scenarios: writes a
+	// one-round session, recovers its round into the shared temp rounds dir
+	// (liveWindowMs 0 so it is not deferred as live), then ages the session
+	// file past the live window so the handler/dir scan treats it as a closed
+	// previous session. The prompt survives the short-prompt embedding drop
+	// (>= RELEVANCE_LIST_MIN_WORDS words), so both forcing rows are expected.
+	const LONG_PROMPT =
+		"please explain the full stranded border province dispute in enough detail that this prompt clearly survives the short prompt embedding drop";
+
+	async function seedStaleSession(
+		sessionDirName: string,
+		userId: string,
+		answer: string,
+	): Promise<{ sessionDir: string; sessionFile: string; recovered: string }> {
+		const sessionDir = path.join(agentDir, sessionDirName);
+		fs.mkdirSync(sessionDir, { recursive: true });
+		const sessionFile = writeSessionFile(sessionDir, [userMsg(LONG_PROMPT, userId), assistantMsg(answer)]);
+		const run1 = backfillMissingRounds(sessionFile, roundsDir, undefined, { liveWindowMs: 0 });
+		expect(run1.recoveredFiles).toHaveLength(1);
+		const recovered = run1.recoveredFiles[0];
+		if (!recovered) throw new Error("expected one recovered round");
+		const old = new Date(Date.now() - 6 * 60 * 1000);
+		fs.utimesSync(sessionFile, old, old);
+		return { sessionDir, sessionFile, recovered };
+	}
 
 	// claim: issue-136-EXT-3a/EXT-3a/test_no_own_shard_read_when_the_startup_does_not_embed_inline_ext_3a
 	// claim text: a startup whose pending scan finds nothing proceeds exactly
@@ -232,23 +270,9 @@ describe("runStartupBackfill own-shard read cost (R2.F2, issue #136)", () => {
 		// A closed previous session with a stranded round (file on disk, no
 		// rows, no marker): the scan counts it pending, the inline arm runs, and
 		// the own shard is read exactly once — lazily, inside the pass.
-		const sessionDir = path.join(agentDir, "sessions-inline");
-		fs.mkdirSync(sessionDir, { recursive: true });
-		const sessionFile = writeSessionFile(sessionDir, [
-			userMsg(
-				"please explain the full stranded border province dispute in enough detail that this prompt clearly survives the short prompt embedding drop",
-				"u1",
-			),
-			assistantMsg("a stranded single answer"),
-		]);
-		const run1 = backfillMissingRounds(sessionFile, roundsDir, undefined, { liveWindowMs: 0 });
-		expect(run1.recoveredFiles).toHaveLength(1);
-		const recovered = run1.recoveredFiles[0];
-		if (!recovered) throw new Error("expected one recovered round");
-		const old = new Date(Date.now() - 6 * 60 * 1000);
-		fs.utimesSync(sessionFile, old, old);
+		const { recovered } = await seedStaleSession("sessions-inline", "u1", "stranded round answer");
 		const probe = newProbe();
-		await runStartup(probe, sessionDir);
+		await runStartup(probe, path.join(agentDir, "sessions-inline"));
 		expect(probe.ownShardReads).toBe(1);
 		// R3.F1 (PR !160 review): the production wiring's observable effect —
 		// the stranded round gains current-model `:prompt` and `:response` rows
@@ -275,25 +299,11 @@ describe("runStartupBackfill own-shard read cost (R2.F2, issue #136)", () => {
 		// not suppress. Only the missing `:response` row is appended, and the
 		// embedding call count is exactly the long-prompt triple (prompt input,
 		// response, combined).
-		const sessionDir = path.join(agentDir, "sessions-label-guard");
-		fs.mkdirSync(sessionDir, { recursive: true });
-		const sessionFile = writeSessionFile(sessionDir, [
-			userMsg(
-				"please explain the full stranded border province dispute in enough detail that this prompt clearly survives the short prompt embedding drop",
-				"u1",
-			),
-			assistantMsg("a stranded answer with a pre-indexed prompt label"),
-		]);
-		const run1 = backfillMissingRounds(sessionFile, roundsDir, undefined, { liveWindowMs: 0 });
-		expect(run1.recoveredFiles).toHaveLength(1);
-		const recovered = run1.recoveredFiles[0];
-		if (!recovered) throw new Error("expected one recovered round");
+		const { recovered } = await seedStaleSession("sessions-label-guard", "u1", "stranded answer");
 		appendIndexRowToShards(roundsDir, `${recovered}:prompt`, [1, 2], { hostname: HOST_ID }, "text-embedding-3-small");
 		appendIndexRowToShards(roundsDir, `${recovered}:response`, [3, 4], { hostname: HOST_ID }, "text-embedding-2");
-		const old = new Date(Date.now() - 6 * 60 * 1000);
-		fs.utimesSync(sessionFile, old, old);
 		const probe = newProbe();
-		await runStartup(probe, sessionDir);
+		await runStartup(probe, path.join(agentDir, "sessions-label-guard"));
 		expect(probe.appendedLabels).toEqual([`${recovered}:response`]);
 		expect(probe.embedTexts).toHaveLength(3);
 	});
@@ -306,19 +316,7 @@ describe("runStartupBackfill own-shard read cost (R2.F2, issue #136)", () => {
 		// it: the model-aware label guard does NOT let the stale labels suppress
 		// the current-model rows, so both forcing rows land and the marker is
 		// rewritten.
-		const sessionDir = path.join(agentDir, "sessions-stale-rows");
-		fs.mkdirSync(sessionDir, { recursive: true });
-		const sessionFile = writeSessionFile(sessionDir, [
-			userMsg(
-				"please explain the full stale-model border province dispute in enough detail that this prompt clearly survives the short prompt embedding drop",
-				"u1",
-			),
-			assistantMsg("a stranded answer with stale rows and a surviving marker"),
-		]);
-		const run1 = backfillMissingRounds(sessionFile, roundsDir, undefined, { liveWindowMs: 0 });
-		expect(run1.recoveredFiles).toHaveLength(1);
-		const recovered = run1.recoveredFiles[0];
-		if (!recovered) throw new Error("expected one recovered round");
+		const { recovered } = await seedStaleSession("sessions-stale-rows", "u1", "stale rows answer");
 		// Stale-model rows + a surviving marker: the crash left the marker from
 		// the old model's embed, the rows are old-model.
 		appendIndexRowToShards(roundsDir, `${recovered}:prompt`, [1, 2], { hostname: HOST_ID }, "text-embedding-2");
@@ -327,10 +325,8 @@ describe("runStartupBackfill own-shard read cost (R2.F2, issue #136)", () => {
 		const round = JSON.parse(fs.readFileSync(roundPath, "utf-8"));
 		round.promptEmbedding = [9, 9];
 		fs.writeFileSync(roundPath, JSON.stringify(round, null, 2));
-		const old = new Date(Date.now() - 6 * 60 * 1000);
-		fs.utimesSync(sessionFile, old, old);
 		const probe = newProbe();
-		await runStartup(probe, sessionDir);
+		await runStartup(probe, path.join(agentDir, "sessions-stale-rows"));
 		// Both current-model forcing rows appended (stale labels did not
 		// suppress them), the marker rewritten, and the status reports the pass.
 		expect(probe.appendedLabels.sort()).toEqual([`${recovered}:prompt`, `${recovered}:response`].sort());
@@ -343,5 +339,113 @@ describe("runStartupBackfill own-shard read cost (R2.F2, issue #136)", () => {
 		expect(currentLabels.has(`${recovered}:response`)).toBe(true);
 		const marker = JSON.parse(fs.readFileSync(roundPath, "utf-8")).promptEmbedding;
 		expect(Array.isArray(marker)).toBe(true);
+	});
+
+	it("runs recovery indexing and the pending scan after normal recovery (R5.F2)", async () => {
+		// Issue #136 / R5.F2 (PR !160 review): a startup after a previous session
+		// with one missing round takes the recoveredFiles>0 branch (skippedComplete
+		// false) — the recovery indexing branch feeds bm25 AND the tool index, and
+		// the pending scan then runs on the recoveredFiles trigger, picking up the
+		// freshly recovered round AND a pre-existing stranded round (file on disk,
+		// no rows, no marker) in the same inline pass.
+		const sessionDir = path.join(agentDir, "sessions-after-recovery");
+		fs.mkdirSync(sessionDir, { recursive: true });
+		// Exactly one fileable round, carrying a tool call so the tool-index effect
+		// of recovery is assertable.
+		const sessionFile = writeSessionFile(sessionDir, [
+			userMsg(LONG_PROMPT, "u1"),
+			{
+				type: "message",
+				message: {
+					role: "assistant",
+					content: [{ type: "toolCall", name: "bash", arguments: { command: "ls" }, id: "t1" }],
+				},
+			},
+			{
+				type: "message",
+				message: {
+					role: "toolResult",
+					toolName: "bash",
+					toolCallId: "t1",
+					content: [{ type: "text", text: "directory listing output" }],
+				},
+			},
+			assistantMsg("recovered answer with a tool call"),
+		]);
+		// Pre-existing stranded round: written directly into the rounds dir with
+		// no index rows and no marker (its own session file is absent — the scan
+		// is directory-based, so it is pending regardless of provenance). The
+		// prompt survives the short-prompt embedding drop (>= 20 words), so the
+		// inline pass appends both forcing rows like the recovered round's.
+		const strandedPrompt =
+			"a stranded round that predates this startup entirely, with no index rows and no marker, yet it still needs both forcing rows appended";
+		const strandedFile = createRoundFilePath(strandedPrompt, "stranded answer", []);
+		fs.writeFileSync(
+			path.join(roundsDir, strandedFile),
+			JSON.stringify({ userPrompt: strandedPrompt, responseSequence: "stranded answer", turnIndex: 0 }, null, 2),
+		);
+		// The recovery run happens through the real handler path: the aged
+		// session file is recovered on THIS startup (runStartupBackfill runs
+		// recovery itself before the scan), so the status is observed here.
+		const old = new Date(Date.now() - 6 * 60 * 1000);
+		fs.utimesSync(sessionFile, old, old);
+		// Pre-recovery: what the recovery branch must produce.
+		const run1 = backfillMissingRounds(sessionFile, roundsDir, undefined, { liveWindowMs: 0 });
+		expect(run1.recoveredFiles).toHaveLength(1);
+		expect(run1.skippedComplete).toBeUndefined();
+		const recovered = run1.recoveredFiles[0];
+		if (!recovered) throw new Error("expected one recovered round");
+		fs.rmSync(path.join(roundsDir, recovered), { force: true });
+		const probe = newProbe();
+		// Real production recovery deps: bm25 upserts against a memoized loader,
+		// one flush per batch, tool-index rows appended per recovered round.
+		const bm25IndexPath = ownBm25IndexPath(roundsDir, HOST_ID);
+		const toolIndexPath = ownToolIndexPath(roundsDir, HOST_ID);
+		let cachedBm25: ReturnType<typeof loadOrRebuildBm25Index> | null = null;
+		const recoveryIndexDeps = createRecoveryIndexDeps({
+			roundsDir,
+			bm25IndexPath,
+			toolIndexPath,
+			// Memoized loader (production shape, issue #137): reads the sidecar
+			// when present and consistent, else rebuilds from the round files on
+			// disk. The recovery branch's attribution here is the tool-index row
+			// (only indexRecoveredRounds appends tool rows) plus the recovered
+			// status line; the bm25 sidecar containing the recovered file is
+			// asserted as the outcome the flush persists.
+			loadBm25Index: () => (cachedBm25 ??= loadOrRebuildBm25Index(bm25IndexPath, roundsDir)),
+		});
+		await runStartup(probe, sessionDir, { recoveryIndexDeps });
+		// Recovery branch: the recovered-round status fires…
+		expect(probe.statuses).toContainEqual("\u{1f9e0} backfill: recovered 1 round(s) from previous session");
+		// …bm25 carries the recovered file…
+		const bm25Sidecar = JSON.parse(fs.readFileSync(bm25IndexPath, "utf-8"));
+		expect(Object.keys(bm25Sidecar.documents)).toContain(recovered);
+		expect(fs.existsSync(path.join(roundsDir, recovered))).toBe(true);
+		// …and the tool index carries a row for the recovered round's tool call —
+		// tool rows are appended ONLY by the recovery indexing branch (and the
+		// live agent_end path, which this startup does not run), so this row is
+		// attributable to the branch. The stranded round contributes none.
+		const toolRows = loadToolIndex(toolIndexPath);
+		expect(toolRows).toHaveLength(1);
+		expect(toolRows[0]!.toolName).toBe("bash");
+		expect(toolRows[0]!.hash).toBe(recovered);
+		// After-recovery scan trigger: the scan ran on recoveredFiles>0 (skipped
+		// is false) and the inline pass embedded BOTH the recovered round AND the
+		// pre-existing stranded round in one go — the final wording from unit-001.
+		expect(probe.statuses).toContainEqual("\u{1f9e0} backfill: embedded 2 recovered round(s)");
+		// The recovered and the stranded round converge: current-model :prompt/
+		// :response rows and a promptEmbedding marker on disk for every file.
+		const rows = loadShardVectorIndex(roundsDir);
+		const currentLabels = new Set(
+			rows.filter((entry) => entry.model === "text-embedding-3-small").map((entry) => entry.filePath),
+		);
+		for (const fileName of [recovered, strandedFile]) {
+			expect(currentLabels.has(`${fileName}:prompt`)).toBe(true);
+			expect(currentLabels.has(`${fileName}:response`)).toBe(true);
+			const marker = JSON.parse(fs.readFileSync(path.join(roundsDir, fileName), "utf-8")).promptEmbedding;
+			expect(Array.isArray(marker)).toBe(true);
+		}
+		// No backfill failure was swallowed.
+		expect(probe.statuses.some((m) => m.includes("backfill failed"))).toBe(false);
 	});
 });
