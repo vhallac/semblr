@@ -837,22 +837,33 @@ describe("planStartupPendingScan (issue #133 cases moved)", () => {
 	});
 });
 
-// claim: issue-136-GUAR/GUAR/test_pending_scan_boundary_at_inline_cap
-// claim text: a later startup reports the pending count via the pinned defer
-//   message when pending rounds exceed the inline cap, and embeds them inline
-//   (bounded like the recovery burst) when within the cap
-// scenario: Scenario: Stranded rounds surface on a later completed-session
-//   startup — Then the pending count is reported via the pinned defer message
-//   when above the inline cap, or embedded inline when within the cap
 describe("planStartupPendingScan (issue #136)", () => {
 	const unmarked = (n: number): string[] => Array.from({ length: n }, (_, i) => `p${i}.json`);
 	const noRows = () => false;
 
+	// claim: issue-136-GUAR/GUAR/test_keeps_the_scan_inline_when_the_pending_count_is_exactly_at_the_cap_boundary_10
+	// claim text: a later startup reports the pending count via the pinned defer
+	//   message when pending rounds exceed the inline cap, and embeds them inline
+	//   (bounded like the recovery burst) when within the cap — this test pins
+	//   the inline arm (exactly at the cap); the claim covers both branches
+	//   (defer: the boundary-11 test below)
+	// scenario: Scenario: Stranded rounds surface on a later completed-session
+	//   startup — Then the pending count is reported via the pinned defer message
+	//   when above the inline cap, or embedded inline when within the cap
 	it("keeps the scan inline when the pending count is exactly at the cap (boundary: 10)", () => {
 		const plan = planStartupPendingScan(unmarked(10), noRows);
 		expect(plan).toEqual({ mode: "inline", pendingCount: 10, pendingFiles: unmarked(10) });
 	});
 
+	// claim: issue-136-GUAR/GUAR/test_defers_with_the_pending_count_when_just_above_the_cap_boundary_11
+	// claim text: a later startup reports the pending count via the pinned defer
+	//   message when pending rounds exceed the inline cap, and embeds them inline
+	//   (bounded like the recovery burst) when within the cap — this test pins
+	//   the defer arm (just above the cap); the claim covers both branches
+	//   (inline: the boundary-10 test above)
+	// scenario: Scenario: Stranded rounds surface on a later completed-session
+	//   startup — Then the pending count is reported via the pinned defer message
+	//   when above the inline cap, or embedded inline when within the cap
 	it("defers with the pending count when just above the cap (boundary: 11)", () => {
 		const plan = planStartupPendingScan(unmarked(11), noRows);
 		// Feeds the pinned message: `🧠 11 rounds pending embedding backfill — run just index`
@@ -860,7 +871,7 @@ describe("planStartupPendingScan (issue #136)", () => {
 		expect(startupEmbedStatusMessage(plan)).toBe("🧠 11 rounds pending embedding backfill — run just index");
 	});
 
-	// claim: issue-136-BVR-1/BVR-1/test_pending_scan_rows_not_marker
+	// claim: issue-136-BVR-1/BVR-1/test_does_not_count_a_round_pending_when_it_has_current_model_rows_but_no_prompt_embedding_marker
 	// claim text: a round with current-model index rows but no promptEmbedding
 	//   marker is not counted pending and is not re-embedded by the inline pass
 	// scenario: Scenario: Rows are truth — parity with the embed pass — Given a

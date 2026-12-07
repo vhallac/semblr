@@ -111,7 +111,7 @@ describe("session_start handler wiring (R1.F1, issue #136)", () => {
 		expect(statuses.some((m) => m.includes("embedded") && m.includes("round"))).toBe(false);
 	});
 
-	// claim: issue-136-acceptance/acceptance/test_startup_handler_run2_surfaces_stranded_rounds_with_pinned_defer_message
+	// claim: issue-136-acceptance/acceptance/test_startup_handler_run_2_surfaces_stranded_rounds_with_the_pinned_defer_message_acceptance
 	// claim text: a startup after a crash-stranding run takes the skippedComplete
 	// early exit, still scans the round directory, and surfaces the stranded
 	// rounds — the defer arm surfaces them with the pinned message here; the
