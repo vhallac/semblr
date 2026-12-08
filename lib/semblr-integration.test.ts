@@ -310,6 +310,46 @@ describe("injection per-model query vectors (#153)", () => {
 		expect(capturedQueryVectors.current!.get("model-a")).toBe(cachedVec);
 	});
 
+	// claim: issue-153-BR-2/BR-2/test_retries_a_rejected_foreign_embedding_on_the_next_pass_and_scores_its_rows_once_cached
+	// claim text: A foreign model whose query embedding rejects on one pass is retried on the next pass for the same prompt; once embedded it is cached like any other foreign model.
+	// scenario: Scenario: BR-2 failure path — rejected foreign embedding is retried — Given a foreign model whose query embedding rejects on the first pass, When a later pass for the same prompt embeds it successfully, Then the first pass skips its rows, the second pass scores them in its own space, and the vector is cached from then on
+	it("retries a rejected foreign embedding on the next pass and scores its rows once cached", async () => {
+		let foreignEmbedsFailing = true;
+		const flakyEmbed = async (input: string, model: string) => {
+			if (model === "model-b" && foreignEmbedsFailing) {
+				throw new Error("simulated provider failure");
+			}
+			return embedQuery(input, model);
+		};
+		const cache = createRound();
+		const params = {
+			userPrompt: "the retry prompt across two passes",
+			envPreamble: "",
+			index: twoModelIndex(),
+			configuredModel: "model-a",
+			embedQuery: flakyEmbed,
+			readRound,
+		};
+		// First pass: the foreign embed rejects. Its rows are skipped; the
+		// configured model's rows are still scored; nothing crashes.
+		const first = await scoreInjectionRounds(cache, params);
+		expect(first.map((result) => result.fileName)).not.toContain("rounds/b.json");
+		expect(first.map((result) => result.fileName)).toContain("rounds/a.json");
+
+		// Same prompt, second pass: the rejected embed is retried and succeeds.
+		foreignEmbedsFailing = false;
+		const second = await scoreInjectionRounds(cache, params);
+		const byFile = new Map(second.map((result) => [result.fileName, result.bestScore]));
+		expect(byFile.get("rounds/b.json")!).toBeCloseTo(1.0, 5);
+		expect(byFile.get("rounds/c.json")!).toBeCloseTo(0.8, 5);
+
+		// Once embedded, the rejected-then-succeeded model is cached like any
+		// other: a third pass scores it without re-embedding.
+		const third = await scoreInjectionRounds(cache, params);
+		expect(third.map((result) => result.fileName)).toContain("rounds/b.json");
+		expect(cache.lastContextForeignVecs.get("model-b")).toEqual([0, 1, 0]);
+	});
+
 	// claim: issue-153-BR-4/BR-4/test_matches_collect_search_round_scores_per_round_on_a_single_model_fixture_with_a_dimension_mismatched_row
 	// claim text: The injection seam and the shared scoring helper produce identical per-round scores (values and order) on the same single-model rows, with a dimension-mismatched row skipped by both.
 	// scenario: Scenario: BR-4 single-model parity through the injection seam — Given a single-model single-host index with one well-formed row and one dimension-mismatched row, When the injection seam and the shared scoring helper score the same rows with the same query vector, Then per-round scores (values and order) are equal on both paths, and the mismatched row is skipped by both
