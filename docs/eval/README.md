@@ -56,7 +56,7 @@ just ingest-golden-labels
 
 `ingest-golden-labels` reads `golden-pool.local.json`, reads `golden-worksheet.local.md`, and writes `golden-labels.local.json` with both `labels` and optional `primary` per query.
 
-Entries default to similarity retrieval. Retrieval modes live upstream in `golden-pool.local.json` (`mode` plus optional `tool_query` per query), so the taxonomy survives every re-ingest instead of being hand-patched into the labels artifact; the rendered worksheet shows a `Mode:` line for annotated queries. Declare one per query:
+Entries default to similarity retrieval. Retrieval modes live upstream in `golden-pool.local.json` (`mode` plus optional `tool_query` per query), so the taxonomy survives every re-ingest instead of being hand-patched into the labels artifact; the rendered worksheet shows a `Mode:` line for annotated queries. A pool rebuild over an existing pool file carries the declared `mode`/`tool_query` over for every surviving query, so a rebuild never strips the taxonomy. Annotations are keyed by query: a query dropped by a changed `--seed`/`--count` selection loses its annotation with the query itself, and newly selected queries start unannotated (similarity). An existing pool file that cannot be parsed warns, and the rebuild proceeds without carry-over. Declare one per query:
 
 ```json
 {
@@ -67,7 +67,7 @@ Entries default to similarity retrieval. Retrieval modes live upstream in `golde
 }
 ```
 
-`mode` is one of `similarity`, `text-match`, `hybrid`, or `tool`. `tool_query` is passed verbatim to the production tool-index matcher and is required for tool mode. Hybrid ranks through the production BM25 blend; text-match ranks BM25 alone. Both need a corpus BM25 index — loaded from the rounds dir when present, otherwise rebuilt deterministically in memory from the round files (nothing is written into the snapshot); when neither is possible those queries are skipped with a reason while similarity and tool metrics still compute. Run all declared modes, or filter to one:
+`mode` is one of `similarity`, `text-match`, `hybrid`, or `tool`. `tool_query` is passed verbatim to the production tool-index matcher and is required for tool mode: a pool query with `mode: "tool"` and no `tool_query` is warned about and omitted from the labels artifact at ingest (the remaining queries still ingest, exit 0). Such an entry that reaches the labels artifact anyway (an older artifact or a hand edit) is skipped at eval with a reason recorded in `skipped_queries` and counted as `skipped_missing_tool_query`; the run completes and metrics are reported for the remaining queries. Hybrid ranks through the production BM25 blend; text-match ranks BM25 alone. Both need a corpus BM25 index — loaded from the rounds dir when present, otherwise rebuilt deterministically in memory from the round files (nothing is written into the snapshot); when neither is possible those queries are skipped with a reason while similarity and tool metrics still compute. Run all declared modes, or filter to one:
 
 ```sh
 just eval-golden <snapshot>
