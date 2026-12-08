@@ -2,9 +2,11 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { appendIndexRowToShards, embeddingClientDeps, loadMergedIndex } from "../src/semblr.ts";
+import { appendIndexRowToShards, embeddingClientDeps, loadMergedIndex, scoreInjectionRounds } from "../src/semblr.ts";
 import { loadShardVectorIndex } from "./index-io.ts";
+import type { IndexEntry } from "./index-storage.ts";
 import { buildCurrentModelRowPredicate } from "./session-backfill.ts";
+import { createRound } from "./state.ts";
 
 describe("embeddingClientDeps", () => {
 	it("overrides only the embedding model for a model-specific query", () => {
@@ -122,5 +124,90 @@ describe("startup pending predicate spans shards (D-010, #149)", () => {
 		const indexEntries = loadShardVectorIndex(tempDir);
 		const hasCurrentModelRows = buildCurrentModelRowPredicate(indexEntries, "test-model");
 		expect(hasCurrentModelRows("foreign.json")).toBe(true);
+	});
+});
+
+describe("injection per-model query vectors (#153)", () => {
+	// The injection path must score every merged shard row in its own embedding
+	// model's vector space (issue #153): the configured model reuses the cached
+	// query vector, foreign models get one of their own, and no row is ever
+	// cross-scored against another model's query vector. Two orthogonal 3-dim
+	// spaces with a fake embedder make own-space scores exact and cross-space
+	// scores different numbers.
+	const embedQuery = async (_input: string, model: string) => (model === "model-b" ? [0, 1, 0] : [1, 0, 0]);
+	const readRound = () => ({ userPrompt: "u", responseSequence: "r", turnIndex: 1 });
+	const twoModelIndex = (): IndexEntry[] => [
+		{ filePath: "rounds/a.json:prompt", vector: [1, 0, 0], model: "model-a" },
+		{ filePath: "rounds/d.json:prompt", vector: [0.8, 0.6, 0], model: "model-a" },
+		{ filePath: "rounds/b.json:prompt", vector: [0, 1, 0], model: "model-b" },
+		{ filePath: "rounds/c.json:prompt", vector: [0.6, 0.8, 0], model: "model-b" },
+	];
+
+	// claim: issue-153-BR-1/BR-1/two_model_merged_shard_set_yields_no_nan_scores
+	// claim text: A merged shard set containing rows of two models produces no NaN score in the injection path.
+	// scenario: Scenario: Two-model merged shard set yields no NaN scores — Given a merged index with rows written by two different embedding models, When the context-injection path scores the index, Then no produced score is NaN
+	it("scores a two-model merged shard set with no NaN", async () => {
+		const scored = await scoreInjectionRounds(createRound(), {
+			userPrompt: "how should the injection path score mixed-model rows",
+			envPreamble: "",
+			index: twoModelIndex(),
+			configuredModel: "model-a",
+			embedQuery,
+			readRound,
+		});
+		expect(scored.map((result) => result.fileName).sort()).toEqual([
+			"rounds/a.json",
+			"rounds/b.json",
+			"rounds/c.json",
+			"rounds/d.json",
+		]);
+		expect(scored.every((result) => Number.isFinite(result.bestScore) && Number.isFinite(result.semanticScore))).toBe(
+			true,
+		);
+	});
+
+	// claim: issue-153-BR-2/BR-2/every_row_is_scored_in_its_own_model_s_vector_space
+	// claim text: Every injected round is scored in its own model's vector space.
+	// scenario: Scenario: Each row is scored in its own model's vector space — Given a merged index with rows written by two different embedding models, When the context-injection path scores the index, Then every row is scored against the query vector built for its own model
+	it("scores every row against its own model's query vector", async () => {
+		const scored = await scoreInjectionRounds(createRound(), {
+			userPrompt: "which query vector scores which model's rows",
+			envPreamble: "",
+			index: twoModelIndex(),
+			configuredModel: "model-a",
+			embedQuery,
+			readRound,
+		});
+		const byFile = new Map(scored.map((result) => [result.fileName, result.bestScore]));
+		// model-a rows against model-a's query [1,0,0]; model-b rows against [0,1,0].
+		expect(byFile.get("rounds/a.json")!).toBeCloseTo(1.0, 5);
+		expect(byFile.get("rounds/d.json")!).toBeCloseTo(0.8, 5); // 0.6 if cross-scored against model-b's query
+		expect(byFile.get("rounds/b.json")!).toBeCloseTo(1.0, 5);
+		expect(byFile.get("rounds/c.json")!).toBeCloseTo(0.8, 5); // 0.6 if cross-scored against model-a's query
+	});
+
+	it("caches query vectors per prompt and reuses them across tool turns", async () => {
+		const cache = createRound();
+		const calls: string[] = [];
+		const countingEmbed = async (input: string, model: string) => {
+			calls.push(model);
+			return embedQuery(input, model);
+		};
+		const params = {
+			userPrompt: "the same prompt across tool turns",
+			envPreamble: "",
+			index: twoModelIndex(),
+			configuredModel: "model-a",
+			embedQuery: countingEmbed,
+			readRound,
+		};
+		await scoreInjectionRounds(cache, params);
+		expect([...calls].sort()).toEqual(["model-a", "model-b"]);
+		// Second turn with the same prompt: no re-embedding at all.
+		await scoreInjectionRounds(cache, params);
+		expect(calls).toHaveLength(2);
+		// A new prompt re-embeds the configured and the foreign model once each.
+		await scoreInjectionRounds(cache, { ...params, userPrompt: "a different prompt" });
+		expect([...calls].sort()).toEqual(["model-a", "model-a", "model-b", "model-b"]);
 	});
 });

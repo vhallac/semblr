@@ -85,6 +85,10 @@ export interface RoundState {
 	// embedding cache
 	lastContextUserPrompt: string | null;
 	lastContextVec: number[];
+	// Per-prompt query vectors for the foreign embedding models present in the
+	// merged index (issue #153), keyed by model. Valid only while
+	// lastContextUserPrompt matches the current prompt; rebuilt on prompt change.
+	lastContextForeignVecs: Map<string, number[]>;
 	promptVec: number[] | null;
 	// hash of the embedding input the promptVec was computed over (issue #107 F3):
 	// agent_end reuses the stashed vector for the :prompt row only when this equals
@@ -111,6 +115,7 @@ export function createRound(): RoundState {
 		responseSegments: [],
 		lastContextUserPrompt: null,
 		lastContextVec: [],
+		lastContextForeignVecs: new Map(),
 		promptVec: null,
 		promptVecHash: null,
 		skipPromptEmbedding: false,
