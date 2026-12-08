@@ -222,6 +222,10 @@ describe("eval-retrieval script", () => {
 				skipped_no_embedding: 1,
 				skipped_no_timestamp: 1,
 				skipped_no_labels: 4,
+				// Issue #164 EXT-1 counter — zero for weak eval, which has no lexical modes.
+				skipped_bm25_unavailable: 0,
+				// Issue #167 counter — zero for weak eval, which has no tool-mode entries.
+				skipped_missing_tool_query: 0,
 			},
 			hit_at_5: 1,
 			recall_at_5: 1,
@@ -639,24 +643,62 @@ describe("eval-retrieval script", () => {
 		expect(result.by_mode.tool.hit_at_5).toBe(1);
 	});
 
-	it("rejects a tool-mode golden query without tool_query", async () => {
+	// claim: issue167-SC-2/eval-skips-a-tool-mode-labels-entry-without-tool-query/the-skipped-entry-is-recorded-with-a-reason-metrics-still-compute-for-the-remaining-queries-and-the-run-completes
+	it("tool-mode entry without tool_query: skipped with a reason, run completes, remaining queries still evaluated", async () => {
 		const root = tmpDir();
 		const corpusDir = path.join(root, "snapshot-a");
 		const roundsDir = path.join(corpusDir, "rounds");
 		const goldenFile = path.join(root, "golden.json");
+		const outFile = path.join(root, "out", "eval.json");
 		fs.mkdirSync(roundsDir, { recursive: true });
-		const query = {
+		const stderrLines: string[] = [];
+
+		const olderRound = {
 			userPrompt: prompt(
-				"tool query has enough words to qualify but lacks the required explicit tool query text for matching in this deterministic golden evaluation test case",
+				"older round serving as the similarity label target in this malformed tool entry evaluation fixture with stable deterministic ranking",
 			),
-			responseSequence: "query response",
+			responseSequence: "older response",
 			turnIndex: 0,
-			userTimestamp: 20,
+			userTimestamp: 10,
+			promptEmbedding: [0, 1],
+		} satisfies RoundData;
+		const similarityQuery = {
+			userPrompt: prompt(
+				"similarity query with enough words to keep evaluating while the malformed tool entry is skipped with a recorded reason in this fixture today",
+			),
+			responseSequence: "similarity query response",
+			turnIndex: 1,
+			userTimestamp: 30,
+			promptEmbedding: [0, 1],
+		} satisfies RoundData;
+		const malformedToolQuery = {
+			userPrompt: prompt(
+				"tool query with enough words but no declared tool query text so this golden entry must be skipped with a reason instead of aborting",
+			),
+			responseSequence: "tool query response",
+			turnIndex: 2,
+			userTimestamp: 40,
 			promptEmbedding: [1, 0],
 		} satisfies RoundData;
-		const queryFile = writeRound(roundsDir, query);
-		fs.writeFileSync(path.join(roundsDir, "index.csv"), `${encodeEntry([1, 0], `${queryFile}:prompt`)}\n`);
+
+		const olderFile = writeRound(roundsDir, olderRound);
+		const similarityFile = writeRound(roundsDir, similarityQuery);
+		const malformedFile = writeRound(roundsDir, malformedToolQuery);
+		fs.writeFileSync(
+			path.join(roundsDir, "index.csv"),
+			`${[
+				encodeEntry([0, 1], `${olderFile}:prompt`),
+				encodeEntry([0, 1], `${similarityFile}:prompt`),
+				encodeEntry([1, 0], `${malformedFile}:prompt`),
+			].join("\n")}\n`,
+		);
+		// The CLI tool-index gate needs the artifact to exist; its content is never read
+		// because the malformed entry is skipped before ranking.
 		fs.writeFileSync(ownToolIndexPath(roundsDir, "host-e"), "");
+		fs.writeFileSync(
+			path.join(corpusDir, "chain-read-stats.json"),
+			JSON.stringify(createDefaultStatsState("2026-06-12T03:01:09.000Z"), null, 2),
+		);
 		fs.writeFileSync(
 			goldenFile,
 			JSON.stringify({
@@ -665,8 +707,16 @@ describe("eval-retrieval script", () => {
 				source_pool: "test",
 				queries: [
 					{
-						query: queryFile,
-						prompt: query.userPrompt,
+						query: similarityFile,
+						prompt: similarityQuery.userPrompt,
+						mode: "similarity",
+						difficulty: "medium",
+						primary: olderFile,
+						labels: [olderFile],
+					},
+					{
+						query: malformedFile,
+						prompt: malformedToolQuery.userPrompt,
 						mode: "tool",
 						difficulty: "tool",
 						primary: "target",
@@ -675,13 +725,29 @@ describe("eval-retrieval script", () => {
 				],
 			}),
 		);
+
 		await expect(
 			runEvalRetrieval({
-				args: ["--corpus", corpusDir, "--golden", goldenFile],
+				args: ["--corpus", corpusDir, "--out", outFile, "--golden", goldenFile],
+				outFile,
 				gitRev: "test-rev",
 				hostname: "host-e",
+				stderr: { error: (message: string) => stderrLines.push(message) },
 			}),
-		).rejects.toThrow(`Tool-mode golden query ${queryFile} is missing tool_query`);
+		).resolves.toBe(0);
+
+		const result = JSON.parse(fs.readFileSync(outFile, "utf-8"));
+		expect(result.counts.skipped_missing_tool_query).toBe(1);
+		expect(result.skipped_queries).toHaveLength(1);
+		expect(result.skipped_queries[0].query).toBe(malformedFile);
+		expect(result.skipped_queries[0].mode).toBe("tool");
+		expect(result.skipped_queries[0].reason).toContain("tool_query");
+		// The remaining query is still evaluated; the tool mode reports no per-query rows.
+		expect(result.by_mode.similarity.per_query).toHaveLength(1);
+		expect(result.by_mode.similarity.hit_at_5).toBe(1);
+		expect(result.by_mode.tool.per_query).toHaveLength(0);
+		// The skip reason is reported on stderr, not silently swallowed.
+		expect(stderrLines.join("\n")).toContain(`Skipping tool query ${malformedFile}`);
 	});
 
 	it("defaults --sessions to <corpus>/sessions when omitted", async () => {
@@ -764,7 +830,8 @@ describe("eval-retrieval script", () => {
 			runEvalRetrieval({ args: [], stderr: { error: (line: string) => stderr.push(line) } }),
 		).resolves.toBe(1);
 		expect(stderr).toEqual([
-			"Usage: npx tsx scripts/eval-retrieval.ts --corpus <dir> [--sessions <dir>] [--out <file>] [--golden <file>] [--mode <similarity|tool>]",
+			// Issue #164: mode vocabulary widened to include hybrid and text-match.
+			"Usage: npx tsx scripts/eval-retrieval.ts --corpus <dir> [--sessions <dir>] [--out <file>] [--golden <file>] [--mode <similarity|tool|text-match|hybrid>]",
 		]);
 	});
 

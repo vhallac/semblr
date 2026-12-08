@@ -20,6 +20,188 @@ function line(value: unknown): string {
 	return JSON.stringify(value);
 }
 
+function encodeVector(vector: number[]): string {
+	return Buffer.from(JSON.stringify(vector)).toString("base64url");
+}
+
+interface TwoQueryCorpus {
+	corpusDir: string;
+	baselineFile: string;
+	outFile: string;
+	worksheetFile: string;
+	queryAFile: string;
+	queryBFile: string;
+}
+
+/**
+ * Corpus with two replayable queries (A and B) sharing one older candidate
+ * round. Both queries carry a get_round_details expansion so they land in the
+ * replayable universe; the R1.F1 regression tests declare mode/tool_query on
+ * query A only, leaving query B undeclared.
+ */
+function setupTwoQueryCorpus(root: string): TwoQueryCorpus {
+	const corpusDir = path.join(root, "snapshot-a");
+	const roundsDir = path.join(corpusDir, "rounds");
+	const sessionsDir = path.join(corpusDir, "sessions", "--session-a");
+	const baselineFile = path.join(root, "baseline-weak.json");
+	const outFile = path.join(root, "docs", "eval", "golden-pool.local.json");
+	const worksheetFile = path.join(root, "docs", "eval", "golden-worksheet.local.md");
+	fs.mkdirSync(roundsDir, { recursive: true });
+	fs.mkdirSync(sessionsDir, { recursive: true });
+
+	const older = {
+		userPrompt:
+			"alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon with enough extra words to make the excerpt test meaningful here today",
+		responseSequence: "older response contains extra context for the candidate pool",
+		turnIndex: 0,
+		userTimestamp: 10,
+		promptEmbedding: [1, 0, 0, 0],
+	} satisfies RoundData;
+	const olderFile = createRoundFilePath(older.userPrompt, older.responseSequence);
+
+	const queryA = {
+		userPrompt:
+			"first golden query prompt has enough words to replay retrieval against earlier rounds and produce a stable deterministic pool build for this regression case",
+		responseSequence: "query a response",
+		turnIndex: 1,
+		userTimestamp: 20,
+		promptEmbedding: [1, 0, 0, 0],
+		parentId: olderFile,
+		toolCallCount: 1,
+		toolCallNames: ["get_round_details"],
+		toolCalls: [
+			{
+				index: 0,
+				name: "get_round_details",
+				arguments: JSON.stringify({ round: olderFile }),
+				result_summary: "",
+			},
+		],
+	} satisfies RoundData;
+	const queryAFile = createRoundFilePath(queryA.userPrompt, queryA.responseSequence, queryA.toolCalls);
+
+	const queryB = {
+		userPrompt:
+			"second golden query prompt has enough words to replay retrieval against earlier rounds and produce a stable deterministic pool build for this regression case",
+		responseSequence: "query b response",
+		turnIndex: 2,
+		userTimestamp: 30,
+		promptEmbedding: [1, 0, 0, 0],
+		parentId: olderFile,
+		toolCallCount: 1,
+		toolCallNames: ["get_round_details"],
+		toolCalls: [
+			{
+				index: 0,
+				name: "get_round_details",
+				arguments: JSON.stringify({ round: olderFile }),
+				result_summary: "",
+			},
+		],
+	} satisfies RoundData;
+	const queryBFile = createRoundFilePath(queryB.userPrompt, queryB.responseSequence, queryB.toolCalls);
+
+	for (const [file, round] of [
+		[olderFile, older],
+		[queryAFile, queryA],
+		[queryBFile, queryB],
+	] as const) {
+		fs.writeFileSync(path.join(roundsDir, file), JSON.stringify(round, null, 2));
+	}
+	fs.writeFileSync(
+		path.join(roundsDir, "index.csv"),
+		[olderFile, queryAFile, queryBFile].map((file) => `${encodeVector([1, 0, 0, 0])},${file}:prompt`).join("\n") +
+			"\n",
+	);
+
+	fs.writeFileSync(
+		path.join(sessionsDir, "rounds.jsonl"),
+		[
+			line({
+				type: "message",
+				id: "u1",
+				message: { role: "user", timestamp: 20, content: [{ type: "text", text: queryA.userPrompt }] },
+			}),
+			line({
+				type: "message",
+				message: {
+					role: "assistant",
+					content: [
+						{ type: "toolCall", name: "get_round_details", arguments: { round: olderFile } },
+						{ type: "text", text: queryA.responseSequence },
+					],
+				},
+			}),
+			line({
+				type: "message",
+				id: "u2",
+				message: { role: "user", timestamp: 30, content: [{ type: "text", text: queryB.userPrompt }] },
+			}),
+			line({
+				type: "message",
+				message: {
+					role: "assistant",
+					content: [
+						{ type: "toolCall", name: "get_round_details", arguments: { round: olderFile } },
+						{ type: "text", text: queryB.responseSequence },
+					],
+				},
+			}),
+		].join("\n"),
+	);
+	fs.writeFileSync(
+		baselineFile,
+		JSON.stringify(
+			{
+				per_query: [
+					{ query: queryAFile, labels: [olderFile], top5: [{ file: olderFile, score: 1 }], first_hit_rank: 1 },
+					{ query: queryBFile, labels: [olderFile], top5: [{ file: olderFile, score: 1 }], first_hit_rank: 1 },
+				],
+			},
+			null,
+			2,
+		),
+	);
+
+	return { corpusDir, baselineFile, outFile, worksheetFile, queryAFile, queryBFile };
+}
+
+const TOOL_QUERY_A = "search_interactions: golden rebuild regression";
+
+/**
+ * Builds the pool once, hand-declares mode/tool_query on query A (the operator
+ * edit R1.F1 was about), then rebuilds over the annotated pool file.
+ */
+async function rebuildOverDeclaredPool(corpus: TwoQueryCorpus): Promise<void> {
+	const args = [
+		"--corpus",
+		corpus.corpusDir,
+		"--baseline",
+		corpus.baselineFile,
+		"--out",
+		corpus.outFile,
+		"--worksheet",
+		corpus.worksheetFile,
+		"--count",
+		"2",
+	];
+	const stdout = { log: () => {} };
+	await expect(runBuildGoldenPool({ args, stdout })).resolves.toBe(0);
+
+	const pool = JSON.parse(fs.readFileSync(corpus.outFile, "utf-8")) as {
+		queries: Array<{ query: string }>;
+	};
+	expect(pool.queries.map((entry) => entry.query).sort()).toEqual([corpus.queryAFile, corpus.queryBFile].sort());
+
+	const entryA = pool.queries.find((entry) => entry.query === corpus.queryAFile);
+	expect(entryA).toBeDefined();
+	(entryA as { mode?: string }).mode = "tool";
+	(entryA as { tool_query?: string }).tool_query = TOOL_QUERY_A;
+	fs.writeFileSync(corpus.outFile, `${JSON.stringify(pool, null, 2)}\n`);
+
+	await expect(runBuildGoldenPool({ args, stdout })).resolves.toBe(0);
+}
+
 describe("build-golden-pool script", () => {
 	it("defaults sessions to <corpus>/sessions and writes .local pool plus worksheet with excerpts", async () => {
 		const root = tmpDir();
@@ -349,5 +531,34 @@ describe("build-golden-pool script", () => {
 		expect(stdout.join("\n")).toContain("Corpus shards read: none (empty shard set)");
 		const pool = JSON.parse(fs.readFileSync(outFile, "utf-8"));
 		expect(pool.queries).toEqual([]);
+	});
+
+	// claim: issue164-SC-2/mode-and-tool_query-survive-the-pool-rebuild/rebuilding-over-an-annotated-pool-keeps-declared-mode-and-tool_query-for-surviving-queries-and-undeclared-queries-stay-undeclared
+	it("rebuild over an annotated pool keeps declared mode/tool_query and leaves undeclared queries undeclared (R1.F1)", async () => {
+		const root = tmpDir();
+		const corpus = setupTwoQueryCorpus(root);
+		await rebuildOverDeclaredPool(corpus);
+
+		const pool = JSON.parse(fs.readFileSync(corpus.outFile, "utf-8")) as {
+			queries: Array<{ query: string; mode?: string; tool_query?: string }>;
+		};
+		const entryA = pool.queries.find((entry) => entry.query === corpus.queryAFile);
+		const entryB = pool.queries.find((entry) => entry.query === corpus.queryBFile);
+		expect(entryA?.mode).toBe("tool");
+		expect(entryA?.tool_query).toBe(TOOL_QUERY_A);
+		expect(entryB).toBeDefined();
+		expect(entryB).not.toHaveProperty("mode");
+		expect(entryB).not.toHaveProperty("tool_query");
+	});
+
+	// claim: issue164-SC-2/the-worksheet-shows-the-mode-line-for-annotated-queries/the-rendered-worksheet-shows-a-mode-tool_query-line-for-annotated-queries-and-no-mode-line-for-unannotated-ones
+	it("rendered worksheet shows the Mode line for annotated queries only (R1.F1)", async () => {
+		const root = tmpDir();
+		const corpus = setupTwoQueryCorpus(root);
+		await rebuildOverDeclaredPool(corpus);
+
+		const worksheet = fs.readFileSync(corpus.worksheetFile, "utf-8");
+		expect(worksheet).toContain(`Mode: tool (tool_query: ${TOOL_QUERY_A})`);
+		expect(worksheet.match(/Mode:/g) ?? []).toHaveLength(1);
 	});
 });

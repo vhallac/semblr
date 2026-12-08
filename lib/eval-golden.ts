@@ -19,6 +19,8 @@ export interface GoldenQueryCandidate {
 	prompt: string;
 	difficulty: GoldenDifficulty;
 	semblrActive: boolean;
+	mode?: "similarity" | "tool" | "text-match" | "hybrid";
+	tool_query?: string;
 }
 
 export interface PoolQuery {
@@ -28,6 +30,8 @@ export interface PoolQuery {
 	userTimestamp: number;
 	parentId?: string | null;
 	expandedRounds: string[];
+	mode?: "similarity" | "tool" | "text-match" | "hybrid";
+	tool_query?: string;
 }
 
 export interface PoolOptions {
