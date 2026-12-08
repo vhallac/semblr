@@ -8,7 +8,8 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "lint": "biome check",
+    "lint": "npm run lint:guard && biome check",
+    "lint:guard": "node -e \"const {execSync}=require('child_process'); const v=execSync('biome --version').toString().trim(); if(!/Version:\\s*2\\./.test(v)){console.error('ERROR: biome 2.x required, got: '+v+' (npx biome resolves to an unrelated npm stub — never use npx)'); process.exit(1);}\"",
     "lint:fix": "biome check --write",
     "knip": "knip",
     "test": "vitest run",
