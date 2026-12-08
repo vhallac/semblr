@@ -96,6 +96,66 @@ describe("ingest-golden-labels script", () => {
 		).toEqual(["Worksheet checkbox line could not be parsed for query-a.json: - [yes] older-a.json"]);
 	});
 
+	// claim: issue164-SC-5/re-baselined-artifact-records-snapshot-hash/ingest-with-a-corpus-flag-records-a-deterministic-hash-that-changes-with-corpus-content
+	it("SC-5: ingest with --corpus records a deterministic snapshot hash; without the flag the field is absent", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "semblr-ingest-snapshot-hash-test-"));
+		dirs.push(root);
+		const poolFile = path.join(root, "golden-pool.local.json");
+		const worksheetFile = path.join(root, "golden-worksheet.local.md");
+		const outFile = path.join(root, "golden-labels.local.json");
+		const corpusDir = path.join(root, "snapshot");
+		const roundsDir = path.join(corpusDir, "rounds");
+		fs.mkdirSync(roundsDir, { recursive: true });
+		fs.writeFileSync(
+			poolFile,
+			JSON.stringify({
+				kind: "golden-pool",
+				version: 1,
+				corpus: "snapshot",
+				source_pool: poolFile,
+				queries: [
+					{
+						query: "query-a.json",
+						prompt: "prompt a",
+						difficulty: "hard",
+						mode: "hybrid",
+						candidates: [{ file: "older-a.json", excerpt: "older a" }],
+					},
+				],
+			}),
+		);
+		fs.writeFileSync(worksheetFile, "# Golden worksheet\n\n## 1. query-a.json\n\n- [x] older-a.json (primary)\n");
+		fs.writeFileSync(path.join(roundsDir, "a.json"), JSON.stringify({ userPrompt: "alpha round text" }));
+		fs.writeFileSync(
+			path.join(corpusDir, "chain-read-stats.json"),
+			JSON.stringify({ version: 2, positionScores: [] }),
+		);
+		const runIngest = (extraArgs: string[] = []) =>
+			runIngestGoldenLabels({
+				args: ["--pool", poolFile, "--worksheet", worksheetFile, "--out", outFile, ...extraArgs],
+				stdout: { log: () => {}, warn: () => {} },
+			});
+
+		await expect(runIngest(["--corpus", corpusDir])).resolves.toBe(0);
+		const first = JSON.parse(fs.readFileSync(outFile, "utf-8"));
+		expect(first.snapshot_hash).toMatch(/^[0-9a-f]{64}$/);
+		// Determinism: identical corpus content hashes identically.
+		await expect(runIngest(["--corpus", corpusDir])).resolves.toBe(0);
+		expect(JSON.parse(fs.readFileSync(outFile, "utf-8")).snapshot_hash).toBe(first.snapshot_hash);
+
+		// Corpus content changes ⇒ hash changes.
+		fs.writeFileSync(path.join(roundsDir, "b.json"), JSON.stringify({ userPrompt: "second round" }));
+		await expect(runIngest(["--corpus", corpusDir])).resolves.toBe(0);
+		expect(JSON.parse(fs.readFileSync(outFile, "utf-8")).snapshot_hash).not.toBe(first.snapshot_hash);
+
+		// Mode taxonomy rides along with the re-baseline.
+		expect(JSON.parse(fs.readFileSync(outFile, "utf-8")).queries[0].mode).toBe("hybrid");
+
+		// No --corpus ⇒ no snapshot_hash key (legacy behavior unchanged).
+		await expect(runIngest()).resolves.toBe(0);
+		expect(JSON.parse(fs.readFileSync(outFile, "utf-8"))).not.toHaveProperty("snapshot_hash");
+	});
+
 	it("rejects multiple primary labels for one query", () => {
 		expect(() =>
 			parseWorksheetSelections(

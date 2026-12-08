@@ -5,7 +5,9 @@
  * - EXT-1: no BM25 index ⇒ hybrid/text-match skipped with reason, similarity still computed
  * - EXT-2: legacy artifact without mode defaults to similarity
  * - EXT-3: text-match ranks BM25 alone (tool path unchanged is protected by eval-retrieval.test.ts)
+ * - SC-3: golden reports carry one by_mode entry per declared mode, counted by evaluated query rows
  * - SC-4: hybrid ranking differs from pure-cosine ranking on a lexical-only fixture
+ * - SC-5: re-baselined artifact records the snapshot hash (see ingest-golden-labels.test.ts)
  */
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -202,6 +204,59 @@ describe("eval-retrieval hybrid tests", () => {
 	// queries — the BM25 tokenizer has no stopword list, so shared plain-English words
 	// would silently become lexical hits.
 	const testConfig = { ...loadSemblrConfig(), hybridSemanticWeight: 0.1 };
+
+	// claim: issue164-SC-3/per-mode-metrics-with-per-mode-n/by-mode-carries-one-entry-per-declared-mode-each-counted-by-its-evaluated-query-rows
+	it("SC-3: golden reports carry one by_mode entry per declared mode with that mode's evaluated query count", async () => {
+		const root = tmpDir();
+		const { corpusDir, roundsDir } = scaffold(root);
+		const outFile = path.join(root, "out", "eval.json");
+
+		// Three query rounds replayed against themselves-as-golden: two similarity,
+		// one hybrid. Only exact N per mode is pinned; metric values are incidental.
+		const makeQueryRound = (seed: number, turnIndex: number) =>
+			({
+				userPrompt: `sc-three golden query round number ${seed} carrying deliberately plenty of plain words so it easily clears the twenty word replay gate during evaluation`,
+				responseSequence: `response ${seed}`,
+				turnIndex,
+				userTimestamp: 10 * (turnIndex + 1),
+				promptEmbedding: [1, seed / 10],
+			}) satisfies RoundData;
+		const roundA = makeQueryRound(1, 0);
+		const roundB = makeQueryRound(2, 1);
+		const roundC = makeQueryRound(3, 2);
+		const fileA = writeRound(roundsDir, roundA);
+		const fileB = writeRound(roundsDir, roundB);
+		const fileC = writeRound(roundsDir, roundC);
+		fs.writeFileSync(
+			path.join(roundsDir, "index.csv"),
+			[
+				encodeEntry([1, 0.1], `${fileA}:prompt`),
+				encodeEntry([1, 0.2], `${fileB}:prompt`),
+				encodeEntry([1, 0.3], `${fileC}:prompt`),
+			].join("\n"),
+		);
+		const goldenFile = writeGoldenLabels(root, [
+			{ query: fileA, prompt: roundA.userPrompt, mode: "similarity", labels: ["not-in-index.json"] },
+			{ query: fileB, prompt: roundB.userPrompt, mode: "similarity", labels: ["not-in-index.json"] },
+			{ query: fileC, prompt: roundC.userPrompt, mode: "hybrid", labels: ["not-in-index.json"] },
+		]);
+
+		await expect(
+			runEvalRetrieval({
+				args: ["--corpus", corpusDir, "--out", outFile, "--golden", goldenFile],
+				outFile,
+				config: testConfig,
+				gitRev: "test-rev",
+				hostname: "host-h",
+			}),
+		).resolves.toBe(0);
+
+		const result = JSON.parse(fs.readFileSync(outFile, "utf-8"));
+		expect(result.counts.replayed).toBe(3);
+		expect(Object.keys(result.by_mode).sort()).toEqual(["hybrid", "similarity"]);
+		expect(result.by_mode.similarity.per_query).toHaveLength(2);
+		expect(result.by_mode.hybrid.per_query).toHaveLength(1);
+	});
 
 	// claim: issue164-SC-1/hybrid-ranks-through-production-blend/bm25-of-the-raw-prompt-is-blended-into-collect-search-round-scores-at-the-configured-semantic-weight
 	it("hybrid query ranks through the production blend: a lexically-matching round beats a perfect-cosine round", async () => {
