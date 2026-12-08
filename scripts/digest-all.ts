@@ -202,7 +202,7 @@ function healMissingPromptEmbedding(
  * would score it against the current-model query vector — a cross-model cosine
  * (zettel 7.3 forbids it).
  */
-const REINDEXABLE_INDEX_SUFFIXES = FORCING_INDEX_SUFFIXES;
+const _REINDEXABLE_INDEX_SUFFIXES = FORCING_INDEX_SUFFIXES;
 
 /**
  * True when an index row's filePath carries a label suffix (`:prompt`, ...).

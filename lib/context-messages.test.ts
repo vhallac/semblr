@@ -13,6 +13,12 @@ import {
 import { extractText } from "./message-content.ts";
 import { buildPromptEmbeddingInput, DEFAULT_PROMPT_NOISE_CLEANUP } from "./round-capture.ts";
 
+/** Narrows the hook's `userPrompt` for the strip round-trips; throws (fails the test) when null. */
+const requirePrompt = (up: string | null): string => {
+	if (up === null) throw new Error("userPrompt unexpectedly null");
+	return up;
+};
+
 describe("startsWithEnvironmentPreamble", () => {
 	it("returns true when content starts with [ENVIRONMENT]", () => {
 		expect(startsWithEnvironmentPreamble("[ENVIRONMENT]\nfoo")).toBe(true);
@@ -260,7 +266,7 @@ describe("stripEnvPreamble (issue #107 F3 query-domain parity)", () => {
 		// The derivation carries the preamble (pinned by the augmentation tests)…
 		expect(userPrompt).not.toBe(raw);
 		// …and stripping it recovers exactly what agent_end would save/embed.
-		expect(stripEnvPreamble(userPrompt!, envPreamble)).toBe(raw);
+		expect(stripEnvPreamble(requirePrompt(userPrompt), envPreamble)).toBe(raw);
 	});
 
 	it("round-trips multi-block array content to the text agent_end extracts", () => {
@@ -272,7 +278,7 @@ describe("stripEnvPreamble (issue #107 F3 query-domain parity)", () => {
 		expect(userPrompt).not.toBeNull();
 		// agent_end's extractAgentEndUserPrompt yields extractText(original content)
 		// for array content — the strip must recover exactly that.
-		expect(stripEnvPreamble(userPrompt!, envPreamble)).toBe(extractText(content));
+		expect(stripEnvPreamble(requirePrompt(userPrompt), envPreamble)).toBe(extractText(content));
 	});
 
 	it("recovers a leading fragment when the derived prompt was clipped (hash gate catches it)", () => {
@@ -284,7 +290,7 @@ describe("stripEnvPreamble (issue #107 F3 query-domain parity)", () => {
 		// persisting a vector over the wrong text.
 		const raw = Array.from({ length: 400 }, (_, i) => `word${i}`).join(" ");
 		const { userPrompt } = prepareContextMessages([{ role: "user", content: raw }], envPreamble);
-		const recovered = stripEnvPreamble(userPrompt!, envPreamble);
+		const recovered = stripEnvPreamble(requirePrompt(userPrompt), envPreamble);
 		expect(recovered).not.toBe(raw);
 		expect(raw.startsWith(recovered)).toBe(true);
 		expect(buildPromptEmbeddingInput(recovered).hash).not.toBe(buildPromptEmbeddingInput(raw).hash);
@@ -301,7 +307,7 @@ describe("stripEnvPreamble (issue #107 F3 query-domain parity)", () => {
 		const noisy = `Fix this:\n\`\`\`ts\n${fenceBody}\n\`\`\`\nthen run the tests.`;
 		for (const raw of [prose, noisy]) {
 			const { userPrompt } = prepareContextMessages([{ role: "user", content: raw }], envPreamble);
-			const queryInput = buildPromptEmbeddingInput(stripEnvPreamble(userPrompt!, envPreamble));
+			const queryInput = buildPromptEmbeddingInput(stripEnvPreamble(requirePrompt(userPrompt), envPreamble));
 			const storedInput = buildPromptEmbeddingInput(raw);
 			expect(queryInput.hash).toBe(storedInput.hash);
 			expect(queryInput.text).toBe(storedInput.text);
@@ -319,7 +325,7 @@ describe("stripEnvPreamble (issue #107 F3 query-domain parity)", () => {
 		const budget = 50;
 		const { userPrompt } = prepareContextMessages([{ role: "user", content: raw }], envPreamble);
 		const queryInput = buildPromptEmbeddingInput(
-			stripEnvPreamble(userPrompt!, envPreamble),
+			stripEnvPreamble(requirePrompt(userPrompt), envPreamble),
 			DEFAULT_PROMPT_NOISE_CLEANUP,
 			budget,
 		);
@@ -341,7 +347,7 @@ describe("stripEnvPreamble (issue #107 F3 query-domain parity)", () => {
 			{ type: "text", text: "describe the screenshot" },
 		];
 		const { userPrompt } = prepareContextMessages([{ role: "user", content }], envPreamble);
-		const recovered = stripEnvPreamble(userPrompt!, envPreamble);
+		const recovered = stripEnvPreamble(requirePrompt(userPrompt), envPreamble);
 		expect(recovered).toBe(" describe the screenshot");
 		expect(recovered).not.toBe(extractText(content));
 		expect(buildPromptEmbeddingInput(recovered).hash).not.toBe(buildPromptEmbeddingInput(extractText(content)).hash);

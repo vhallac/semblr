@@ -244,8 +244,8 @@ describe("two-phase render walk", () => {
 		renderProviders(registry, base);
 
 		expect(Object.isFrozen(captured)).toBe(true);
-		expect("semblr.later" in captured!).toBe(false);
-		expect(captured!["semblr.capture"]).toBeUndefined(); // own section not in its own view
+		expect("semblr.later" in (captured ?? {})).toBe(false);
+		expect(captured?.["semblr.capture"]).toBeUndefined(); // own section not in its own view
 	});
 
 	it("drops a throwing provider with a diagnostic and the build continues", () => {

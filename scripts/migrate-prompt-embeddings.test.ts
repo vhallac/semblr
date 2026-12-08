@@ -477,7 +477,7 @@ describe("final write: short-lock merge (#107 F2)", () => {
 			[3, 4], // prompt
 			[0, 5], // combined
 		];
-		const fetchImpl = vi.fn(async (input, init) => {
+		const fetchImpl = vi.fn(async (_input, init) => {
 			if (requests.length === 0) {
 				// Simulate a live session appending round-b while the migration
 				// re-embeds outside the lock — via the real runtime write path.

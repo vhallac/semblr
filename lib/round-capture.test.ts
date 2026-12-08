@@ -951,6 +951,6 @@ describe("isPromptOnlyRound / buildAgentEndRoundFile prompt-only skip (PR !131 F
 		const toolCalls = [{ name: "bash", arguments: "{}", result_summary: "ok" } as ToolCallDetail];
 		const saved = buildAgentEndRoundFile("question", [], undefined, toolCalls);
 		expect(saved).not.toBeNull();
-		expect(saved!.userPrompt).toBe("question");
+		expect(saved?.userPrompt).toBe("question");
 	});
 });

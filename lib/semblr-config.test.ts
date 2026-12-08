@@ -1,7 +1,7 @@
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe, expect, it } from "vitest";
-import { loadSemblrConfig, type SemblrConfigDeps } from "./semblr-config.ts";
+import { loadSemblrConfig } from "./semblr-config.ts";
 
 function fsFromFiles(files: Record<string, unknown>) {
 	const normalized = new Map(Object.entries(files).map(([filePath, content]) => [path.normalize(filePath), content]));

@@ -79,7 +79,9 @@ describe("persistAgentEndRound (issue #130 handler-ordering)", () => {
 		if (result.kind !== "saved") return;
 		expect(result.saved.userPrompt).toBe("fix the bug");
 		expect(result.saved.fileName.endsWith(".json")).toBe(true);
-		expect(JSON.parse(deps.fs.files.get(`/tmp/rounds/${result.saved.fileName}`)!).userPrompt).toBe("fix the bug");
+		const storedJson = deps.fs.files.get(`/tmp/rounds/${result.saved.fileName}`);
+		if (storedJson === undefined) throw new Error("round file not on disk");
+		expect(JSON.parse(storedJson).userPrompt).toBe("fix the bug");
 	});
 
 	it("no-prompt: empty prompt produces no file", () => {
@@ -196,7 +198,9 @@ describe("persistAgentEndRound (issue #130 handler-ordering)", () => {
 		if (result.kind !== "saved") return;
 		expect(result.postWriteError).toBe("bm25 exploded");
 		// The round file is on disk despite the downstream exception
-		const onDisk = JSON.parse(deps.fs.files.get(`/tmp/rounds/${result.saved.fileName}`)!);
+		const onDiskJson = deps.fs.files.get(`/tmp/rounds/${result.saved.fileName}`);
+		if (onDiskJson === undefined) throw new Error("round file not on disk despite downstream exception");
+		const onDisk = JSON.parse(onDiskJson);
 		expect(onDisk.userPrompt).toBe("fix the bug");
 		expect(onDisk.parentId).toBeNull();
 	});

@@ -140,8 +140,8 @@ export async function runStartupInlineEmbed(
 					const p = `${roundsDir}/${fileName}`;
 					const existing = JSON.parse(fs.readFileSync(p, "utf-8"));
 					existing.promptEmbedding = vec;
-					fs.writeFileSync(p + ".tmp." + process.pid, JSON.stringify(existing, null, 2));
-					fs.renameSync(p + ".tmp." + process.pid, p);
+					fs.writeFileSync(`${p}.tmp.${process.pid}`, JSON.stringify(existing, null, 2));
+					fs.renameSync(`${p}.tmp.${process.pid}`, p);
 				},
 			},
 			// F3 (PR !131): live-parity response budget — recovered embeddings are

@@ -194,7 +194,8 @@ function reaches(identity: string, deps: readonly string[], registry: ProviderRe
 	const seen = new Set<string>();
 	const stack = [...deps];
 	while (stack.length > 0) {
-		const current = stack.pop()!;
+		const current = stack.pop();
+		if (current === undefined) break;
 		if (current === identity) return true;
 		if (seen.has(current)) continue;
 		seen.add(current);
@@ -340,7 +341,7 @@ export function renderProviders(registry: ProviderRegistry, base: Omit<BuildCont
 		ordered.push(next);
 		remaining.delete(next.identity);
 		for (const dependent of dependents.get(next.identity) ?? []) {
-			indegree.set(dependent, indegree.get(dependent)! - 1);
+			indegree.set(dependent, (indegree.get(dependent) ?? 0) - 1);
 		}
 	}
 
