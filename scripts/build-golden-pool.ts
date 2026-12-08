@@ -190,6 +190,22 @@ export async function runBuildGoldenPool(options: RunBuildGoldenPoolOptions = {}
 	const universe = collectReplayableGoldenUniverse(rounds, queryInfo, weakEntries);
 	const universeByQuery = new Map(universe.map((query) => [query.query, query]));
 	const chosen = selectGoldenQueries(universe, { seed, count });
+	// R1.F1 (issue #164): the replayable universe carries no mode/tool_query —
+	// declared taxonomy lives only in an existing pool file, hand-declared by the
+	// operator. Carry it over, keyed by query, so a rebuild never strips it.
+	const declaredTaxonomy = new Map<string, Pick<GoldenPoolQuery, "mode" | "tool_query">>();
+	if (fsImpl.existsSync(resolvedOutFile)) {
+		try {
+			const existing = JSON.parse(fsImpl.readFileSync(resolvedOutFile, "utf-8")) as GoldenPoolFile;
+			for (const query of existing.queries ?? []) {
+				declaredTaxonomy.set(query.query, { mode: query.mode, tool_query: query.tool_query });
+			}
+		} catch (error) {
+			err.error(
+				`Existing pool file is not readable as a golden pool; rebuilding without declared mode/tool_query: ${resolvedOutFile} (${String(error)})`,
+			);
+		}
+	}
 	const pool: GoldenPoolFile = {
 		kind: "golden-pool",
 		version: 1,
@@ -202,8 +218,8 @@ export async function runBuildGoldenPool(options: RunBuildGoldenPoolOptions = {}
 				query: query.query,
 				prompt: query.prompt,
 				difficulty: query.difficulty,
-				mode: query.mode,
-				tool_query: query.tool_query,
+				mode: declaredTaxonomy.get(query.query)?.mode ?? query.mode,
+				tool_query: declaredTaxonomy.get(query.query)?.tool_query ?? query.tool_query,
 				candidates: poolCandidates(query, { index, rounds, seed: seed + indexOffset }).map((file) => ({
 					file,
 					excerpt: buildCandidateExcerpt(rounds.get(file) ?? {}),

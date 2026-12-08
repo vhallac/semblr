@@ -29,8 +29,6 @@ function defaultOutPath(): string {
 interface WorksheetSelection {
 	labels: string[];
 	primary: string | null;
-	mode?: string;
-	tool_query?: string;
 	warnings: string[];
 }
 
