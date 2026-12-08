@@ -96,7 +96,8 @@ function renderWorksheet(pool: GoldenPoolFile): string {
 		const candidates = query.candidates
 			.map((candidate) => `- [ ] ${candidate.file}\n      excerpt: ${candidate.excerpt}`)
 			.join("\n");
-		return `## ${index + 1}. ${query.query}\n\nPrompt:\n\n> ${query.prompt.replace(/\n/g, "\n> ")}\n\nDifficulty: ${query.difficulty}\n\nMark all true labels from the pool below by changing [ ] to [x]. Mark one selected round as (primary) on its checkbox line, for example: - [x] candidate.json (primary)\n\n${candidates}`;
+		const modeInfo = query.mode ? `Mode: ${query.mode}${query.tool_query ? ` (tool_query: ${query.tool_query})` : ""}\n\n` : "";
+		return `## ${index + 1}. ${query.query}\n\nPrompt:\n\n> ${query.prompt.replace(/\n/g, "\n> ")}\n\nDifficulty: ${query.difficulty}\n\n${modeInfo}Mark all true labels from the pool below by changing [ ] to [x]. Mark one selected round as (primary) on its checkbox line, for example: - [x] candidate.json (primary)\n\n${candidates}`;
 	});
 
 	return `# Golden worksheet\n\nSource pool: ${pool.source_pool}\nCorpus: ${pool.corpus}\n\n${sections.join("\n\n")}${sections.length ? "\n" : ""}`;
@@ -111,6 +112,8 @@ export interface GoldenPoolQuery {
 	query: string;
 	prompt: string;
 	difficulty: "miss" | "hard" | "control";
+	mode?: "similarity" | "tool" | "text-match" | "hybrid";
+	tool_query?: string;
 	candidates: GoldenPoolCandidate[];
 }
 
@@ -197,6 +200,8 @@ export async function runBuildGoldenPool(options: RunBuildGoldenPoolOptions = {}
 				query: query.query,
 				prompt: query.prompt,
 				difficulty: query.difficulty,
+				mode: query.mode,
+				tool_query: query.tool_query,
 				candidates: poolCandidates(query, { index, rounds, seed: seed + indexOffset }).map((file) => ({
 					file,
 					excerpt: buildCandidateExcerpt(rounds.get(file) ?? {}),

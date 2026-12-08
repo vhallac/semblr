@@ -28,6 +28,8 @@ function defaultOutPath(): string {
 interface WorksheetSelection {
 	labels: string[];
 	primary: string | null;
+	mode?: string;
+	tool_query?: string;
 	warnings: string[];
 }
 
@@ -76,6 +78,8 @@ export function parseWorksheetSelections(raw: string): Map<string, WorksheetSele
 	return selections;
 }
 
+export type GoldenMode = "similarity" | "tool" | "text-match" | "hybrid";
+
 export interface GoldenLabelsFile {
 	kind: "golden-labels";
 	version: 1;
@@ -86,7 +90,7 @@ export interface GoldenLabelsFile {
 		difficulty: string;
 		primary: string | null;
 		labels: string[];
-		mode?: "similarity" | "tool";
+		mode?: GoldenMode;
 		tool_query?: string;
 	}>;
 }
@@ -142,6 +146,8 @@ export async function runIngestGoldenLabels(options: RunIngestGoldenLabelsOption
 			difficulty: query.difficulty,
 			primary: selected.primary,
 			labels: [...new Set(selected.labels)],
+			...(query.mode ? { mode: query.mode } : {}),
+			...(query.tool_query ? { tool_query: query.tool_query } : {}),
 		};
 	});
 

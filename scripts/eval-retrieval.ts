@@ -89,7 +89,7 @@ export interface EvalRetrievalResult {
 	by_mode?: Partial<Record<GoldenRetrievalMode, EvalRetrievalModeResult>>;
 }
 
-type GoldenRetrievalMode = "similarity" | "tool";
+export type GoldenRetrievalMode = "similarity" | "tool" | "text-match" | "hybrid";
 
 export interface RunEvalRetrievalOptions extends ScriptConfigOptions {
 	args?: string[];
@@ -294,15 +294,16 @@ export async function runEvalRetrieval(options: RunEvalRetrievalOptions = {}): P
 	const outFile = options.outFile ?? parseArgValue(args, "--out");
 	const goldenFile = parseArgValue(args, "--golden");
 	const modeArg = parseArgValue(args, "--mode");
-	if (modeArg && modeArg !== "similarity" && modeArg !== "tool") {
-		err.error(`Invalid --mode: ${modeArg}. Expected similarity or tool.`);
+	const VALID_MODES: readonly GoldenRetrievalMode[] = ["similarity", "tool", "text-match", "hybrid"];
+	if (modeArg && !VALID_MODES.includes(modeArg as GoldenRetrievalMode)) {
+		err.error(`Invalid --mode: ${modeArg}. Expected similarity, tool, text-match, or hybrid.`);
 		return 1;
 	}
-	const modeFilter = modeArg as GoldenRetrievalMode | null;
+	const modeFilter = (modeArg as GoldenRetrievalMode | null) ?? null;
 
 	if (!corpusDir) {
 		err.error(
-			"Usage: npx tsx scripts/eval-retrieval.ts --corpus <dir> [--sessions <dir>] [--out <file>] [--golden <file>] [--mode <similarity|tool>]",
+			"Usage: npx tsx scripts/eval-retrieval.ts --corpus <dir> [--sessions <dir>] [--out <file>] [--golden <file>] [--mode <similarity|tool|text-match|hybrid>]",
 		);
 		return 1;
 	}
