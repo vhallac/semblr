@@ -239,6 +239,22 @@ describe("collectSearchRoundScores", () => {
 		expect(results).toHaveLength(0);
 	});
 
+	// claim: issue-153-BR-3/BR-3/skips_rows_whose_vector_dimension_differs_from_the_query_vector
+	// claim text: a row whose vector dimension does not match its query vector's dimension is skipped: never scored, never producing NaN.
+	// scenario: Scenario: Dimension-mismatched rows are skipped — Given an index row whose vector dimension differs from its query vector's dimension, When the scoring pass runs, Then the row is skipped and no score is produced for it
+	it("skips rows whose vector dimension differs from the query vector", () => {
+		const mixedIndex: IndexEntry[] = [
+			{ filePath: "rounds/abc.json:prompt", vector: [1, 0, 0] },
+			{ filePath: "rounds/def.json:round", vector: [0, 1] }, // 2-dim row against a 3-dim query vector
+			{ filePath: "rounds/ghi.json:summary", vector: [0, 0, 1] },
+		];
+		const results = collectSearchRoundScores(mixedIndex, [1, 0, 0], readRound);
+		expect(results.map((result) => result.fileName)).toEqual(["rounds/abc.json", "rounds/ghi.json"]);
+		expect(
+			results.every((result) => Number.isFinite(result.bestScore) && Number.isFinite(result.semanticScore)),
+		).toBe(true);
+	});
+
 	it("takes the best score per round file", () => {
 		// abc.json has two entries; prompt vector [1,0,0] matches query better than response [0.9,0.1,0]
 		const queryVec = [1, 0, 0];

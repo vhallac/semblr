@@ -126,6 +126,10 @@ function collectSearchRoundScoresWithVector(
 		.map((entry) => {
 			const queryVector = queryVectorForEntry(entry);
 			if (!queryVector) return null;
+			// A row written in another embedding model's space has a different
+			// vector dimension; scoring it against this query vector would read
+			// undefined lanes and produce NaN. Skip the row instead of scoring it.
+			if (queryVector.length !== entry.vector.length) return null;
 			const semanticScore = cosineSimilarity(queryVector, entry.vector);
 			const bm25Score = options.bm25Scores?.get(indexRoundFileFromPath(entry.filePath)) ?? 0;
 			const similarity = semanticWeight * semanticScore + (1 - semanticWeight) * bm25Score;
