@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { appendIndexRowToShards, embeddingClientDeps, loadMergedIndex, scoreInjectionRounds } from "../src/semblr.ts";
 import { loadShardVectorIndex } from "./index-io.ts";
 import type { IndexEntry } from "./index-storage.ts";
+import { collectSearchRoundScores } from "./search-interactions.ts";
 import { buildCurrentModelRowPredicate } from "./session-backfill.ts";
 import { createRound } from "./state.ts";
 
@@ -209,5 +210,34 @@ describe("injection per-model query vectors (#153)", () => {
 		// A new prompt re-embeds the configured and the foreign model once each.
 		await scoreInjectionRounds(cache, { ...params, userPrompt: "a different prompt" });
 		expect([...calls].sort()).toEqual(["model-a", "model-a", "model-b", "model-b"]);
+	});
+
+	// claim: issue-153-BR-4/BR-4/test_matches_collect_search_round_scores_per_round_on_a_single_model_fixture_with_a_dimension_mismatched_row
+	// claim text: The injection seam and the shared scoring helper produce identical per-round scores (values and order) on the same single-model rows, with a dimension-mismatched row skipped by both.
+	// scenario: Scenario: BR-4 single-model parity through the injection seam — Given a single-model single-host index with one well-formed row and one dimension-mismatched row, When the injection seam and the shared scoring helper score the same rows with the same query vector, Then per-round scores (values and order) are equal on both paths, and the mismatched row is skipped by both
+	it("matches collectSearchRoundScores per-round on a single-model fixture with a dimension-mismatched row", async () => {
+		const fixture: IndexEntry[] = [
+			{ filePath: "rounds/a.json:prompt", vector: [0.8, 0.6, 0], model: "model-a" },
+			// Dimension-mismatched row: the BR-3 guard must skip it on both scoring paths.
+			{ filePath: "rounds/m.json:prompt", vector: [0.5, 0.5, 0.5, 0.5], model: "model-a" },
+		];
+		// Unit query vector: normalize is the identity on it, so the seam's cached
+		// vector is bit-identical to the vector handed to the helper.
+		const queryVec = [1, 0, 0];
+		const scored = await scoreInjectionRounds(createRound(), {
+			userPrompt: "parity prompt through both scoring paths",
+			envPreamble: "",
+			index: fixture,
+			configuredModel: "model-a",
+			embedQuery: async () => queryVec,
+			readRound,
+		});
+		const viaHelper = collectSearchRoundScores(fixture, queryVec, readRound);
+		expect(scored).toEqual(viaHelper);
+		// Discriminating: the well-formed row scores 0.8 against [1,0,0], and the
+		// mismatched row is skipped — a missing guard would surface a NaN row here.
+		expect(scored.map((result) => result.fileName)).toEqual(["rounds/a.json"]);
+		expect(viaHelper.map((result) => result.fileName)).toEqual(["rounds/a.json"]);
+		expect(scored[0]!.bestScore).toBeCloseTo(0.8, 10);
 	});
 });
