@@ -3,6 +3,14 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
+import {
+	type Bm25Index,
+	bm25IndexPathForRoundsDir,
+	loadOrRebuildBm25Index,
+	normalizeBm25Scores,
+	ownBm25IndexPath,
+	scoreBm25Query,
+} from "../lib/bm25-index.ts";
 import { countWordsInMessageContent, shouldDropEmbedding } from "../lib/context-messages.ts";
 import { gatherSessionFiles, readCorpusRounds } from "../lib/eval-corpus.ts";
 import { collectWeakLabelExpansionsFromSessionJsonl } from "../lib/eval-labels.ts";
@@ -58,6 +66,8 @@ export interface EvalRetrievalCounts {
 	skipped_no_embedding: number;
 	skipped_no_timestamp: number;
 	skipped_no_labels: number;
+	/** Hybrid/text-match queries skipped because no usable BM25 index exists (issue #164 EXT-1). */
+	skipped_bm25_unavailable: number;
 }
 
 export interface EvalRetrievalPerQuery {
@@ -87,6 +97,8 @@ export interface EvalRetrievalResult {
 	noise_rate: number | null;
 	per_query: EvalRetrievalPerQuery[];
 	by_mode?: Partial<Record<GoldenRetrievalMode, EvalRetrievalModeResult>>;
+	/** Queries excluded from metrics with an explicit reason (issue #164 EXT-1); absent when empty. */
+	skipped_queries?: Array<{ query: string; mode: GoldenRetrievalMode; reason: string }>;
 }
 
 export type GoldenRetrievalMode = "similarity" | "tool" | "text-match" | "hybrid";
@@ -103,6 +115,11 @@ export interface RunEvalRetrievalOptions extends ScriptConfigOptions {
 	gitRev?: string;
 	/** Host id override for tests; defaults to the configured host id (`config.hostId`). */
 	hostname?: string;
+	/**
+	 * BM25 index seam (issue #164): `undefined` loads or rebuilds from the corpus
+	 * rounds dir; `null` forces the unavailable path so hybrid/text-match skip.
+	 */
+	bm25Index?: Bm25Index | null;
 }
 
 function loadGoldenLabels(filePath: string, fsImpl: typeof fs = fs): GoldenLabelsFile {
@@ -121,6 +138,10 @@ export function evaluateRetrieval(options: {
 	goldenLabels?: GoldenLabelsFile | null;
 	toolIndex?: readonly ToolIndexRow[];
 	modeFilter?: GoldenRetrievalMode | null;
+	/** Corpus BM25 index for hybrid/text-match ranking (issue #164); null/empty ⇒ those modes skip. */
+	bm25Index?: Bm25Index | null;
+	/** Production blend weight (`SEMBLR_CONFIG.hybridSemanticWeight`), used by the hybrid branch. */
+	hybridSemanticWeight?: number;
 	fsImpl?: typeof fs;
 }): EvalRetrievalResult {
 	const fsImpl = options.fsImpl ?? fs;
@@ -132,11 +153,16 @@ export function evaluateRetrieval(options: {
 		skipped_no_embedding: 0,
 		skipped_no_timestamp: 0,
 		skipped_no_labels: 0,
+		skipped_bm25_unavailable: 0,
 	};
 	const metricQueriesByMode = new Map<GoldenRetrievalMode, Array<{ labels: string[]; ranked: string[] }>>();
 	const perQueryByMode = new Map<GoldenRetrievalMode, EvalRetrievalPerQuery[]>();
 	const roundEntries = [...options.rounds.entries()].sort(([a], [b]) => a.localeCompare(b));
 	const goldenByQuery = new Map((options.goldenLabels?.queries ?? []).map((entry) => [entry.query, entry]));
+	const skippedQueries: Array<{ query: string; mode: GoldenRetrievalMode; reason: string }> = [];
+	// A BM25 index is available only when it was provided and actually covers documents;
+	// an empty document set scores nothing, which would masquerade as "no lexical hits".
+	const lexicalAvailable = Boolean(options.bm25Index && options.bm25Index.documentCount > 0);
 	const activeRoundEntries = options.goldenLabels
 		? roundEntries.filter(([roundFile]) => {
 				const entry = goldenByQuery.get(roundFile);
@@ -157,12 +183,23 @@ export function evaluateRetrieval(options: {
 			counts.skipped_short++;
 			continue;
 		}
-		if (mode === "similarity" && !round.promptEmbedding) {
+		// The hybrid channel needs the query embedding like similarity does (issue #164);
+		// text-match is lexical-only and never requires an embedding.
+		if ((mode === "similarity" || mode === "hybrid") && !round.promptEmbedding) {
 			counts.skipped_no_embedding++;
 			continue;
 		}
 		if (typeof round.userTimestamp !== "number") {
 			counts.skipped_no_timestamp++;
+			continue;
+		}
+		if ((mode === "hybrid" || mode === "text-match") && !lexicalAvailable) {
+			counts.skipped_bm25_unavailable++;
+			skippedQueries.push({
+				query: roundFile,
+				mode,
+				reason: "BM25 index unavailable — lexical ranking impossible without a corpus index",
+			});
 			continue;
 		}
 		const queryTimestamp = round.userTimestamp;
@@ -188,6 +225,37 @@ export function evaluateRetrieval(options: {
 								fileName: entry.hash,
 								bestScore: entry.matchedKeywordCount / entry.totalKeywords,
 							}));
+					})()
+				: (mode === "hybrid" || mode === "text-match")
+				? (() => {
+						// Issue #164 C2: hybrid goes through the production ordering —
+						// normalizeBm25Scores(scoreBm25Query(...)) blended into
+						// collectSearchRoundScores, exactly as src/semblr.ts searches.
+						// BM25 deliberately scores the RAW prompt (production F3).
+						const bm25Index = options.bm25Index as Bm25Index;
+						const bm25Scores = normalizeBm25Scores(scoreBm25Query(bm25Index, round.userPrompt ?? ""));
+						if (mode === "text-match") {
+							// Text-match ranks BM25 alone over the strictly-earlier
+							// candidates (C3). It cannot route through the collector:
+							// an empty bm25Scores map forces semanticWeight=1 there,
+							// which would silently evaluate non-matching queries as cosine.
+							const eligibleFiles = new Set(
+								filterCandidatesAsOf(options.index, options.rounds, roundFile, queryTimestamp).entries.map(
+									(entry) => indexRoundFileFromPath(entry.filePath),
+								),
+							);
+							return [...eligibleFiles]
+								.filter((fileName) => bm25Scores.has(fileName))
+								.sort((a, b) => (bm25Scores.get(b) ?? 0) - (bm25Scores.get(a) ?? 0))
+								.slice(0, 5)
+								.map((fileName) => ({ fileName, bestScore: bm25Scores.get(fileName) ?? 0 }));
+						}
+						return collectSearchRoundScores(
+							filterCandidatesAsOf(options.index, options.rounds, roundFile, queryTimestamp).entries,
+							round.promptEmbedding ?? [],
+							readRound,
+							{ bm25Scores, semanticWeight: options.hybridSemanticWeight ?? 0.7 },
+						).slice(0, 5);
 					})()
 				: collectSearchRoundScores(
 						filterCandidatesAsOf(options.index, options.rounds, roundFile, queryTimestamp).entries,
@@ -281,6 +349,7 @@ export function evaluateRetrieval(options: {
 		...(options.goldenLabels
 			? { by_mode: Object.fromEntries(modes.map((mode) => [mode, aggregateMode(mode)])) }
 			: {}),
+		...(skippedQueries.length > 0 ? { skipped_queries: skippedQueries } : {}),
 	};
 }
 
@@ -318,11 +387,31 @@ export async function runEvalRetrieval(options: RunEvalRetrievalOptions = {}): P
 	// single-host corpus the own artifact does not exist yet — fall back to the
 	// legacy `index-tools.fulltext.csv` so tool-mode eval works without a
 	// migration (single-host behavior is unchanged).
-	const hostId = options.hostname ?? resolveScriptConfig(options).hostId;
+	const scriptConfig = resolveScriptConfig(options);
+	const hostId = options.hostname ?? scriptConfig.hostId;
 	let toolIndexPath = ownToolIndexPath(roundsDir, hostId);
 	if (!fsImpl.existsSync(toolIndexPath)) {
 		const legacyToolPath = toolIndexPathForRoundsDir(roundsDir);
 		if (fsImpl.existsSync(legacyToolPath)) toolIndexPath = legacyToolPath;
+	}
+	// Issue #164: hybrid/text-match eval needs the corpus BM25 index. Prefer the
+	// host's own artifact with a legacy fallback (like the tool index above);
+	// otherwise rebuild deterministically in memory from the round files. Nothing
+	// is ever written — loadOrRebuildBm25Index keeps rebuilt indexes in memory,
+	// so the frozen snapshot on disk stays untouched.
+	let bm25Index: Bm25Index | null = options.bm25Index ?? null;
+	if (options.bm25Index === undefined) {
+		try {
+			let bm25Path = ownBm25IndexPath(roundsDir, hostId);
+			if (!fsImpl.existsSync(bm25Path)) {
+				const legacyBm25Path = bm25IndexPathForRoundsDir(roundsDir);
+				if (fsImpl.existsSync(legacyBm25Path)) bm25Path = legacyBm25Path;
+			}
+			const loaded = loadOrRebuildBm25Index(bm25Path, roundsDir, fsImpl);
+			bm25Index = loaded.documentCount > 0 ? loaded : null;
+		} catch {
+			bm25Index = null;
+		}
 	}
 	const statsPath = path.join(resolvedCorpusDir, "chain-read-stats.json");
 	const resolvedGoldenFile = goldenFile ? path.resolve(goldenFile.replace(/^~(?=$|\/)/, homedir())) : null;
@@ -371,8 +460,14 @@ export async function runEvalRetrieval(options: RunEvalRetrievalOptions = {}): P
 		goldenLabels,
 		toolIndex: loadToolIndex(toolIndexPath, fsImpl),
 		modeFilter,
+		bm25Index,
+		hybridSemanticWeight: scriptConfig.hybridSemanticWeight,
 		fsImpl,
 	});
+
+	for (const skipped of result.skipped_queries ?? []) {
+		err.error(`Skipping ${skipped.mode} query ${skipped.query}: ${skipped.reason}`);
+	}
 
 	const rendered = `${JSON.stringify(result, null, 2)}\n`;
 	if (outFile) {

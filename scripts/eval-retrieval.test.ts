@@ -222,6 +222,8 @@ describe("eval-retrieval script", () => {
 				skipped_no_embedding: 1,
 				skipped_no_timestamp: 1,
 				skipped_no_labels: 4,
+				// Issue #164 EXT-1 counter — zero for weak eval, which has no lexical modes.
+				skipped_bm25_unavailable: 0,
 			},
 			hit_at_5: 1,
 			recall_at_5: 1,
@@ -764,7 +766,8 @@ describe("eval-retrieval script", () => {
 			runEvalRetrieval({ args: [], stderr: { error: (line: string) => stderr.push(line) } }),
 		).resolves.toBe(1);
 		expect(stderr).toEqual([
-			"Usage: npx tsx scripts/eval-retrieval.ts --corpus <dir> [--sessions <dir>] [--out <file>] [--golden <file>] [--mode <similarity|tool>]",
+			// Issue #164: mode vocabulary widened to include hybrid and text-match.
+			"Usage: npx tsx scripts/eval-retrieval.ts --corpus <dir> [--sessions <dir>] [--out <file>] [--golden <file>] [--mode <similarity|tool|text-match|hybrid>]",
 		]);
 	});
 

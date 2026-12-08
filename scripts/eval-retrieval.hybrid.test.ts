@@ -1,12 +1,16 @@
 /**
  * Tests for issue #164 — golden eval mode plumbing:
+ * - SC-1: hybrid queries rank through the production blend (BM25 + cosine)
  * - SC-2: mode and tool_query survive the round-trip (pool → worksheet → ingest → eval)
+ * - EXT-1: no BM25 index ⇒ hybrid/text-match skipped with reason, similarity still computed
  * - EXT-2: legacy artifact without mode defaults to similarity
+ * - EXT-3: text-match ranks BM25 alone (tool path unchanged is protected by eval-retrieval.test.ts)
  */
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { loadSemblrConfig } from "../lib/semblr-config.ts";
 import { createRoundFilePath } from "../lib/hash.ts";
 import type { RoundData } from "../lib/round-data.ts";
 import { createDefaultStatsState } from "../lib/stats.ts";
@@ -162,5 +166,250 @@ describe("eval-retrieval hybrid tests", () => {
 		expect(result.by_mode.similarity).toBeDefined();
 		expect(result.by_mode.similarity.per_query).toHaveLength(1);
 		expect(result.by_mode.similarity.per_query[0].query).toBe(queryFile);
+	});
+
+	/** Scaffolding shared by the unit-002 tests: corpus dir, stats file, golden-label writer. */
+	function scaffold(root: string) {
+		const corpusDir = path.join(root, "snapshot");
+		const roundsDir = path.join(corpusDir, "rounds");
+		fs.mkdirSync(roundsDir, { recursive: true });
+		fs.writeFileSync(
+			path.join(corpusDir, "chain-read-stats.json"),
+			JSON.stringify(createDefaultStatsState("2026-06-12T03:01:09.000Z"), null, 2),
+		);
+		return { corpusDir, roundsDir };
+	}
+
+	function writeGoldenLabels(
+		root: string,
+		queries: Array<{ query: string; prompt: string; mode: string; labels: string[] }>,
+	): string {
+		const goldenFile = path.join(root, "golden-labels.json");
+		fs.writeFileSync(
+			goldenFile,
+			JSON.stringify({
+				kind: "golden-labels",
+				version: 1,
+				source_pool: "/tmp/pool.json",
+				queries: queries.map((entry) => ({ difficulty: "hard", ...entry })),
+			}),
+		);
+		return goldenFile;
+	}
+
+	// Blend weight pinned low so the fixtures' lexical evidence decisively reorders
+	// candidates (condition (1-w)·bB > w·(1-cosGap) holds for every positive BM25
+	// score, since normalizeBm25Scores maps positive inputs above 0.5).
+	// Fixture vocabularies are deliberately disjoint between non-matching rounds and
+	// queries — the BM25 tokenizer has no stopword list, so shared plain-English words
+	// would silently become lexical hits.
+	const testConfig = { ...loadSemblrConfig(), hybridSemanticWeight: 0.1 };
+
+	// claim: issue164-SC-1/hybrid-ranks-through-production-blend/bm25-of-the-raw-prompt-is-blended-into-collect-search-round-scores-at-the-configured-semantic-weight
+	it("hybrid query ranks through the production blend: a lexically-matching round beats a perfect-cosine round", async () => {
+		const root = tmpDir();
+		const { corpusDir, roundsDir } = scaffold(root);
+		const outFile = path.join(root, "out", "eval.json");
+
+		// Older round: perfect cosine match ([1,0]), vocabulary disjoint from the query.
+		const olderRound = {
+			userPrompt:
+				"kitchen appliances gardening pottery fishing chess architecture nebulae trombone marimba clockwork pelican velveteen zucchini harvest lantern brisket cobblestone marigold hickory wisteria juniper saffron basilica",
+			responseSequence: "older",
+			turnIndex: 0,
+			userTimestamp: 10,
+			promptEmbedding: [1, 0],
+		} satisfies RoundData;
+		// Lexical round: weak cosine ([0.2, 0.98]) but carries the query's anchor tokens.
+		const lexicalRound = {
+			userPrompt:
+				"qzrkblzpq snicketwarp plebbling frabjoost zibblezoo mingwhop drozzlewick fizzlebang thrummock wubbajab plympton qzrkblzpq snicketwarp plebbling frabjoost zibblezoo mingwhop drozzlewick fizzlebang thrummock wubbajab plympton",
+			responseSequence: "older qzrkblzpq",
+			turnIndex: 1,
+			userTimestamp: 20,
+			promptEmbedding: [0.2, 0.98],
+		} satisfies RoundData;
+		const queryRound = {
+			userPrompt:
+				"qzrkblzpq snicketwarp plebbling frabjoost zibblezoo mingwhop drozzlewick fizzlebang thrummock wubbajab plympton qzrkblzpq snicketwarp plebbling frabjoost zibblezoo mingwhop drozzlewick fizzlebang thrummock",
+			responseSequence: "query",
+			turnIndex: 2,
+			userTimestamp: 30,
+			promptEmbedding: [1, 0],
+		} satisfies RoundData;
+
+		const olderFile = writeRound(roundsDir, olderRound);
+		const lexicalFile = writeRound(roundsDir, lexicalRound);
+		const queryFile = writeRound(roundsDir, queryRound);
+		fs.writeFileSync(
+			path.join(roundsDir, "index.csv"),
+			[
+				encodeEntry([1, 0], `${olderFile}:prompt`),
+				encodeEntry([0.2, 0.98], `${lexicalFile}:prompt`),
+				encodeEntry([1, 0], `${queryFile}:prompt`),
+			].join("\n"),
+		);
+		const goldenFile = writeGoldenLabels(root, [
+			{ query: queryFile, prompt: queryRound.userPrompt, mode: "hybrid", labels: [lexicalFile] },
+		]);
+
+		await expect(
+			runEvalRetrieval({
+				args: ["--corpus", corpusDir, "--out", outFile, "--golden", goldenFile],
+				outFile,
+				config: testConfig,
+				gitRev: "test-rev",
+				hostname: "host-h",
+			}),
+		).resolves.toBe(0);
+
+		const result = JSON.parse(fs.readFileSync(outFile, "utf-8"));
+		// Pure cosine would rank olderFile first (score 1 vs 0.2); the blend must
+		// surface the lexically-matching round instead — proof the lexical channel ran.
+		expect(result.by_mode.hybrid.hit_at_5).toBe(1);
+		expect(result.by_mode.hybrid.per_query[0].top5[0].file).toBe(lexicalFile);
+	});
+
+	// claim: issue164-EXT-1/no-bm25-index-skips-affected-modes-with-reason/unavailable-lexical-index-skips-hybrid-and-text-match-while-similarity-still-computes
+	it("no BM25 index: hybrid and text-match skip with a reason, similarity metrics still compute", async () => {
+		const root = tmpDir();
+		const { corpusDir, roundsDir } = scaffold(root);
+		const outFile = path.join(root, "out", "eval.json");
+		const stderrLines: string[] = [];
+
+		const olderRound = {
+			userPrompt:
+				"shared older round used as the relevant label for every mode in this unavailability fixture evaluation run",
+			responseSequence: "older response",
+			turnIndex: 0,
+			userTimestamp: 10,
+			promptEmbedding: [1, 0],
+		} satisfies RoundData;
+		const makeQuery = (text: string, turnIndex: number, userTimestamp: number) => ({
+			userPrompt: `${text} padded with enough filler words to clear the twenty word replay gate for these eval fixtures`,
+			responseSequence: "query response",
+			turnIndex,
+			userTimestamp,
+			promptEmbedding: [1, 0],
+		} satisfies RoundData);
+		const simRound = makeQuery("similarity probe round for the missing lexical index scenario", 1, 20);
+		const hybRound = makeQuery("hybrid probe round for the missing lexical index scenario", 2, 21);
+		const txtRound = makeQuery("text match probe round for the missing lexical index scenario", 3, 22);
+
+		const olderFile = writeRound(roundsDir, olderRound);
+		const simFile = writeRound(roundsDir, simRound);
+		const hybFile = writeRound(roundsDir, hybRound);
+		const txtFile = writeRound(roundsDir, txtRound);
+		fs.writeFileSync(
+			path.join(roundsDir, "index.csv"),
+			[
+				encodeEntry([1, 0], `${olderFile}:prompt`),
+				encodeEntry([1, 0], `${simFile}:prompt`),
+				encodeEntry([1, 0], `${hybFile}:prompt`),
+				encodeEntry([1, 0], `${txtFile}:prompt`),
+			].join("\n"),
+		);
+		const goldenFile = writeGoldenLabels(root, [
+			{ query: simFile, prompt: simRound.userPrompt, mode: "similarity", labels: [olderFile] },
+			{ query: hybFile, prompt: hybRound.userPrompt, mode: "hybrid", labels: [olderFile] },
+			{ query: txtFile, prompt: txtRound.userPrompt, mode: "text-match", labels: [olderFile] },
+		]);
+
+		await expect(
+			runEvalRetrieval({
+				args: ["--corpus", corpusDir, "--out", outFile, "--golden", goldenFile],
+				outFile,
+				bm25Index: null,
+				stderr: { error: (message: string) => stderrLines.push(message) },
+				gitRev: "test-rev",
+				hostname: "host-h",
+			}),
+		).resolves.toBe(0);
+
+		const result = JSON.parse(fs.readFileSync(outFile, "utf-8"));
+		expect(result.counts.skipped_bm25_unavailable).toBe(2);
+		// Skip order follows filename iteration, not timestamps — compare per query.
+		expect(result.skipped_queries).toHaveLength(2);
+		for (const entry of [
+			{ query: hybFile, mode: "hybrid" },
+			{ query: txtFile, mode: "text-match" },
+		]) {
+			const skip = (result.skipped_queries as Array<{ query: string; mode: string; reason: string }>).find(
+				(candidate) => candidate.query === entry.query,
+			);
+			expect(skip?.mode).toBe(entry.mode);
+			expect(skip?.reason).toContain("BM25 index unavailable");
+		}
+		// Similarity still runs; the affected modes report an empty per-query set.
+		expect(result.by_mode.similarity.per_query).toHaveLength(1);
+		expect(result.by_mode.hybrid.per_query).toHaveLength(0);
+		expect(result.by_mode["text-match"].per_query).toHaveLength(0);
+		// The reason is reported on stderr, not silently swallowed.
+		expect(stderrLines.join("\n")).toContain(`Skipping hybrid query ${hybFile}`);
+		expect(stderrLines.join("\n")).toContain(`Skipping text-match query ${txtFile}`);
+	});
+
+	// claim: issue164-EXT-3/text-match-ranks-bm25-alone/candidates-without-lexical-hits-are-excluded-even-with-perfect-cosine
+	it("text-match ranks BM25 alone: a perfect-cosine round without term hits never enters the ranking", async () => {
+		const root = tmpDir();
+		const { corpusDir, roundsDir } = scaffold(root);
+		const outFile = path.join(root, "out", "eval.json");
+
+		// Vocabulary disjoint from the query's anchor tokens — otherwise shared plain-English
+		// words would give this round genuine BM25 hits.
+		const cosineOnlyRound = {
+			userPrompt:
+				"embankment frequency algorithm compendium limerick basalt sycamore gossamer penthouse kaleidoscope ventilate harmonica embankment frequency algorithm compendium limerick basalt sycamore gossamer penthouse kaleidoscope",
+			responseSequence: "older",
+			turnIndex: 0,
+			userTimestamp: 10,
+			promptEmbedding: [1, 0],
+		} satisfies RoundData;
+		const lexicalRound = {
+			userPrompt:
+				"wovragletar ziggurquatrain sploregast bumblefroot clatteredonium fizzledamp wugglethrall yakkitywack flongberg splendifuntious wovragletar ziggurquatrain sploregast bumblefroot clatteredonium fizzledamp wugglethrall yakkitywack flongberg splendifuntious",
+			responseSequence: "older wovragletar",
+			turnIndex: 1,
+			userTimestamp: 20,
+			promptEmbedding: [0.1, 0.995],
+		} satisfies RoundData;
+		const queryRound = {
+			userPrompt:
+				"wovragletar ziggurquatrain sploregast bumblefroot clatteredonium fizzledamp wugglethrall yakkitywack flongberg splendifuntious wovragletar ziggurquatrain sploregast bumblefroot clatteredonium fizzledamp wugglethrall yakkitywack flongberg splendifuntious ziggurquatrain",
+			responseSequence: "query",
+			turnIndex: 2,
+			userTimestamp: 30,
+			promptEmbedding: [1, 0],
+		} satisfies RoundData;
+
+		const cosineFile = writeRound(roundsDir, cosineOnlyRound);
+		const lexicalFile = writeRound(roundsDir, lexicalRound);
+		const queryFile = writeRound(roundsDir, queryRound);
+		fs.writeFileSync(
+			path.join(roundsDir, "index.csv"),
+			[
+				encodeEntry([1, 0], `${cosineFile}:prompt`),
+				encodeEntry([0.1, 0.995], `${lexicalFile}:prompt`),
+				encodeEntry([1, 0], `${queryFile}:prompt`),
+			].join("\n"),
+		);
+		const goldenFile = writeGoldenLabels(root, [
+			{ query: queryFile, prompt: queryRound.userPrompt, mode: "text-match", labels: [lexicalFile] },
+		]);
+
+		await expect(
+			runEvalRetrieval({
+				args: ["--corpus", corpusDir, "--out", outFile, "--golden", goldenFile],
+				outFile,
+				gitRev: "test-rev",
+				hostname: "host-h",
+			}),
+		).resolves.toBe(0);
+
+		const result = JSON.parse(fs.readFileSync(outFile, "utf-8"));
+		const top5 = result.by_mode["text-match"].per_query[0].top5;
+		// BM25-alone: only lexically-matching rounds are ranked at all.
+		expect(top5.map((entry: { file: string }) => entry.file)).toEqual([lexicalFile]);
+		expect(top5[0].score).toBeGreaterThan(0);
 	});
 });
