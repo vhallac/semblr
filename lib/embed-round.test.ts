@@ -131,7 +131,7 @@ function makeDeps(overrides: Partial<EmbedRoundDeps> = {}) {
 describe("embedRound (shared F4+F6 policy core)", () => {
 	it("full path: cleans and stamps the prompt, clips the response, stores the raw combined vector", async () => {
 		const { deps, embeddedTexts, rows, stored } = makeDeps();
-		const prompt = "explain the siege\n```python\n" + "y = 2\n".repeat(120) + "```";
+		const prompt = `explain the siege\n\`\`\`python\n${"y = 2\n".repeat(120)}\`\`\``;
 		const result = await embedRound(
 			{
 				fileName: "r.json",
@@ -170,7 +170,9 @@ describe("embedRound (shared F4+F6 policy core)", () => {
 		expect(result.promptDropped).toBe(true);
 		expect(embeddedTexts).toEqual(["then it is done"]);
 		expect(rows.map((r) => r.label)).toEqual(["s.json:response"]);
-		const mag = Math.sqrt(stored.get("s.json")!.reduce((s, x) => s + x * x, 0));
+		const storedVec = stored.get("s.json");
+		if (!storedVec) throw new Error("missing s.json vector");
+		const mag = Math.sqrt(storedVec.reduce((s, x) => s + x * x, 0));
 		expect(mag).toBeCloseTo(1, 5);
 		expect(result.promptEmbedding).toEqual(stored.get("s.json"));
 	});
@@ -226,7 +228,8 @@ describe("embedRound (shared F4+F6 policy core)", () => {
 		);
 		expect(result.promptDropped).toBe(false);
 		expect(promptEmbeds).toHaveLength(1);
-		const promptRow = rows.find((r) => r.label === "v.json:prompt")!;
+		const promptRow = rows.find((r) => r.label === "v.json:prompt");
+		if (!promptRow) throw new Error("missing v.json:prompt row");
 		// the core normalizes the prompt vector before appending, as agent_end does
 		const mag = Math.sqrt(promptRow.vec.reduce((sum, x) => sum + x * x, 0));
 		expect(mag).toBeCloseTo(1, 5);

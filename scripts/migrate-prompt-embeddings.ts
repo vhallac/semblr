@@ -242,7 +242,7 @@ export async function runPromptEmbeddingsMigration(options: MigratePromptEmbeddi
 		const current = buildPromptEmbeddingInput(userPrompt, noiseOptions, config.embeddingMaxTokens);
 		const existingHash = splitVectorIndexMetadata(line.slice(firstComma + 1)).embeddingInputHash;
 		const bareHash = existingHash !== undefined ? bareEmbeddingInputHash(existingHash) : undefined;
-		const hasAssumedStamp = existingHash !== undefined && existingHash.startsWith(ASSUMED_STAMP_PREFIX);
+		const hasAssumedStamp = existingHash?.startsWith(ASSUMED_STAMP_PREFIX);
 		// Provenance discriminator (#107 F1): round.json gains `promptVecHash` with the
 		// #107 F3 capture fix, so its absence marks a legacy capture whose :prompt vector
 		// was computed from the hook's augmented prompt. A plain stamp cannot vouch for

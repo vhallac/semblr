@@ -34,7 +34,7 @@ describe("merged shard reads (#149)", () => {
 	});
 
 	const writeShard = (shard: string, lines: string[]) =>
-		fs.writeFileSync(path.join(tempDir, shard), lines.join("\n") + "\n");
+		fs.writeFileSync(path.join(tempDir, shard), `${lines.join("\n")}\n`);
 
 	it("loads entries from all shards in sorted order; empty dir and empty set yield empty", () => {
 		expect(loadIndexFromShards(tempDir)).toEqual([]); // empty shard set
@@ -260,7 +260,7 @@ describe("countIndexLines", () => {
 	it("matches loadIndexFromPath entry count on realistic rows", () => {
 		const b64 = Buffer.from(JSON.stringify([0.1])).toString("base64url");
 		const p = path.join(tempDir, "index.csv");
-		fs.writeFileSync(p, Array.from({ length: 5 }, (_, i) => `${b64},rounds/r${i}.json`).join("\n") + "\n");
+		fs.writeFileSync(p, `${Array.from({ length: 5 }, (_, i) => `${b64},rounds/r${i}.json`).join("\n")}\n`);
 		expect(countIndexLines(p, fs, 8)).toBe(loadIndexFromPath(p, fs, 8).length);
 	});
 });

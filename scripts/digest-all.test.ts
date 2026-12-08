@@ -1392,10 +1392,10 @@ describe("digest-all script", () => {
 		);
 		fs.writeFileSync(
 			indexPath,
-			[
+			`${[
 				encodeVectorIndexLine([0.25, 0.5], `${roundFile}:prompt`, "openai/text-embedding-3-small"),
 				encodeVectorIndexLine([0.75, 0.125], `${roundFile}:response`, "openai/text-embedding-3-small"),
-			].join("\n") + "\n",
+			].join("\n")}\n`,
 		);
 		const linesBefore = readIndexLines(indexPath);
 
@@ -1769,11 +1769,11 @@ describe("digest-all script", () => {
 		// read would also count, but a populated index exercises the dedup path).
 		fs.writeFileSync(
 			indexPath,
-			encodeVectorIndexLine(
+			`${encodeVectorIndexLine(
 				[0.1, 0.2],
 				"00000000000000000000000000000000.json:prompt",
 				"openai/text-embedding-3-small",
-			) + "\n",
+			)}\n`,
 		);
 		// Seed a valid bm25 sidecar so the run's single load actually reads it
 		// (loadBm25Index skips a missing file without a read).
@@ -1958,7 +1958,7 @@ describe("digest-all script", () => {
 		fs.writeFileSync(indexPath, `${seedRows.join("\n")}\n`);
 
 		const requests: unknown[] = [];
-		const { fsImpl, opens, renames, reads } = spyFs();
+		const { fsImpl, opens, renames } = spyFs();
 		await expect(
 			runDigestAll({
 				sessionsDir,

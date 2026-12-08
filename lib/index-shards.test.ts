@@ -170,7 +170,7 @@ describe("adoptOwnShard", () => {
 		// the rename: existsSync passes once, then renameSync fails.
 		let existsCalls = 0;
 		const fsImpl = {
-			existsSync: (p: string) => {
+			existsSync: (_p: string) => {
 				existsCalls++;
 				return existsCalls === 1;
 			},

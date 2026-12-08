@@ -5,7 +5,6 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { forcingReproducibleSuffixes } from "./embed-round.ts";
 import { createRoundFilePath } from "./hash.ts";
 import type { VectorIndexEntry } from "./index-io.ts";
-import { parsePiSessionJsonl } from "./pi-session.ts";
 import {
 	buildAgentEndEmbeddingTexts,
 	buildAgentEndRoundFile,
@@ -379,8 +378,9 @@ describe("session-backfill", () => {
 			expect(written.promptEmbedding).toBeDefined();
 			// live scale convention: rows are normalized, the stored promptEmbedding
 			// is the raw combined vector (embed returns [len, 3], so rows have magnitude √2)
-			const responseRowVec = rows.find(([label]) => label === `${fileName}:response`)![1];
-			const promptRowVec = rows.find(([label]) => label === `${fileName}:prompt`)![1];
+			const responseRowVec = rows.find(([label]) => label === `${fileName}:response`)?.[1];
+			const promptRowVec = rows.find(([label]) => label === `${fileName}:prompt`)?.[1];
+			if (!promptRowVec) throw new Error("missing :prompt row");
 			const rowMag = Math.sqrt(promptRowVec.reduce((s: number, x: number) => s + x * x, 0));
 			expect(rowMag).toBeCloseTo(1, 5);
 			expect(written.promptEmbedding).not.toEqual(responseRowVec);
@@ -533,7 +533,7 @@ describe("session-backfill", () => {
 
 		it("F4 parity: prompt goes through buildPromptEmbeddingInput cleanup and the :prompt row carries the hash stamp", async () => {
 			const sessionFile = writeSessionFile(tmp, [
-				userMsg("explain this\n```python\n" + "x = 1\n".repeat(200) + "```"),
+				userMsg(`explain this\n\`\`\`python\n${"x = 1\n".repeat(200)}\`\`\``),
 				// F1 (PR !131): a prompt-only session tail is no longer recovered —
 				// the fixture needs a response to produce a fileable round.
 				assistantMsg("the answer"),
@@ -736,7 +736,8 @@ describe("session-backfill", () => {
 		// and missed this file.
 		fs.mkdirSync(roundsDir, { recursive: true });
 		const live = buildAgentEndRoundFile("marker q", ["marker a\nround_needs_followup"], undefined, []);
-		fs.writeFileSync(path.join(roundsDir, live!.fileName), "{}");
+		if (!live?.fileName) throw new Error("round file name missing");
+		fs.writeFileSync(path.join(roundsDir, live.fileName), "{}");
 		const { missing, scanned, skippedComplete } = findMissingRounds(sessionFile, roundsDir);
 		expect(skippedComplete).toBe(true);
 		expect(missing).toEqual([]);
@@ -756,8 +757,9 @@ describe("session-backfill", () => {
 		// otherwise be classified as a live source (F3 gating).
 		const outcome = backfillMissingRounds(sessionFile, roundsDir, fs, { liveWindowMs: 0 });
 		const live = buildAgentEndRoundFile("marker q", ["marker a\nround_needs_followup"], undefined, []);
-		expect(outcome.recoveredFiles).toEqual([live!.fileName]);
-		const stored = JSON.parse(fs.readFileSync(path.join(roundsDir, live!.fileName), "utf-8")) as {
+		if (!live?.fileName) throw new Error("round file name missing");
+		expect(outcome.recoveredFiles).toEqual([live.fileName]);
+		const stored = JSON.parse(fs.readFileSync(path.join(roundsDir, live.fileName), "utf-8")) as {
 			responseSequence: string;
 			needsFollowup: boolean;
 		};
@@ -1128,8 +1130,8 @@ describe("buildBackfillCandidates cutoff gating (unit-002)", () => {
 	}
 
 	it("drops files at-or-below the cutoff and keeps newer ones", () => {
-		const old_ = makeFile("old.jsonl", 1000);
-		const at = makeFile("at.jsonl", 2000);
+		const _old_ = makeFile("old.jsonl", 1000);
+		const _at = makeFile("at.jsonl", 2000);
 		const newer = makeFile("newer.jsonl", 3000);
 		const current = makeFile("cur.jsonl", 10_000);
 		expect(buildBackfillCandidates(tmp, current, undefined, fs, { cutoffMs: 2000 })).toEqual([newer]);
@@ -1149,7 +1151,7 @@ describe("buildBackfillCandidates cutoff gating (unit-002)", () => {
 	});
 
 	it("applies the register cutoff via stateDir", () => {
-		const a = makeFile("a.jsonl", 1000);
+		const _a = makeFile("a.jsonl", 1000);
 		const b = makeFile("b.jsonl", 5000);
 		const current = makeFile("cur.jsonl", 10_000);
 		saveScanCutoff(stateDir, tmp, 2000);

@@ -82,7 +82,7 @@ beforeEach(() => {
 // session manager pointed at the given session file.
 async function runSessionStart(sessionFile: string, currentFile = sessionFile): Promise<string[]> {
 	const statuses: string[] = [];
-	await sessionStartHandler!(
+	await sessionStartHandler?.(
 		{ reason: "startup" },
 		{
 			ui: { setStatus: (_source: string, message: string) => statuses.push(message) },
@@ -427,8 +427,8 @@ describe("runStartupBackfill own-shard read cost (R2.F2, issue #136)", () => {
 		// attributable to the branch. The stranded round contributes none.
 		const toolRows = loadToolIndex(toolIndexPath);
 		expect(toolRows).toHaveLength(1);
-		expect(toolRows[0]!.toolName).toBe("bash");
-		expect(toolRows[0]!.hash).toBe(recovered);
+		expect(toolRows[0]?.toolName).toBe("bash");
+		expect(toolRows[0]?.hash).toBe(recovered);
 		// After-recovery scan trigger: the scan ran on recoveredFiles>0 (skipped
 		// is false) and the inline pass embedded BOTH the recovered round AND the
 		// pre-existing stranded round in one go — the final wording from unit-001.

@@ -78,7 +78,7 @@ function extractUserTextFromMessages(value: unknown): string | null {
 
 	for (let i = messages.length - 1; i >= 0; i--) {
 		const msg = messages[i];
-		if (!msg || msg.role !== "user") continue;
+		if (msg?.role !== "user") continue;
 		const text = textFromContent(msg.content);
 		if (text) return text;
 	}
