@@ -24,6 +24,7 @@ One indexed line per decision. Newest at the top.
 
 ## Performance and correctness invariants
 
+- 027 — Injection scores each row in its own model's vector space — proposed
 - 015 — Atomic file writes: tmp+rename — accepted
 - 014 — Hoist-once artifact loading — accepted
 - 013 — Context budget charging: charged == injected — accepted
