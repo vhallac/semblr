@@ -422,9 +422,11 @@ export function embeddingClientDeps(ctx: ExtensionContext, embeddingModel = SEMB
 // model reuses the exact cached query vector (never re-normalized —
 // re-normalizing a unit vector drifts the cached vector, assumption A-2);
 // foreign models embed the same derived input through their own client deps
-// and are cached per prompt next to lastContextVec. A model whose embedding
-// rejects is omitted from the map — the scoring pass skips its rows (the tool
-// path's failedModels semantics, never a hard failure).
+// and are cached per prompt next to lastContextVec. A foreign model whose
+// embedding rejects is omitted from the map — the scoring pass skips its rows
+// (the tool path's failedModels semantics). The configured model's embed is
+// not settled: its rejection throws out of this seam, and the context hook
+// degrades the injection path to recency-only.
 // ────────────────────────────────────────────
 
 /** The cache fields the injection query-vector seam reads and mutates on RoundState. */

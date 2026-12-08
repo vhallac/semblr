@@ -10,13 +10,13 @@ Decision 023's merged read surface returns rows from several embedding models, b
 
 - **One query vector per model present in the merged index.** The configured model reuses the exact cached query vector (never re-normalized — re-normalizing an already-unit vector would drift it); foreign models embed the same derived query input (decision 001's derivation) via their own provider client deps.
 - **Per-prompt caching in `RoundState`**, next to the configured model's cached query vector, so a foreign model is embedded at most once per prompt rather than once per tool turn. Models whose rows appear mid-cycle are embedded on cache hits too, never left unscored for the rest of the cycle.
-- **Rows of a model whose query embedding rejected are skipped** — the tool path's failed-model semantics. A foreign shard is never rewritten (decision 025).
+- **A foreign model whose query embedding rejected is skipped** — the tool path's failed-model semantics. The configured model's embed is not settled: its rejection throws out of the seam and the context hook degrades the injection path to recency-only. A foreign shard is never rewritten (decision 025).
 - **Dimension-mismatched rows are skipped by the scoring pass** — never scored, never NaN. The guard lives in `collectSearchRoundScoresWithVector`, the single scoring entry point; `lib/vector.ts` keeps its pure equal-length contract.
 - **Selection, budget, and rendering are downstream and unchanged** — charged == injected holds by construction (decision 013). The `round.promptVec` / `promptVecHash` stash contract is unchanged (decision 001).
 
 ## Consequences
 - Mixed-model stores no longer produce NaN or cross-space scores; foreign rounds stay in the injected context instead of being dropped or mis-scored.
-- Single-model single-host behaviour is byte-identical: the golden retrieval eval on a clean corpus is byte-identical between base and branch code (issue #153 acceptance; evidence in the issue-153 plan).
+- Single-model single-host behaviour is unchanged for well-formed rows on a clean corpus: the golden retrieval eval on a clean corpus is byte-identical between base and branch code. Dimension-mismatched rows are now skipped on every path (the intended NaN fix), so malformed-row behaviour changed on every path, by design. Evidence: the issue #153 account comment and PR #168.
 - Cost: one extra embedding call per foreign model per prompt on mixed-model stores (cached per prompt).
 - Malformed rows (dimension mismatch) are skipped silently at scoring time; they remain on disk and are repairable by the usual index sweeps.
 - Related: 023 (per-host index shards), 025 (foreign shards are read-only), 001 (prompt embedding input derivation), 013 (context budget charging).
