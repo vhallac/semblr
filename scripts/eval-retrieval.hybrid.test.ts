@@ -5,14 +5,15 @@
  * - EXT-1: no BM25 index ⇒ hybrid/text-match skipped with reason, similarity still computed
  * - EXT-2: legacy artifact without mode defaults to similarity
  * - EXT-3: text-match ranks BM25 alone (tool path unchanged is protected by eval-retrieval.test.ts)
+ * - SC-4: hybrid ranking differs from pure-cosine ranking on a lexical-only fixture
  */
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { loadSemblrConfig } from "../lib/semblr-config.ts";
 import { createRoundFilePath } from "../lib/hash.ts";
 import type { RoundData } from "../lib/round-data.ts";
+import { loadSemblrConfig } from "../lib/semblr-config.ts";
 import { createDefaultStatsState } from "../lib/stats.ts";
 import { runEvalRetrieval } from "./eval-retrieval.ts";
 
@@ -103,7 +104,7 @@ describe("eval-retrieval hybrid tests", () => {
 
 		const olderRound = {
 			userPrompt:
-			"older round with enough words to pass the replay gate for this eval test today and demonstrate similarity classification",
+				"older round with enough words to pass the replay gate for this eval test today and demonstrate similarity classification",
 			responseSequence: "older response",
 			turnIndex: 0,
 			userTimestamp: 10,
@@ -111,7 +112,7 @@ describe("eval-retrieval hybrid tests", () => {
 		} satisfies RoundData;
 		const queryRound = {
 			userPrompt:
-			"query round with enough words to replay retrieval against earlier rounds in this test without being dropped as too short",
+				"query round with enough words to replay retrieval against earlier rounds in this test without being dropped as too short",
 			responseSequence: "query response",
 			turnIndex: 1,
 			userTimestamp: 20,
@@ -123,10 +124,7 @@ describe("eval-retrieval hybrid tests", () => {
 
 		fs.writeFileSync(
 			path.join(roundsDir, "index.csv"),
-			`${[
-				encodeEntry([1, 0], `${olderFile}:prompt`),
-				encodeEntry([1, 0], `${queryFile}:prompt`),
-			].join("\n")}\n`,
+			`${[encodeEntry([1, 0], `${olderFile}:prompt`), encodeEntry([1, 0], `${queryFile}:prompt`)].join("\n")}\n`,
 		);
 		fs.writeFileSync(
 			path.join(corpusDir, "chain-read-stats.json"),
@@ -285,13 +283,14 @@ describe("eval-retrieval hybrid tests", () => {
 			userTimestamp: 10,
 			promptEmbedding: [1, 0],
 		} satisfies RoundData;
-		const makeQuery = (text: string, turnIndex: number, userTimestamp: number) => ({
-			userPrompt: `${text} padded with enough filler words to clear the twenty word replay gate for these eval fixtures`,
-			responseSequence: "query response",
-			turnIndex,
-			userTimestamp,
-			promptEmbedding: [1, 0],
-		} satisfies RoundData);
+		const makeQuery = (text: string, turnIndex: number, userTimestamp: number) =>
+			({
+				userPrompt: `${text} padded with enough filler words to clear the twenty word replay gate for these eval fixtures`,
+				responseSequence: "query response",
+				turnIndex,
+				userTimestamp,
+				promptEmbedding: [1, 0],
+			}) satisfies RoundData;
 		const simRound = makeQuery("similarity probe round for the missing lexical index scenario", 1, 20);
 		const hybRound = makeQuery("hybrid probe round for the missing lexical index scenario", 2, 21);
 		const txtRound = makeQuery("text match probe round for the missing lexical index scenario", 3, 22);
@@ -411,5 +410,82 @@ describe("eval-retrieval hybrid tests", () => {
 		// BM25-alone: only lexically-matching rounds are ranked at all.
 		expect(top5.map((entry: { file: string }) => entry.file)).toEqual([lexicalFile]);
 		expect(top5[0].score).toBeGreaterThan(0);
+	});
+
+	// claim: issue164-SC-4/hybrid-ranking-differs-from-cosine/the-same-query-evaluated-as-hybrid-and-as-pure-cosine-produces-different-top5-rankings
+	it("SC-4 regression: the same query ranked in hybrid mode produces a different ordering than pure cosine", async () => {
+		const root = tmpDir();
+		const { corpusDir, roundsDir } = scaffold(root);
+
+		// Cosine decoy: embedding aligned with the query ([1,0]) but vocabulary disjoint
+		// from the query's anchor tokens — no shared word can fake a lexical hit.
+		const olderRound = {
+			userPrompt:
+				"marbles antiques porcelain upholstery chandelier decanter bookcase mantelpiece sideboard credenza buffet console armoire ottoman pouf chiffonier commode davenport hummock coquina bricabrac heirloom knickknack tchotchke gimcrack bibelot",
+			responseSequence: "older",
+			turnIndex: 0,
+			userTimestamp: 10,
+			promptEmbedding: [1, 0],
+		} satisfies RoundData;
+		// Lexical round: carries the query's rare anchor tokens with a weak cosine.
+		const lexicalRound = {
+			userPrompt:
+				"qzrgbrxj snicketfold plebmerp frabzink zibblemop mingwhisp drozzlekit fizzlebong thrummince wubbajup qzrgbrxj snicketfold plebmerp frabzink zibblemop mingwhisp drozzlekit fizzlebong thrummince wubbajup plebmerp frabzink zibblemop",
+			responseSequence: "older qzrgbrxj",
+			turnIndex: 1,
+			userTimestamp: 20,
+			promptEmbedding: [0.2, 0.98],
+		} satisfies RoundData;
+		const queryRound = {
+			userPrompt:
+				"qzrgbrxj snicketfold plebmerp frabzink zibblemop mingwhisp drozzlekit fizzlebong thrummince wubbajup qzrgbrxj snicketfold plebmerp frabzink zibblemop mingwhisp drozzlekit fizzlebong thrummince wubbajup snicketfold plebmerp frabzink zibblemop mingwhisp",
+			responseSequence: "query",
+			turnIndex: 2,
+			userTimestamp: 30,
+			promptEmbedding: [1, 0],
+		} satisfies RoundData;
+
+		const olderFile = writeRound(roundsDir, olderRound);
+		const lexicalFile = writeRound(roundsDir, lexicalRound);
+		const queryFile = writeRound(roundsDir, queryRound);
+		fs.writeFileSync(
+			path.join(roundsDir, "index.csv"),
+			[
+				encodeEntry([1, 0], `${olderFile}:prompt`),
+				encodeEntry([0.2, 0.98], `${lexicalFile}:prompt`),
+				encodeEntry([1, 0], `${queryFile}:prompt`),
+			].join("\n"),
+		);
+
+		// goldenByQuery keys one artifact entry per query file, so the two rankings
+		// come from two runs of the identical fixture — one per mode.
+		const runMode = async (mode: string, outName: string) => {
+			const outFile = path.join(root, "out", outName);
+			const goldenFile = writeGoldenLabels(root, [
+				{ query: queryFile, prompt: queryRound.userPrompt, mode, labels: [olderFile, lexicalFile] },
+			]);
+			await expect(
+				runEvalRetrieval({
+					args: ["--corpus", corpusDir, "--out", outFile, "--golden", goldenFile],
+					outFile,
+					config: testConfig,
+					gitRev: "test-rev",
+					hostname: "host-h",
+				}),
+			).resolves.toBe(0);
+			return JSON.parse(fs.readFileSync(outFile, "utf-8"));
+		};
+
+		const cosineResult = await runMode("similarity", "cosine.json");
+		const hybridResult = await runMode("hybrid", "hybrid.json");
+
+		const cosineTop = cosineResult.by_mode.similarity.per_query[0].top5.map((entry: { file: string }) => entry.file);
+		const hybridTop = hybridResult.by_mode.hybrid.per_query[0].top5.map((entry: { file: string }) => entry.file);
+		// Sanity anchors: cosine puts the perfect-embedding decoy first; the blend
+		// surfaces the lexically-matching round instead.
+		expect(cosineTop[0]).toBe(olderFile);
+		expect(hybridTop[0]).toBe(lexicalFile);
+		// The regression lock: hybrid ranking must not collapse onto cosine ranking.
+		expect(hybridTop).not.toEqual(cosineTop);
 	});
 });

@@ -96,7 +96,9 @@ function renderWorksheet(pool: GoldenPoolFile): string {
 		const candidates = query.candidates
 			.map((candidate) => `- [ ] ${candidate.file}\n      excerpt: ${candidate.excerpt}`)
 			.join("\n");
-		const modeInfo = query.mode ? `Mode: ${query.mode}${query.tool_query ? ` (tool_query: ${query.tool_query})` : ""}\n\n` : "";
+		const modeInfo = query.mode
+			? `Mode: ${query.mode}${query.tool_query ? ` (tool_query: ${query.tool_query})` : ""}\n\n`
+			: "";
 		return `## ${index + 1}. ${query.query}\n\nPrompt:\n\n> ${query.prompt.replace(/\n/g, "\n> ")}\n\nDifficulty: ${query.difficulty}\n\n${modeInfo}Mark all true labels from the pool below by changing [ ] to [x]. Mark one selected round as (primary) on its checkbox line, for example: - [x] candidate.json (primary)\n\n${candidates}`;
 	});
 

@@ -226,42 +226,42 @@ export function evaluateRetrieval(options: {
 								bestScore: entry.matchedKeywordCount / entry.totalKeywords,
 							}));
 					})()
-				: (mode === "hybrid" || mode === "text-match")
-				? (() => {
-						// Issue #164 C2: hybrid goes through the production ordering —
-						// normalizeBm25Scores(scoreBm25Query(...)) blended into
-						// collectSearchRoundScores, exactly as src/semblr.ts searches.
-						// BM25 deliberately scores the RAW prompt (production F3).
-						const bm25Index = options.bm25Index as Bm25Index;
-						const bm25Scores = normalizeBm25Scores(scoreBm25Query(bm25Index, round.userPrompt ?? ""));
-						if (mode === "text-match") {
-							// Text-match ranks BM25 alone over the strictly-earlier
-							// candidates (C3). It cannot route through the collector:
-							// an empty bm25Scores map forces semanticWeight=1 there,
-							// which would silently evaluate non-matching queries as cosine.
-							const eligibleFiles = new Set(
-								filterCandidatesAsOf(options.index, options.rounds, roundFile, queryTimestamp).entries.map(
-									(entry) => indexRoundFileFromPath(entry.filePath),
-								),
-							);
-							return [...eligibleFiles]
-								.filter((fileName) => bm25Scores.has(fileName))
-								.sort((a, b) => (bm25Scores.get(b) ?? 0) - (bm25Scores.get(a) ?? 0))
-								.slice(0, 5)
-								.map((fileName) => ({ fileName, bestScore: bm25Scores.get(fileName) ?? 0 }));
-						}
-						return collectSearchRoundScores(
+				: mode === "hybrid" || mode === "text-match"
+					? (() => {
+							// Issue #164 C2: hybrid goes through the production ordering —
+							// normalizeBm25Scores(scoreBm25Query(...)) blended into
+							// collectSearchRoundScores, exactly as src/semblr.ts searches.
+							// BM25 deliberately scores the RAW prompt (production F3).
+							const bm25Index = options.bm25Index as Bm25Index;
+							const bm25Scores = normalizeBm25Scores(scoreBm25Query(bm25Index, round.userPrompt ?? ""));
+							if (mode === "text-match") {
+								// Text-match ranks BM25 alone over the strictly-earlier
+								// candidates (C3). It cannot route through the collector:
+								// an empty bm25Scores map forces semanticWeight=1 there,
+								// which would silently evaluate non-matching queries as cosine.
+								const eligibleFiles = new Set(
+									filterCandidatesAsOf(options.index, options.rounds, roundFile, queryTimestamp).entries.map(
+										(entry) => indexRoundFileFromPath(entry.filePath),
+									),
+								);
+								return [...eligibleFiles]
+									.filter((fileName) => bm25Scores.has(fileName))
+									.sort((a, b) => (bm25Scores.get(b) ?? 0) - (bm25Scores.get(a) ?? 0))
+									.slice(0, 5)
+									.map((fileName) => ({ fileName, bestScore: bm25Scores.get(fileName) ?? 0 }));
+							}
+							return collectSearchRoundScores(
+								filterCandidatesAsOf(options.index, options.rounds, roundFile, queryTimestamp).entries,
+								round.promptEmbedding ?? [],
+								readRound,
+								{ bm25Scores, semanticWeight: options.hybridSemanticWeight ?? 0.7 },
+							).slice(0, 5);
+						})()
+					: collectSearchRoundScores(
 							filterCandidatesAsOf(options.index, options.rounds, roundFile, queryTimestamp).entries,
 							round.promptEmbedding ?? [],
 							readRound,
-							{ bm25Scores, semanticWeight: options.hybridSemanticWeight ?? 0.7 },
 						).slice(0, 5);
-					})()
-				: collectSearchRoundScores(
-						filterCandidatesAsOf(options.index, options.rounds, roundFile, queryTimestamp).entries,
-						round.promptEmbedding ?? [],
-						readRound,
-					).slice(0, 5);
 		const ranked = rankedScores.map((entry) => entry.fileName);
 		const labels = dedupe(
 			goldenEntry
