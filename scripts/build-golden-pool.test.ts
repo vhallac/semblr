@@ -110,7 +110,8 @@ function setupTwoQueryCorpus(root: string): TwoQueryCorpus {
 	}
 	fs.writeFileSync(
 		path.join(roundsDir, "index.csv"),
-		[olderFile, queryAFile, queryBFile].map((file) => `${encodeVector([1, 0, 0, 0])},${file}:prompt`).join("\n") + "\n",
+		[olderFile, queryAFile, queryBFile].map((file) => `${encodeVector([1, 0, 0, 0])},${file}:prompt`).join("\n") +
+			"\n",
 	);
 
 	fs.writeFileSync(
