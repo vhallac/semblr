@@ -232,6 +232,9 @@ export async function embedRound(request: EmbedRoundRequest, deps: EmbedRoundDep
 	}
 	const responseLabel = `${fileName}:response`;
 	if (!deps.hasIndexRow?.(responseLabel)) {
+		// Normalized like the other appended rows: the label guard snapshot and
+		// the pending-scan predicate read rows as stored, and a mixed-scale
+		// duplicate on a re-run over the same shard is the F5 hazard.
 		deps.appendIndexRow(responseLabel, normalize(responseVec));
 	}
 	if (checkpointSummaryText) {

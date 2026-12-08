@@ -14,9 +14,11 @@ The sweep (`just index`) used `index.csv` rows as its predicate, while the start
 - A marker present with rows missing is a real gap and is re-embedded.
 - Only a missing marker (with rows present) is healed from the `:response` row vector — zero API calls.
 
-Both startup backfill (`planStartupEmbedding`) and the sweep use the same row-based predicate (`buildCurrentModelRowPredicate`: covered if the round has current-model rows AND no mismatched-model rows). Legacy model-less rows count as current.
+Both startup backfill (`planStartupPendingScan` + `embedRecoveredRounds`) and the sweep use the same row-based predicate (`buildCurrentModelRowPredicate`: covered if the round has current-model forcing rows AND no stale-only forcing rows). The startup scan is **rows-only** (R5.F1): it reads no round file and never consults the `promptEmbedding` marker as a done-signal — a round whose marker survived a crash (marker present, rows missing or stale) is pending and is re-embedded. Legacy model-less rows count as current.
 
 ## Consequences
 - Startup pending count and sweep agree by construction — the two predicates cannot drift.
 - Crashes between row append and marker write are harmless: the rows are the truth, and the marker is re-derived on the next run.
 - Rounds with mixed rows (some current, some mismatched) are treated as not covered — matching the sweep's reindex-on-any-mismatch behavior.
+- A marker present with rows missing or stale is a real retrieval gap: the round is pending, embedded or deferred like any uncovered round. The marker is never read as a done-signal.
+- The inline embed pass's per-run label-guard snapshot counts only current-model rows (legacy model-less rows count as current): a stale-model row does not suppress the current-model row the scan says is missing (decision 006 same-model idempotence is preserved).

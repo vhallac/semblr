@@ -664,6 +664,14 @@ export interface StartupEmbedPlan {
  * `:prompt`/`:response` set is used, preserving behaviour for callers with no
  * round data.
  *
+ * R1.F2 (PR !160 review): the derived set is consulted per round, not
+ * eagerly. The derived set differs from the static set only when the prompt
+ * is short (`:prompt` is dropped); a round whose rows answer the coverage
+ * question identically under both sets is classified without reading its
+ * file. A round is read only when it has a `:prompt` row and does not have
+ * both a current-model `:prompt` and a current-model `:response` row — the
+ * healthy covered case (both forcing rows current) never triggers a read.
+ *
  * Keyed by round-file basename so the start-up counter and the sweep agree on
  * what "this round is indexed" means: index rows, not the promptEmbedding
  * marker.
@@ -680,14 +688,28 @@ export function buildCurrentModelRowPredicate(
 		if (list) list.push(entry);
 		else entriesByRound.set(roundFile, [entry]);
 	}
+	const isCurrent = (entry: VectorIndexEntry): boolean => entry.model === undefined || entry.model === currentModel;
 	const coverage = new Map<string, boolean>();
 	for (const [roundFile, roundEntries] of entriesByRound) {
+		const hasPromptRow = roundEntries.some((entry) => indexRowSuffix(entry.filePath) === ":prompt");
+		const hasCurrentPrompt = roundEntries.some(
+			(entry) => indexRowSuffix(entry.filePath) === ":prompt" && isCurrent(entry),
+		);
+		const hasCurrentResponse = roundEntries.some(
+			(entry) => indexRowSuffix(entry.filePath) === ":response" && isCurrent(entry),
+		);
+		// R1.F2 (PR !160 review): read the round's derived suffix set only when
+		// the static classification could differ from it — a `:prompt` row whose
+		// forcing membership depends on the prompt length, and the healthy
+		// both-current case ruled out. Everything else classifies statically.
+		const needsDerivedSuffixes =
+			forcingSuffixesFor !== undefined && hasPromptRow && !(hasCurrentPrompt && hasCurrentResponse);
 		coverage.set(
 			roundFile,
 			classifyRoundCoverage(
 				roundEntries,
 				currentModel,
-				forcingSuffixesFor?.(roundFile) ?? FORCING_INDEX_SUFFIXES,
+				needsDerivedSuffixes ? forcingSuffixesFor(roundFile) : FORCING_INDEX_SUFFIXES,
 				indexRowSuffix,
 			).covered,
 		);
@@ -704,34 +726,49 @@ export function startupEmbedStatusMessage(plan: StartupEmbedPlan): string {
 }
 
 /**
- * Issue #133: decide how startup should handle embedding for recovered
- * rounds. A round is "pending" when its round file is missing/unreadable or
- * is not covered by current-model vector-index rows. Pure — no I/O beyond the
- * injected reader/predicate.
- *
- * Issue #140 (D1): the pending count keys on index rows, not the
- * `promptEmbedding` marker. A recovered round may already have current-model
- * rows but no marker (rows written by `just index`/recovery without the
- * marker, e.g. after a crash); counting it pending inflated the startup count
- * and made startup and the `just index` sweep disagree. When
- * `hasCurrentModelRows` is omitted the marker is the only evidence available
- * (a missing/unreadable round is always pending), preserving the previous
- * behaviour for callers with no index loaded.
+ * Issue #136: the plan for the startup pending scan. Extends the recovered-
+ * rounds embed plan with the list of pending round files so the inline path
+ * can run `embedRecoveredRounds` over exactly the scanned candidates instead
+ * of the recovered-this-run list.
  */
-export function planStartupEmbedding(
-	fileNames: readonly string[],
-	readRoundData: (fileName: string) => { promptEmbedding?: unknown } | null,
-	hasCurrentModelRows?: (fileName: string) => boolean,
-): StartupEmbedPlan {
+export interface StartupPendingScanPlan extends StartupEmbedPlan {
+	pendingFiles: string[];
+}
+
+/**
+ * Issue #136: decide how a later startup should handle rounds stranded by a
+ * mid-embedding crash from an earlier run. A pure scan over the round
+ * directory's file names: a round is pending when it is not covered by
+ * current-model vector-index rows — the count and the `embedRecoveredRounds`
+ * pass cannot disagree (issue #140 D1, decision 010: rows are truth).
+ *
+ * R5.F1 (PR !160 review): the scan is ROWS-ONLY. The `promptEmbedding`
+ * marker is never read as a done-signal, so a round whose marker survived a
+ * crash (marker present, rows missing or stale) is still pending — decision
+ * 010's "a marker present with rows missing is a real gap and is re-embedded"
+ * now holds for the startup scan itself. The scan reads no round file; the
+ * only round reads at the call site are the coverage predicate's
+ * forcing-suffix derivations. Pure — no I/O beyond the injected predicate.
+ *
+ * Must not change (decision 011): the defer threshold, the pinned defer
+ * message, and the `just index` sweep are untouched — only the trigger
+ * widens from "recovered this run" to "pending on disk".
+ */
+export function planStartupPendingScan(
+	roundFileNames: readonly string[],
+	hasCurrentModelRows: (fileName: string) => boolean,
+): StartupPendingScanPlan {
 	let pendingCount = 0;
-	for (const fileName of fileNames) {
-		if (hasCurrentModelRows?.(fileName)) continue;
-		const round = readRoundData(fileName);
-		if (!round?.promptEmbedding) pendingCount++;
+	const pendingFiles: string[] = [];
+	for (const fileName of roundFileNames) {
+		if (hasCurrentModelRows(fileName)) continue;
+		pendingCount++;
+		pendingFiles.push(fileName);
 	}
 	return {
 		mode: pendingCount > STARTUP_EMBED_INLINE_MAX ? "defer" : "inline",
 		pendingCount,
+		pendingFiles,
 	};
 }
 
@@ -751,15 +788,16 @@ export async function embedRecoveredRounds(
 	for (const fileName of fileNames) {
 		try {
 			// Issue #140 (D1): a round covered by current-model index rows is not
-			// re-embedded, even when its promptEmbedding marker is missing — the
-			// same predicate the start-up count uses (planStartupEmbedding), so the
-			// count and the pass cannot disagree. A row written without a marker
-			// (e.g. a crash between appends and the marker write) must not spend an
-			// embedding call. Omitted by callers with no index loaded, preserving
-			// marker-only behaviour.
+			// re-embedded — the same predicate the start-up count uses
+			// (planStartupPendingScan), so the count and the pass cannot disagree.
+			// A row written without a marker (e.g. a crash between appends and the
+			// marker write) must not spend an embedding call. Omitted by callers
+			// with no index loaded.
 			if (opts.hasCurrentModelRows?.(fileName)) continue;
+			// R5.F1 (PR !160 review): no marker gate. The promptEmbedding marker is
+			// derived state, never a done-signal (decision 010) — a marker present
+			// with rows missing or stale is a real retrieval gap and IS embedded.
 			const round = JSON.parse(fs.readFileSync(path.join(roundsDir, fileName), "utf-8")) as RoundData;
-			if (round.promptEmbedding) continue;
 			await embedRound(
 				{
 					fileName,
