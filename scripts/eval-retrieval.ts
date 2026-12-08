@@ -68,6 +68,8 @@ export interface EvalRetrievalCounts {
 	skipped_no_labels: number;
 	/** Hybrid/text-match queries skipped because no usable BM25 index exists (issue #164 EXT-1). */
 	skipped_bm25_unavailable: number;
+	/** Tool-mode queries skipped because they declare no tool_query (issue #167). */
+	skipped_missing_tool_query: number;
 }
 
 export interface EvalRetrievalPerQuery {
@@ -154,6 +156,7 @@ export function evaluateRetrieval(options: {
 		skipped_no_timestamp: 0,
 		skipped_no_labels: 0,
 		skipped_bm25_unavailable: 0,
+		skipped_missing_tool_query: 0,
 	};
 	const metricQueriesByMode = new Map<GoldenRetrievalMode, Array<{ labels: string[]; ranked: string[] }>>();
 	const perQueryByMode = new Map<GoldenRetrievalMode, EvalRetrievalPerQuery[]>();
@@ -183,6 +186,18 @@ export function evaluateRetrieval(options: {
 			counts.skipped_short++;
 			continue;
 		}
+		// Issue #167: a tool-mode entry without tool_query cannot be ranked; record the
+		// skip with a reason (issue164-EXT-1 mechanism) instead of aborting the whole run.
+		const toolQuery = goldenEntry?.tool_query;
+		if (mode === "tool" && !toolQuery) {
+			counts.skipped_missing_tool_query++;
+			skippedQueries.push({
+				query: roundFile,
+				mode,
+				reason: "Missing tool_query — tool ranking impossible without a declared tool query",
+			});
+			continue;
+		}
 		// The hybrid channel needs the query embedding like similarity does (issue #164);
 		// text-match is lexical-only and never requires an embedding.
 		if ((mode === "similarity" || mode === "hybrid") && !round.promptEmbedding) {
@@ -208,9 +223,6 @@ export function evaluateRetrieval(options: {
 		const rankedScores =
 			mode === "tool"
 				? (() => {
-						if (!goldenEntry?.tool_query) {
-							throw new Error(`Tool-mode golden query ${roundFile} is missing tool_query`);
-						}
 						const eligibleRoundFiles = [...options.rounds.entries()]
 							.filter(
 								([candidateFile, candidate]) =>
@@ -219,7 +231,9 @@ export function evaluateRetrieval(options: {
 									candidate.userTimestamp < queryTimestamp,
 							)
 							.map(([candidateFile]) => candidateFile);
-						return searchToolIndex(options.toolIndex ?? [], goldenEntry.tool_query, eligibleRoundFiles)
+						// The loop guard above skips tool-mode entries without tool_query (issue #167),
+						// so toolQuery is defined here; TS cannot carry that narrowing into the closure.
+						return searchToolIndex(options.toolIndex ?? [], toolQuery as string, eligibleRoundFiles)
 							.slice(0, 5)
 							.map((entry) => ({
 								fileName: entry.hash,

@@ -174,7 +174,14 @@ export async function runIngestGoldenLabels(options: RunIngestGoldenLabelsOption
 	const pool = JSON.parse(fsImpl.readFileSync(resolvedPoolFile, "utf-8")) as GoldenPoolFile;
 	const worksheet = fsImpl.readFileSync(resolvedWorksheetFile, "utf-8");
 	const selectedByQuery = parseWorksheetSelections(worksheet);
-	const queries = pool.queries.map((query) => {
+	const queries: GoldenLabelsFile["queries"] = [];
+	for (const query of pool.queries) {
+		// Issue #167: a tool-mode entry without tool_query can never be ranked —
+		// warn and omit it instead of letting it poison ingest or the eval run.
+		if (query.mode === "tool" && !query.tool_query) {
+			out.warn(`Golden pool query has mode=tool but no tool_query; skipping: ${query.query}`);
+			continue;
+		}
 		const selected = selectedByQuery.get(query.query) ?? { labels: [], primary: null, warnings: [] };
 		const candidateFiles = query.candidates.map((candidate) => candidate.file);
 		for (const label of selected.labels) {
@@ -183,7 +190,7 @@ export async function runIngestGoldenLabels(options: RunIngestGoldenLabelsOption
 			}
 		}
 		for (const warning of selected.warnings) out.warn(warning);
-		return {
+		queries.push({
 			query: query.query,
 			prompt: query.prompt,
 			difficulty: query.difficulty,
@@ -191,8 +198,8 @@ export async function runIngestGoldenLabels(options: RunIngestGoldenLabelsOption
 			labels: [...new Set(selected.labels)],
 			...(query.mode ? { mode: query.mode } : {}),
 			...(query.tool_query ? { tool_query: query.tool_query } : {}),
-		};
-	});
+		});
+	}
 
 	let snapshotHash: string | null = null;
 	if (corpusDirArg) {

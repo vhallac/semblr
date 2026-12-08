@@ -156,6 +156,62 @@ describe("ingest-golden-labels script", () => {
 		expect(JSON.parse(fs.readFileSync(outFile, "utf-8"))).not.toHaveProperty("snapshot_hash");
 	});
 
+	// claim: issue167-SC-1/ingest-warns-and-skips-a-tool-mode-entry-without-tool-query/the-warned-entry-is-omitted-from-the-artifact-while-the-remaining-queries-ingest-and-the-command-exits-zero
+	it("SC-1: a tool-mode pool entry without tool_query is warned about, omitted from the artifact, and ingest still exits 0", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "semblr-ingest-tool-query-test-"));
+		dirs.push(root);
+		const poolFile = path.join(root, "golden-pool.local.json");
+		const worksheetFile = path.join(root, "golden-worksheet.local.md");
+		const outFile = path.join(root, "golden-labels.local.json");
+		const warnings: string[] = [];
+		fs.mkdirSync(path.dirname(poolFile), { recursive: true });
+		fs.writeFileSync(
+			poolFile,
+			JSON.stringify({
+				kind: "golden-pool",
+				version: 1,
+				corpus: "snapshot-a",
+				source_pool: poolFile,
+				queries: [
+					{
+						query: "query-a.json",
+						prompt: "prompt a",
+						difficulty: "hard",
+						candidates: [{ file: "older-a.json", excerpt: "older a excerpt" }],
+					},
+					{
+						query: "query-b.json",
+						prompt: "prompt b",
+						difficulty: "hard",
+						mode: "tool",
+						candidates: [{ file: "older-b.json", excerpt: "older b excerpt" }],
+					},
+				],
+			}),
+		);
+		fs.writeFileSync(
+			worksheetFile,
+			"# Golden worksheet\n\n## 1. query-a.json\n\n- [x] older-a.json (primary)\n\n## 2. query-b.json\n\n- [x] older-b.json\n",
+		);
+
+		const originalCwd = process.cwd();
+		try {
+			process.chdir(root);
+			await expect(
+				runIngestGoldenLabels({
+					args: ["--pool", poolFile, "--worksheet", worksheetFile, "--out", outFile],
+					stdout: { log: () => {}, warn: (warning: string) => warnings.push(warning) },
+				}),
+			).resolves.toBe(0);
+		} finally {
+			process.chdir(originalCwd);
+		}
+
+		const labels = JSON.parse(fs.readFileSync(outFile, "utf-8"));
+		expect(labels.queries.map((query: { query: string }) => query.query)).toEqual(["query-a.json"]);
+		expect(warnings.some((warning) => warning.includes("query-b.json") && warning.includes("tool_query"))).toBe(true);
+	});
+
 	it("rejects multiple primary labels for one query", () => {
 		expect(() =>
 			parseWorksheetSelections(
