@@ -33,7 +33,6 @@ describe("loadSemblrConfig", () => {
 			embedTimeoutMs: 15_000,
 			embedMaxRetries: 3,
 			embedBackoffMs: 1000,
-			hybridSemanticWeight: 0.7,
 			summaryThresholdExtra: 0,
 			contextPromptHeadChars: 260,
 			contextPromptTailChars: 140,
@@ -59,7 +58,6 @@ describe("loadSemblrConfig", () => {
 				SEMBLR_EMBEDDING_PROVIDER: "env-provider",
 				SEMBLR_EMBEDDING_MAX_TOKENS: "3000",
 				SEMBLR_EMBEDDING_API_URL: "https://embeddings.example/v1",
-				SEMBLR_HYBRID_SEMANTIC_WEIGHT: "0.4",
 				SEMBLR_CONTEXT_PROMPT_HEAD_CHARS: "600",
 				SEMBLR_CONTEXT_PROMPT_TAIL_CHARS: "300",
 				SEMBLR_CONTEXT_BUDGET_RATIO: "0.12",
@@ -75,7 +73,6 @@ describe("loadSemblrConfig", () => {
 		expect(config.embeddingProvider).toBe("env-provider");
 		expect(config.embeddingMaxTokens).toBe(3000);
 		expect(config.embeddingApiUrl).toBe("https://embeddings.example/v1");
-		expect(config.hybridSemanticWeight).toBe(0.4);
 		expect(config.contextPromptHeadChars).toBe(600);
 		expect(config.contextPromptTailChars).toBe(300);
 		expect(config.contextBudgetRatio).toBe(0.12);
@@ -243,5 +240,25 @@ describe("loadSemblrConfig", () => {
 
 		expect(config.hostId).toBe(os.hostname());
 		expect(files.size).toBe(0);
+	});
+});
+
+// Issue #162 Q1/C1: the hybrid blend knob is retired from the config surface —
+// RRF ordering needs no weight, and the env var no longer resolves.
+describe("hybridSemanticWeight retirement (issue #162)", () => {
+	it("keeps the blend knob out of the resolved config", () => {
+		const config = loadSemblrConfig({ cwd: "/repo", agentDir: "/agent", env: {} });
+		expect(config).not.toHaveProperty("hybridSemanticWeight");
+	});
+
+	// claim: issue-162-BR-5/blend-knob-retired-from-config/hybridsemanticweight-and-env-var-are-absent-from-the-resolved-config-surface
+	it("does not resolve SEMBLR_HYBRID_SEMANTIC_WEIGHT into any config field", () => {
+		const config = loadSemblrConfig({
+			cwd: "/repo",
+			agentDir: "/agent",
+			env: { SEMBLR_HYBRID_SEMANTIC_WEIGHT: "0.4" },
+		});
+		expect(config).not.toHaveProperty("hybridSemanticWeight");
+		expect(JSON.stringify(config)).not.toContain("0.4");
 	});
 });

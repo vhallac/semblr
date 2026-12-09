@@ -24,7 +24,6 @@ export interface SemblrConfig {
 	embedTimeoutMs: number;
 	embedMaxRetries: number;
 	embedBackoffMs: number;
-	hybridSemanticWeight: number;
 	/** 0 disables the automatic context-size warning; set a positive token count to enable it. */
 	summaryThresholdExtra: number;
 	/** Chars kept from the head of each recency/relevance list prompt; non-positive disables truncation. */
@@ -58,7 +57,6 @@ export interface SemblrConfigEnv {
 	SEMBLR_EMBED_TIMEOUT?: string;
 	SEMBLR_EMBED_RETRIES?: string;
 	SEMBLR_EMBED_BACKOFF?: string;
-	SEMBLR_HYBRID_SEMANTIC_WEIGHT?: string;
 	SEMBLR_SUMMARY_THRESHOLD_EXTRA?: string;
 	SEMBLR_CONTEXT_PROMPT_HEAD_CHARS?: string;
 	SEMBLR_CONTEXT_PROMPT_TAIL_CHARS?: string;
@@ -97,7 +95,6 @@ const DEFAULTS = {
 	embedTimeoutMs: 15_000,
 	embedMaxRetries: 3,
 	embedBackoffMs: 1000,
-	hybridSemanticWeight: 0.7,
 	summaryThresholdExtra: 0,
 	contextPromptHeadChars: DEFAULT_PROMPT_TRUNCATION.headChars,
 	contextPromptTailChars: DEFAULT_PROMPT_TRUNCATION.tailChars,
@@ -121,7 +118,6 @@ const ENV_KEYS = {
 	embedTimeoutMs: "SEMBLR_EMBED_TIMEOUT",
 	embedMaxRetries: "SEMBLR_EMBED_RETRIES",
 	embedBackoffMs: "SEMBLR_EMBED_BACKOFF",
-	hybridSemanticWeight: "SEMBLR_HYBRID_SEMANTIC_WEIGHT",
 	summaryThresholdExtra: "SEMBLR_SUMMARY_THRESHOLD_EXTRA",
 	contextPromptHeadChars: "SEMBLR_CONTEXT_PROMPT_HEAD_CHARS",
 	contextPromptTailChars: "SEMBLR_CONTEXT_PROMPT_TAIL_CHARS",
@@ -290,13 +286,6 @@ export function loadSemblrConfig(deps: SemblrConfigDeps = {}): SemblrConfig {
 		embedTimeoutMs: resolveNumber("embedTimeoutMs", DEFAULTS.embedTimeoutMs, env, mergedSettings, {}, warn),
 		embedMaxRetries: resolveNumber("embedMaxRetries", DEFAULTS.embedMaxRetries, env, mergedSettings, {}, warn),
 		embedBackoffMs: resolveNumber("embedBackoffMs", DEFAULTS.embedBackoffMs, env, mergedSettings, {}, warn),
-		hybridSemanticWeight: Math.max(
-			0,
-			Math.min(
-				1,
-				resolveNumber("hybridSemanticWeight", DEFAULTS.hybridSemanticWeight, env, mergedSettings, {}, warn),
-			),
-		),
 		summaryThresholdExtra: resolveNumber(
 			"summaryThresholdExtra",
 			DEFAULTS.summaryThresholdExtra,

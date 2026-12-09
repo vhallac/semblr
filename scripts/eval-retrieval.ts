@@ -154,8 +154,6 @@ export function evaluateRetrieval(options: {
 	modeFilter?: GoldenRetrievalMode | null;
 	/** Corpus BM25 index for hybrid/text-match ranking (issue #164); null/empty ⇒ those modes skip. */
 	bm25Index?: Bm25Index | null;
-	/** Production blend weight (`SEMBLR_CONFIG.hybridSemanticWeight`), used by the hybrid branch. */
-	hybridSemanticWeight?: number;
 	fsImpl?: typeof fs;
 }): EvalRetrievalResult {
 	const fsImpl = options.fsImpl ?? fs;
@@ -506,7 +504,6 @@ export async function runEvalRetrieval(options: RunEvalRetrievalOptions = {}): P
 		toolIndex: loadToolIndex(toolIndexPath, fsImpl),
 		modeFilter,
 		bm25Index,
-		hybridSemanticWeight: scriptConfig.hybridSemanticWeight,
 		fsImpl,
 	});
 

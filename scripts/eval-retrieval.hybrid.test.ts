@@ -197,13 +197,11 @@ describe("eval-retrieval hybrid tests", () => {
 		return goldenFile;
 	}
 
-	// Blend weight pinned low so the fixtures' lexical evidence decisively reorders
-	// candidates (condition (1-w)·bB > w·(1-cosGap) holds for every positive BM25
-	// score, since normalizeBm25Scores maps positive inputs above 0.5).
 	// Fixture vocabularies are deliberately disjoint between non-matching rounds and
 	// queries — the BM25 tokenizer has no stopword list, so shared plain-English words
-	// would silently become lexical hits.
-	const testConfig = { ...loadSemblrConfig(), hybridSemanticWeight: 0.1 };
+	// would silently become lexical hits. Hybrid ordering is RRF (issue #162): there
+	// is no blend weight to pin anymore.
+	const testConfig = loadSemblrConfig();
 
 	// claim: issue164-SC-3/per-mode-metrics-with-per-mode-n/by-mode-carries-one-entry-per-declared-mode-each-counted-by-its-evaluated-query-rows
 	it("SC-3: golden reports carry one by_mode entry per declared mode with that mode's evaluated query count", async () => {
