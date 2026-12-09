@@ -883,9 +883,19 @@ describe("issue #162 gate and budget on relevanceScore", () => {
 		// Lexical confidence 0 (no strong BM25) — the scalar must come from the
 		// later round's 0.9 cosine, not the lexically weak top-fused round.
 		expect(hybridBudgetScalar(rounds, 0, 0.3)).toBe(0.9);
-		// A high lexical confidence lifts the scalar when no round clears the gate.
+		// An admissible round with a strong cosine anchors the scalar at 0.7.
+		const strong = [makeFusedRound({ fileName: "rounds/x.json", relevanceScore: 0.7, semanticScore: 0.7 })];
+		expect(hybridBudgetScalar(strong, 0.3, 0.3)).toBe(0.7);
+	});
+
+	// claim: issue-170-R2F3/empty-searched-list-collapses-the-budget/no-admissible-rounds-inject-nothing
+	it("collapses the budget scalar to 0 when no round is admissible", () => {
+		// Empty list: nothing was retrieved, so nothing is injected — high lexical
+		// confidence alone must not manufacture a budget (issue #170 R2.F3).
+		expect(hybridBudgetScalar([], 0.9, 0.3)).toBe(0);
+		// Below-gate rounds without the lexical admission flag also collapse to 0.
 		const belowGate = [makeFusedRound({ fileName: "rounds/x.json", relevanceScore: 0.1, semanticScore: 0.1 })];
-		expect(hybridBudgetScalar(belowGate, 0.7, 0.3)).toBe(0.7);
+		expect(hybridBudgetScalar(belowGate, 0.9, 0.3)).toBe(0);
 	});
 
 	// claim: issue-162-GUAR-1/below-gate-round-never-injected-whatever-its-fusedScore/even-the-top-fusedscore-is-refused-below-gate
@@ -934,6 +944,19 @@ describe("renderSearchInteractionsToolResult", () => {
 		expect(result.content[0].text).toContain("Found 1 relevant rounds");
 		expect(result.content[0].text).toContain("0 tools (discussion only)");
 		expect(result.details).toEqual({ matched: 1, topScore: 0.85 });
+	});
+
+	// claim: issue-170-R2F1/text-match-normalizes-bm25-before-thresholding/normalized-scores-filter-and-render
+	it("filters text-match rounds on normalized [0,1] BM25 scores", () => {
+		// Mirrors the normalized scores the text-match path builds from raw BM25: the
+		// threshold filters on the [0,1] value, so a weak match drops out.
+		const rounds = [
+			makeRoundScore({ fileName: "rounds/strong.json", bestScore: 0.44, bm25Score: 0.44 }),
+			makeRoundScore({ fileName: "rounds/weak.json", bestScore: 0.02, bm25Score: 0.02 }),
+		];
+		const result = renderSearchInteractionsToolResult(rounds, 0.3, () => null);
+		expect(result.details.matched).toBe(1);
+		expect(result.content[0].text).toContain("Found 1 relevant rounds");
 	});
 
 	it("renders round with tool calls", () => {

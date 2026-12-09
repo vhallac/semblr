@@ -50,7 +50,8 @@ export interface SearchRoundScore {
 	bm25Score?: number;
 	/** Reciprocal-rank fusion ordering key (issue #162); absent outside hybrid mode. */
 	fusedScore?: number;
-	/** [0,1] gate/budget quantity: cosine when above minSimilarity, lexical confidence otherwise. */
+	/** [0,1] gate quantity: the round's cosine similarity (lexical admission is carried by
+	 * `lexicalTopRank`, not folded into this value). */
 	relevanceScore?: number;
 	/** True when the round sits in the lexical top-5 admission window (hybrid only). */
 	lexicalTopRank?: boolean;
@@ -303,7 +304,9 @@ export function hybridBudgetScalar(
 	lexicalConf: number,
 	minSimilarity = 0.3,
 ): number {
-	let best = lexicalConf;
+	// Issue #170 R2.F3: with no admissible rounds the budget collapses to 0 — a search that
+	// retrieved nothing injects nothing, even when lexical confidence alone is high.
+	let best = 0;
 	for (const round of scoredRounds) {
 		const relevance = round.relevanceScore ?? round.bestScore;
 		if (relevance >= minSimilarity || round.lexicalTopRank === true) best = Math.max(best, relevance);

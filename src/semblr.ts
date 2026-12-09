@@ -17,6 +17,7 @@ import { Type } from "@sinclair/typebox";
 import { defaultAgentEndPersistFs, persistAgentEndRound, type WriteGapGate } from "../lib/agent-end-persist.ts";
 import {
 	loadOrRebuildBm25Index,
+	normalizeBm25Scores,
 	ownBm25IndexPath,
 	roundTextForBm25,
 	scoreBm25Query,
@@ -78,6 +79,8 @@ import {
 	computeContextBudget,
 	computeRecencyBudget,
 	getIndexEmbeddingModels,
+	hybridBudgetScalar,
+	lexicalConfidence,
 	normalizeSearchInteractionsParams,
 	prepareMultiModelQueryVectors,
 	renderSearchInteractionsToolResult,
@@ -450,7 +453,10 @@ export interface InjectionScoringParams {
 	embedQuery: (embeddingInput: string, model: string) => Promise<number[]>;
 	readRound: (filePath: string) => RoundData | null;
 	bm25Scores?: ReadonlyMap<string, number>;
-	semanticWeight?: number;
+	/** Rank via reciprocal-rank fusion instead of a weighted blend (issue #162). */
+	fuse?: boolean;
+	/** Admission gate floor for the fusion path (defaults to the config default in the collector). */
+	minSimilarity?: number;
 }
 
 export async function scoreInjectionRounds(
@@ -518,7 +524,8 @@ export async function scoreInjectionRounds(
 
 	return collectMultiModelSearchRoundScores(params.index, queryVectors, params.configuredModel, params.readRound, {
 		bm25Scores: params.bm25Scores,
-		semanticWeight: params.semanticWeight,
+		fuse: params.fuse,
+		minSimilarity: params.minSimilarity,
 	});
 }
 
@@ -899,7 +906,11 @@ export default function (pi: ExtensionAPI) {
 			// BM25 deliberately scores the RAW prompt (issue #107 F3): the lexical path
 			// stays on the derived prompt text, un-cleaned — only the semantic query goes
 			// through buildPromptEmbeddingInput inside the seam.
-			const bm25Scores = normalizeBm25Scores(scoreBm25Query(loadSearchBm25Index(), userPrompt));
+			// Raw BM25 scores (issue #170 R1.F1): the collector normalizes internally for the
+			// lexical rank channel; lexicalConfidence must see the raw scale.
+			const bm25Scores = scoreBm25Query(loadSearchBm25Index(), userPrompt);
+			// The hook is hybrid by definition (C6 keeps similarity-mode callers
+			// un-fused): the merged index is scored through the seam with fusion on.
 			const scoredRounds = await scoreInjectionRounds(round, {
 				userPrompt,
 				envPreamble,
@@ -908,13 +919,21 @@ export default function (pi: ExtensionAPI) {
 				embedQuery: (embeddingInput, model) => embedText(embeddingInput, apiKey, embeddingClientDeps(ctx, model)),
 				readRound: readRoundFile,
 				bm25Scores,
-				semanticWeight: SEMBLR_CONFIG.hybridSemanticWeight,
+				fuse: true,
+				minSimilarity: SEMBLR_CONFIG.minSimilarity,
 			});
 			if (index.length === 0) {
 				// Empty index — recency still ships (issue #107 F1).
 				return assembleDegradedContext();
 			}
-			const bestScore = scoredRounds.length > 0 ? scoredRounds[0].bestScore : 0;
+			// Budget interpolates on the hybrid budget scalar (lexical confidence of the raw
+			// BM25 scores folded with the best gate-admissible relevanceScore), never on the
+			// RRF fusedScore (issue #162 C2, #170 R1.F2).
+			const topRelevance = hybridBudgetScalar(
+				scoredRounds,
+				lexicalConfidence(bm25Scores),
+				SEMBLR_CONFIG.minSimilarity,
+			);
 
 			// --- Dynamic budget ---
 			const budgetTokens = computeContextBudget(
@@ -1415,9 +1434,11 @@ export default function (pi: ExtensionAPI) {
 					);
 				}
 				// Raw BM25 scores (issue #170 R1.F1): ordering is normalization-invariant and the
-				// collector normalizes internally for the rank channel.
+				// collector normalizes internally for the rank channel. The text-match tool path
+				// (issue #170 R2.F1) normalizes before building the sorted list, so raw scores
+				// are bounded [0,1] values comparable against the minSimilarity threshold.
 				if (mode === "text-match") {
-					const sorted = Array.from(rawBm25Scores.entries())
+					const sorted = Array.from(normalizeBm25Scores(rawBm25Scores).entries())
 						.flatMap(([fileName, bm25Score]): SearchRoundScore[] => {
 							const data = readRoundFile(fileName);
 							return data ? [{ fileName, data, bestScore: bm25Score, bm25Score }] : [];
