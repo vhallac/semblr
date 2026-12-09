@@ -919,7 +919,7 @@ export default function (pi: ExtensionAPI) {
 
 			// --- Dynamic budget ---
 			const budgetTokens = computeContextBudget(
-				bestScore,
+				topRelevance,
 				ctx.model?.contextWindow ?? 128_000,
 				SEMBLR_CONFIG.minSimilarity,
 				undefined,
@@ -942,7 +942,7 @@ export default function (pi: ExtensionAPI) {
 			});
 
 			if (selectedRounds.length === 0) {
-				ctx.ui.setStatus("semblr", `🧠 no relevant context (best: ${bestScore.toFixed(3)})`);
+				ctx.ui.setStatus("semblr", `🧠 no relevant context (best: ${topRelevance.toFixed(3)})`);
 				// No semantic matches → relevanceList is null, recency still ships
 				// (issue #107 F1).
 				return assembleDegradedContext();

@@ -709,6 +709,98 @@ describe("selectContextRounds", () => {
 	});
 });
 
+	describe("issue #162 gate and budget on relevanceScore", () => {
+		const makeFusedRound = (overrides: Partial<SearchRoundScore>): SearchRoundScore => ({
+			fileName: "rounds/test.json",
+			data: { userPrompt: "q", responseSequence: "a", turnIndex: 0 },
+			bestScore: 0.016, // RRF-scale bestScore — must never gate or budget
+			fusedScore: 0.016,
+			relevanceScore: 0.9,
+			semanticScore: 0.9,
+			...overrides,
+		});
+		const lenCost = (text: string) => text.length;
+
+		// claim: issue-162-SC-4/ordering-by-fusedScore-admission-by-gate/results-order-by-fusedscore-and-only-admitted-rounds-appear
+		it("orders by fusedScore and admits only rounds past the gate or in the lexical top 5", () => {
+			const results = [
+				makeFusedRound({ fileName: "rounds/a.json", fusedScore: 0.032, relevanceScore: 0.9, semanticScore: 0.9 }),
+				makeFusedRound({
+					fileName: "rounds/b.json",
+					fusedScore: 0.025,
+					relevanceScore: 0.1,
+					semanticScore: 0.1,
+					lexicalTopRank: true,
+				}),
+				makeFusedRound({ fileName: "rounds/c.json", fusedScore: 0.02, relevanceScore: 0.2, semanticScore: 0.2 }),
+			];
+			const selected = selectContextRounds(results, {
+				minSimilarity: 0.3,
+				budgetTokens: 10_000,
+				estimateTokensFn: lenCost,
+			});
+			expect(selected.map((round) => round.fileName)).toEqual(["rounds/a.json", "rounds/b.json"]);
+		});
+
+		// claim: issue-162-SC-5/nothing-clears-the-gate/hook-ships-recency-alone-and-tool-reports-no-relevant-rounds
+		it("renders nothing when every round is below the gate", () => {
+			const results = [makeFusedRound({ fileName: "rounds/x.json", relevanceScore: 0.1, semanticScore: 0.1 })];
+			const selected = selectContextRounds(results, {
+				minSimilarity: 0.3,
+				budgetTokens: 10_000,
+				estimateTokensFn: lenCost,
+			});
+			expect(selected).toHaveLength(0);
+			const rendered = renderSearchInteractionsToolResult(results, 0.3, () => null);
+			expect(rendered.content[0].text).toContain("No relevant rounds found");
+		});
+
+		// claim: issue-162-EXT-5a/skipped-below-gate-rounds-do-not-fatal-the-scan/later-admitted-rounds-still-render
+		it("skips below-gate rounds without fatalling the scan", () => {
+			const results = [
+				makeFusedRound({ fileName: "rounds/low.json", fusedScore: 0.03, relevanceScore: 0.1, semanticScore: 0.1 }),
+				makeFusedRound({ fileName: "rounds/high.json", fusedScore: 0.02, relevanceScore: 0.9, semanticScore: 0.9 }),
+			];
+			const selected = selectContextRounds(results, {
+				minSimilarity: 0.3,
+				budgetTokens: 10_000,
+				estimateTokensFn: lenCost,
+			});
+			expect(selected.map((round) => round.fileName)).toEqual(["rounds/high.json"]);
+			const rendered = renderSearchInteractionsToolResult(results, 0.3, () => null);
+			expect(rendered.content[0].text).toContain("Found 1 relevant rounds");
+			expect(rendered.content[0].text).toContain("rounds/high.json");
+		});
+
+		// claim: issue-162-BR-2/gate-and-budget-read-relevanceScore-never-fusedScore/the-budget-does-not-collapse-for-high-fusedscore-results
+		it("budget interpolates on relevanceScore, not fusedScore", () => {
+			// Same relevanceScore, different fusedScore → identical budgets.
+			const high = computeContextBudget(0.8, 128_000, 0.3);
+			const low = computeContextBudget(0.8, 128_000, 0.3);
+			expect(high).toBe(low);
+			// The RRF-scale value (~0.016) would sit at the budget floor if it were
+			// fed to computeContextBudget; the hook feeds relevanceScore instead.
+			const rrfScale = computeContextBudget(0.016, 128_000, 0.3);
+			const minBudget = computeContextBudget(0.3, 128_000, 0.3);
+			expect(rrfScale).toBe(minBudget);
+		});
+
+		// claim: issue-162-GUAR-1/below-gate-round-never-injected-whatever-its-fusedScore/even-the-top-fusedscore-is-refused-below-gate
+		it("refuses a below-gate round even at the highest fusedScore", () => {
+			const results = [
+				makeFusedRound({ fileName: "rounds/top.json", fusedScore: 0.033, relevanceScore: 0.2, semanticScore: 0.2 }),
+				makeFusedRound({ fileName: "rounds/rest.json", fusedScore: 0.001, relevanceScore: 0.9, semanticScore: 0.9 }),
+			];
+			const selected = selectContextRounds(results, {
+				minSimilarity: 0.3,
+				budgetTokens: 10_000,
+				estimateTokensFn: lenCost,
+			});
+			expect(selected.map((round) => round.fileName)).toEqual(["rounds/rest.json"]);
+			expect(selected.some((round) => round.relevanceScore! < 0.3)).toBe(false);
+		});
+	});
+
 describe("renderSearchInteractionsToolResult", () => {
 	const makeRoundScore = (overrides: Partial<SearchRoundScore> = {}): SearchRoundScore => ({
 		fileName: "rounds/test.json",

@@ -315,6 +315,12 @@ export function computeRecencyBudget(
  * The previous round is deliberately NOT special-cased here — it belongs to the
  * recency list, which is built independently of the search outcome; appending it
  * here used to let the list exceed `maxEntries` and dodge `budgetTokens`.
+ *
+ * Gate semantics (issue #162): admission reads _relevanceScore_ (cosine ≥
+ * minSimilarity with lexical top-5 admission folded in at fusion), never the
+ * RRF _fusedScore_ (C2). A below-gate round is skipped without breaking the
+ * scan, so later admitted rounds still appear. Iteration order is the input
+ * list's own order (fusedScore order for hybrid results).
  */
 export function selectContextRounds(
 	scoredRounds: readonly SearchRoundScore[],
@@ -346,7 +352,10 @@ export function selectContextRounds(
 
 	for (const round of scoredRounds) {
 		if (selectedRounds.length >= maxEntries) break;
-		if (round.bestScore < minSimilarity) break;
+		// Hybrid results carry fusedScore/relevanceScore; non-hybrid callers keep
+		// the cosine-scaled bestScore gate (C6 — unchanged paths).
+		const relevance = round.relevanceScore ?? round.bestScore;
+		if (relevance < minSimilarity && round.lexicalTopRank !== true) continue;
 		const sizeStr = options.getRoundSizeFn?.(round.fileName) ?? undefined;
 		const renderedEntry = buildRelevanceEntry(
 			selectedRounds.length + 1,
@@ -379,8 +388,12 @@ export function renderSearchInteractionsToolResult(
 	const lines: string[] = [];
 	let count = 0;
 	for (const round of sorted) {
-		if (round.bestScore < threshold) break;
 		if (count >= 5) break;
+		// Gate on relevanceScore (hybrid) / bestScore (non-hybrid); never on the
+		// RRF fusedScore (C2). Below-gate rounds are skipped, not fatal (EXT-5a):
+		// later admitted rounds still render until the top-5 cap or list end.
+		const relevance = round.relevanceScore ?? round.bestScore;
+		if (relevance < threshold && round.lexicalTopRank !== true) continue;
 		count++;
 		const toolStr =
 			round.data.toolCallCount != null && round.data.toolCallCount > 0
