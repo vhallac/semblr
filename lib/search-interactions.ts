@@ -16,6 +16,15 @@ export const DEFAULT_CONTEXT_BUDGET_RATIO = 0.08;
 /** Hard cap on relevance-list entries regardless of budget (issue #106). */
 export const DEFAULT_MAX_RELEVANCE_ENTRIES = 20;
 
+/** RRF smoothing constant — pinned at k=60 by issue #162 C3; not an env knob. */
+export const RRF_K = 60;
+
+/** Lexical admission window: top-N rounds of the BM25 list clear the gate (Q2, N=5). */
+export const LEXICAL_TOP_N_ADMISSION = 5;
+
+/** Window of positive BM25 scores over which lexical-confidence scale is centered (Q2: "median of the top 10"). */
+const LEXICAL_CONFIDENCE_WINDOW = 10;
+
 export type SearchInteractionsMode = "similarity" | "text-match" | "hybrid" | "tool";
 
 export interface SearchInteractionsParams {
@@ -23,7 +32,6 @@ export interface SearchInteractionsParams {
 	minSimilarity?: number;
 	rounds?: string[];
 	mode?: SearchInteractionsMode;
-	alpha?: number;
 }
 
 export interface NormalizedSearchInteractionsParams {
@@ -31,7 +39,6 @@ export interface NormalizedSearchInteractionsParams {
 	threshold: number;
 	scopeRounds: string[] | null;
 	mode: SearchInteractionsMode;
-	alpha: number;
 }
 
 export interface SearchRoundScore {
@@ -40,6 +47,12 @@ export interface SearchRoundScore {
 	bestScore: number;
 	semanticScore?: number;
 	bm25Score?: number;
+	/** Reciprocal-rank fusion ordering key (issue #162); absent outside hybrid mode. */
+	fusedScore?: number;
+	/** [0,1] gate/budget quantity: cosine when above minSimilarity, lexical confidence otherwise. */
+	relevanceScore?: number;
+	/** True when the round sits in the lexical top-5 admission window (hybrid only). */
+	lexicalTopRank?: boolean;
 }
 
 export type SearchInteractionsToolResult = ToolResult;
@@ -55,7 +68,6 @@ export function normalizeSearchInteractionsParams(
 		mode: validModes.includes(params.mode as SearchInteractionsMode)
 			? (params.mode as SearchInteractionsMode)
 			: "similarity",
-		alpha: Math.max(0, Math.min(1, params.alpha ?? 0.7)),
 	};
 }
 
@@ -111,17 +123,40 @@ function embeddingFailureReason(reason: unknown): string {
 	return reason instanceof Error ? reason.message : String(reason);
 }
 
+/**
+ * Stable order for one ranked channel's deduped rank list (assumption A-1):
+ * descending score, ties broken deterministically by fileName so the fused
+ * output is reproducible.
+ */
+function stableChannelOrder([fileNameA, scoreA]: [string, number], [fileNameB, scoreB]: [string, number]): number {
+	return scoreB - scoreA || fileNameA.localeCompare(fileNameB);
+}
+
+/** Sigmoid normalization of how far the top BM25 score stands above the median of the top 10 (Q2). */
+function lexicalConfidence(scores: ReadonlyMap<string, number>): number {
+	const positiveScores = Array.from(scores.values())
+		.filter((score) => score > 0)
+		.sort((a, b) => b - a)
+		.slice(0, LEXICAL_CONFIDENCE_WINDOW);
+	if (positiveScores.length === 0) return 0;
+	const middle = Math.floor(positiveScores.length / 2);
+	const medianScale = positiveScores.length % 2 === 0 ? (positiveScores[middle - 1] + positiveScores[middle]) / 2 : positiveScores[middle];
+	const topScore = positiveScores[0];
+	if (!(topScore > medianScale)) return 0;
+	return 1 / (1 + Math.exp(-(topScore - medianScale) / (medianScale || 1)));
+}
+
 function collectSearchRoundScoresWithVector(
 	index: readonly IndexEntry[],
 	queryVectorForEntry: (entry: IndexEntry) => number[] | null,
 	readRound: (filePath: string) => RoundData | null,
 	options: {
 		bm25Scores?: ReadonlyMap<string, number>;
-		semanticWeight?: number;
+		/** Hybrid mode ranks via reciprocal-rank fusion (issue #162) instead of a blend. */
+		fuse?: boolean;
+		minSimilarity?: number;
 	} = {},
 ): SearchRoundScore[] {
-	const semanticWeight =
-		options.bm25Scores && options.bm25Scores.size > 0 ? Math.max(0, Math.min(1, options.semanticWeight ?? 0.7)) : 1;
 	const scored = index
 		.map((entry) => {
 			const queryVector = queryVectorForEntry(entry);
@@ -132,14 +167,70 @@ function collectSearchRoundScoresWithVector(
 			if (queryVector.length !== entry.vector.length) return null;
 			const semanticScore = cosineSimilarity(queryVector, entry.vector);
 			const bm25Score = options.bm25Scores?.get(indexRoundFileFromPath(entry.filePath)) ?? 0;
-			const similarity = semanticWeight * semanticScore + (1 - semanticWeight) * bm25Score;
-			return { ...entry, similarity, semanticScore, bm25Score };
+			return { ...entry, similarity: semanticScore, semanticScore, bm25Score };
 		})
-		.filter((scoredEntry): scoredEntry is NonNullable<typeof scoredEntry> => scoredEntry !== null)
-		.sort((a, b) => b.similarity - a.similarity);
+		.filter((scoredEntry): scoredEntry is NonNullable<typeof scoredEntry> => scoredEntry !== null);
+
+	// Dedup each channel to one entry per round, keeping the round's best entry
+	// (C4): the semantic channel ranks on its own cosines, the lexical channel on
+	// BM25 alone and holds only positive-BM25 rounds.
+	const semanticByRound = new Map<string, number>();
+	const lexicalByRound = new Map<string, number>();
+	const firstEntryPathByRound = new Map<string, string>();
+	for (const entry of scored) {
+		const roundFile = indexRoundFileFromPath(entry.filePath);
+		if (!firstEntryPathByRound.has(roundFile)) firstEntryPathByRound.set(roundFile, entry.filePath);
+		const existingSemantic = semanticByRound.get(roundFile);
+		if (existingSemantic === undefined || entry.semanticScore > existingSemantic) {
+			semanticByRound.set(roundFile, entry.semanticScore);
+		}
+		const bm25 = entry.bm25Score;
+		if (bm25 > 0) {
+			const existingLexical = lexicalByRound.get(roundFile);
+			if (existingLexical === undefined || bm25 > existingLexical) lexicalByRound.set(roundFile, bm25);
+		}
+	}
+
+	if (options.fuse) {
+		// Linear fusion (C7): build a round-to-rank map from each channel's sorted
+		// deduped list; no per-candidate scan. Each channel contributes 1/(k+rank).
+		const rankMapOf = (entries: Array<[string, number]>): Map<string, number> => {
+			const rank = new Map<string, number>();
+			entries.forEach(([fileName], i) => rank.set(fileName, i + 1));
+			return rank;
+		};
+		const semanticRanks = rankMapOf([...semanticByRound.entries()].sort(stableChannelOrder));
+		const lexicalList = [...lexicalByRound.entries()].sort(stableChannelOrder);
+		const lexicalRanks = rankMapOf(lexicalList);
+		const lexicalConf = lexicalConfidence(options.bm25Scores ?? new Map());
+		const minSimilarity = options.minSimilarity ?? 0.3;
+
+		const roundScores = new Map<string, SearchRoundScore>();
+		for (const [roundFile, cosine] of semanticByRound.entries()) {
+			if (!roundFile.endsWith(".json")) continue;
+			const roundData = readRound(firstEntryPathByRound.get(roundFile) ?? `${roundFile}:prompt`);
+			if (!roundData) continue;
+			const lexicalRank = lexicalRanks.get(roundFile);
+			const rrfScore =
+				1 / (RRF_K + (semanticRanks.get(roundFile) ?? Infinity)) +
+				(lexicalRank !== undefined ? 1 / (RRF_K + lexicalRank) : 0);
+			roundScores.set(roundFile, {
+				fileName: roundFile,
+				data: roundData,
+				bestScore: rrfScore,
+				semanticScore: cosine,
+				bm25Score: lexicalByRound.get(roundFile),
+				fusedScore: rrfScore,
+				relevanceScore: cosine >= minSimilarity ? cosine : Math.max(cosine, lexicalConf),
+				lexicalTopRank: lexicalRank !== undefined && lexicalRank <= LEXICAL_TOP_N_ADMISSION,
+			});
+		}
+
+		return Array.from(roundScores.values()).sort((a, b) => (b.fusedScore ?? 0) - (a.fusedScore ?? 0));
+	}
 
 	const roundScores = new Map<string, SearchRoundScore>();
-	for (const entry of scored) {
+	for (const entry of scored.sort((a, b) => b.similarity - a.similarity)) {
 		const roundFile = indexRoundFileFromPath(entry.filePath);
 		if (!roundFile.endsWith(".json")) continue;
 		if (roundScores.has(roundFile)) continue;
@@ -163,7 +254,8 @@ export function collectSearchRoundScores(
 	readRound: (filePath: string) => RoundData | null,
 	options: {
 		bm25Scores?: ReadonlyMap<string, number>;
-		semanticWeight?: number;
+		fuse?: boolean;
+		minSimilarity?: number;
 	} = {},
 ): SearchRoundScore[] {
 	return collectSearchRoundScoresWithVector(index, () => queryVec, readRound, options);
@@ -176,7 +268,8 @@ export function collectMultiModelSearchRoundScores(
 	readRound: (filePath: string) => RoundData | null,
 	options: {
 		bm25Scores?: ReadonlyMap<string, number>;
-		semanticWeight?: number;
+		fuse?: boolean;
+		minSimilarity?: number;
 	} = {},
 ): SearchRoundScore[] {
 	return collectSearchRoundScoresWithVector(

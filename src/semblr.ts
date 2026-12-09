@@ -1367,7 +1367,7 @@ export default function (pi: ExtensionAPI) {
 				),
 			}),
 			async execute(_toolCallId, params, _signal, _onUpdate, ctx2) {
-				const { query, threshold, scopeRounds, mode, alpha } = normalizeSearchInteractionsParams(
+				const { query, threshold, scopeRounds, mode } = normalizeSearchInteractionsParams(
 					params as SearchInteractionsParams,
 				);
 				if (!query) {
@@ -1497,7 +1497,7 @@ export default function (pi: ExtensionAPI) {
 					readRoundFile,
 					{
 						bm25Scores: mode === "hybrid" ? bm25Scores : undefined,
-						semanticWeight: alpha,
+						fuse: mode === "hybrid",
 					},
 				);
 				return renderSearchInteractionsToolResult(sorted, threshold, getRoundSize);

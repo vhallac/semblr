@@ -282,7 +282,7 @@ export function evaluateRetrieval(options: {
 								filterCandidatesAsOf(options.index, options.rounds, roundFile, queryTimestamp).entries,
 								round.promptEmbedding ?? [],
 								readRound,
-								{ bm25Scores, semanticWeight: options.hybridSemanticWeight ?? 0.7 },
+								{ bm25Scores, fuse: true },
 							).slice(0, 5);
 						})()
 					: collectSearchRoundScores(

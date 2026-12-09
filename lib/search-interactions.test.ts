@@ -13,6 +13,7 @@ import {
 	normalizeSearchInteractionsParams,
 	prepareMultiModelQueryVectors,
 	renderSearchInteractionsToolResult,
+	RRF_K,
 	type SearchRoundScore,
 	selectContextRounds,
 } from "./search-interactions.ts";
@@ -104,7 +105,6 @@ describe("normalizeSearchInteractionsParams", () => {
 		expect(result.threshold).toBe(0.25);
 		expect(result.scopeRounds).toBeNull();
 		expect(result.mode).toBe("similarity");
-		expect(result.alpha).toBe(0.7);
 	});
 
 	it("preserves all provided params", () => {
@@ -113,13 +113,11 @@ describe("normalizeSearchInteractionsParams", () => {
 			minSimilarity: 0.5,
 			rounds: ["abc.json", "def.json"],
 			mode: "tool",
-			alpha: 0.4,
 		});
 		expect(result.query).toBe("something");
 		expect(result.threshold).toBe(0.5);
 		expect(result.scopeRounds).toEqual(["abc.json", "def.json"]);
 		expect(result.mode).toBe("tool");
-		expect(result.alpha).toBe(0.4);
 	});
 
 	it("handles empty query", () => {
@@ -145,13 +143,6 @@ describe("normalizeSearchInteractionsParams", () => {
 	it.each(["text-match", "hybrid"] as const)("preserves the %s mode", (mode) => {
 		const result = normalizeSearchInteractionsParams({ query: "test", mode });
 		expect(result.mode).toBe(mode);
-	});
-
-	it.each([
-		[-0.5, 0],
-		[1.5, 1],
-	])("clamps alpha %s to %s", (alpha, expected) => {
-		expect(normalizeSearchInteractionsParams({ alpha }).alpha).toBe(expected);
 	});
 });
 
@@ -275,7 +266,9 @@ describe("collectSearchRoundScores", () => {
 		expect(ghiEntry?.bestScore).toBeCloseTo(1.0, 5);
 	});
 
-	it("fuses semantic and BM25 scores so exact keyword matches can outrank vector-only matches", () => {
+	it("fuses semantic and lexical evidence via reciprocal-rank fusion so exact keyword matches can outrank vector-only matches", () => {
+		// claim: issue-162-SC-3/rrf-formula-fuses-two-ranked-lists/fused-score-is-the-sum-of-inverse-k-plus-rank-over-per-channel-deduped-lists
+		// claim: issue-162-BR-4/k-pinned-at-60-module-constant/no-env-knob-for-the-rrf-constant
 		const queryVec = [1, 0, 0];
 		const localIndex: IndexEntry[] = [
 			{ filePath: "rounds/semantic.json:prompt", vector: [1, 0, 0] },
@@ -302,20 +295,90 @@ describe("collectSearchRoundScores", () => {
 					["rounds/semantic.json", 0],
 					["rounds/exact.json", 1],
 				]),
-				semanticWeight: 0.3,
-			},
+				fuse: true,
+			}
 		);
 
+		// Semantic ranks on cosine alone; BM25 has no score for semantic.json.
+		const rrfA = 1 / (RRF_K + 1); // semantic rank 1 only
+		const rrfB = 1 / (RRF_K + 2) + 1 / (RRF_K + 1); // semantic rank 2, lexical rank 1
 		expect(results.map((result) => result.fileName)).toEqual(["rounds/exact.json", "rounds/semantic.json"]);
+		expect(results[0].fusedScore).toBeCloseTo(rrfB);
+		expect(results[1].fusedScore).toBeCloseTo(rrfA);
+		expect(results[0].bestScore).toBe(results[0].fusedScore);
 		expect(results[0].semanticScore).toBeLessThan(results[1].semanticScore ?? 0);
 		expect(results[0].bm25Score).toBe(1);
+		expect(RRF_K).toBe(60);
+	});
+
+	// claim: issue-162-SC-6/both-channels-outranks-one-channel/rank-1-in-both-channels-precedes-rank-1-in-a-single-channel
+	it("orders a round ranked first in both channels above a round ranked first in one channel only", () => {
+		const queryVec = [1, 0, 0];
+		const localIndex: IndexEntry[] = [
+			{ filePath: "rounds/both.json:prompt", vector: [1, 0, 0] },
+			{ filePath: "rounds/lexonly.json:prompt", vector: [0, 1, 0] },
+			{ filePath: "rounds/semrank2.json:prompt", vector: [0.9, 0.1, 0] },
+		];
+		const localRounds: Record<string, RoundData> = {
+			"rounds/both.json": { userPrompt: "both", responseSequence: "r", turnIndex: 0 },
+			"rounds/lexonly.json": { userPrompt: "lexical", responseSequence: "r", turnIndex: 0 },
+			"rounds/semrank2.json": { userPrompt: "second semantic", responseSequence: "r", turnIndex: 0 },
+		};
+		const results = collectSearchRoundScores(
+			localIndex,
+			queryVec,
+			(filePath) => localRounds[indexRoundFileFromPath(filePath)] ?? null,
+			{
+				// both.json tops both channels; lexonly.json is lexical rank 1 with no
+				// semantic evidence at all (cosine 0 against the query vector).
+				bm25Scores: new Map([
+					["rounds/both.json", 5],
+					["rounds/lexonly.json", 3],
+				]),
+				fuse: true,
+			}
+		);
+
+		expect(results.map((result) => result.fileName)).toEqual(["rounds/both.json", "rounds/lexonly.json", "rounds/semrank2.json"]);
+	});
+
+	// claim: issue-162-EXT-2a/empty-lexical-list/fusion-degenerates-to-semantic-order
+	it("degenerates to semantic order when no round has a positive BM25 score", () => {
+		// claim: issue-162-EXT-3a/foreign-shard-only-round/enters-the-semantic-list-not-the-lexical-list
+		const queryVec = [1, 0, 0];
+		const localIndex: IndexEntry[] = [
+			{ filePath: "rounds/a.json:prompt", vector: [1, 0, 0] },
+			{ filePath: "rounds/b.json:prompt", vector: [0.8, 0.2, 0] },
+			{ filePath: "rounds/c.json:prompt", vector: [0.6, 0.4, 0] },
+		];
+		const localRounds: Record<string, RoundData> = {
+			"rounds/a.json": { userPrompt: "a", responseSequence: "ra", turnIndex: 0 },
+			"rounds/b.json": { userPrompt: "b", responseSequence: "rb", turnIndex: 0 },
+			"rounds/c.json": { userPrompt: "c", responseSequence: "rc", turnIndex: 0 },
+		};
+		const readRoundFn = (filePath: string): RoundData | null => localRounds[indexRoundFileFromPath(filePath)] ?? null;
+
+		// No BM25 rows at all → single list, fused order equals semantic order.
+		const noLexical = collectSearchRoundScores(localIndex, queryVec, readRoundFn, {
+			bm25Scores: new Map(),
+			fuse: true,
+		});
+		expect(noLexical.map((result) => result.fileName)).toEqual(["rounds/a.json", "rounds/b.json", "rounds/c.json"]);
+		expect(noLexical.every((result) => result.lexicalTopRank !== true)).toBe(true);
+
+		// A foreign-shard-only round (no lexical row anywhere) keeps its semantic
+		// rank while a locally-BM25-ranked round enters the lexical list and jumps
+		// ahead of purely-semantic rounds despite its weak cosine.
+		const mixed = collectSearchRoundScores(localIndex, queryVec, readRoundFn, {
+			bm25Scores: new Map([["rounds/c.json", 2]]),
+			fuse: true,
+		});
+		expect(mixed.map((result) => result.fileName)).toEqual(["rounds/c.json", "rounds/a.json", "rounds/b.json"]);
+		expect(mixed[0].bm25Score).toBe(2);
 	});
 
 	it("uses semantic scores unchanged when BM25 has no matches", () => {
-		const results = collectSearchRoundScores(index, [1, 0, 0], readRound, {
-			bm25Scores: new Map(),
-			semanticWeight: 0.3,
-		});
+		const results = collectSearchRoundScores(index, [1, 0, 0], readRound);
 
 		expect(results[0].bestScore).toBeCloseTo(1);
 		expect(results[0].fileName).toBe("rounds/abc.json");
@@ -351,7 +414,7 @@ describe("collectMultiModelSearchRoundScores", () => {
 		expect(results.every((result) => result.bestScore === 1)).toBe(true);
 	});
 
-	it("preserves BM25 fusion and the best entry per round across models", () => {
+	it("preserves the best entry per round across models under fusion", () => {
 		const index: IndexEntry[] = [
 			{ filePath: "rounds/a.json:prompt", vector: [1, 0], model: "model-a" },
 			{ filePath: "rounds/a.json:response", vector: [0, 1], model: "model-b" },
@@ -366,18 +429,20 @@ describe("collectMultiModelSearchRoundScores", () => {
 			"current-model",
 			readRound,
 			{
-				bm25Scores: new Map([
-					["rounds/a.json", 1],
-					["rounds/b.json", 0],
-				]),
-				semanticWeight: 0.5,
+				bm25Scores: new Map([["rounds/a.json", 1]]),
+				fuse: true,
 			},
 		);
 
 		expect(results.map((result) => result.fileName)).toEqual(["rounds/a.json", "rounds/b.json"]);
+		// One deduped entry per round: a's best semantic is max over its rows
+		// (response row matches the prepared vectors exactly), b scores on the
+		// prompt row alone. RRF ranks are computed per channel after that dedup.
 		expect(results[0].semanticScore).toBe(1);
-		expect(results[0].bestScore).toBe(1);
-		expect(results[1].bestScore).toBe(0);
+		expect(results[0].fusedScore).toBeCloseTo(1 / (RRF_K + 1) + 1 / (RRF_K + 1));
+		expect(results[1].semanticScore).toBe(0);
+		expect(results[1].fusedScore).toBeCloseTo(1 / (RRF_K + 2));
+		expect(results[1].bm25Score).toBeUndefined();
 	});
 
 	it("scores with surviving models and skips entries of failed models end to end", async () => {
