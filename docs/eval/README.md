@@ -46,6 +46,8 @@ Build the local pool and worksheet from a snapshot:
 just build-golden-pool ~/.pi/agent/semblr/snapshots/<snapshot-dir>
 ```
 
+Pass `--count` (or the recipe's `count` parameter) to select more queries; the default is 30. The stratum summary printed by the build reports each stratum's target band against the actual eligible count over the whole replayable universe — a stratum below its target ships smaller and is never padded.
+
 Then edit `docs/eval/golden-worksheet.local.md`, marking true labels by changing `- [ ] candidate.json` to `- [x] candidate.json`.
 Each candidate now includes a short excerpt under the hash, and you may mark one selected candidate as primary by adding `(primary)` on its checkbox line.
 Finally ingest the local worksheet into local labels:
@@ -78,6 +80,44 @@ just eval-golden-tool <snapshot>
 Golden reports expose each mode's metrics and query rows under `by_mode` (the row count per mode is that mode's N). The existing top-level `hit_at_5`, `recall_at_5`, `mrr`, and `per_query` fields remain similarity-only so older baselines stay directly comparable.
 
 Pass `--corpus <snapshot>` to `ingest-golden-labels` to record a `snapshot_hash` in the output artifact — a sha256 over the snapshot's `rounds/` files plus `chain-read-stats.json` — so a re-baselined artifact states which frozen corpus it was computed against.
+
+## Expanded local tier (issue #165)
+
+The expanded tier runs the same scripts against a slim sampled corpus (built with `scripts/sample-eval-corpus.ts`) while keeping every artifact separate from the frozen tier. The frozen-tier commands above are unchanged; the expanded tier uses its own recipes and its own git-ignored paths:
+
+- `docs/eval/golden-pool.expanded.local.json`
+- `docs/eval/golden-worksheet.expanded.local.md`
+- `docs/eval/golden-labels.expanded.local.json`
+- `docs/eval/baseline-expanded.local.json`
+- `docs/eval/golden-eval.expanded.local.json` (plus per-mode variants)
+
+Workflow, in order — the labeling step is a human checkpoint and cannot be automated:
+
+```sh
+# 1. Sample a slim corpus from the live rounds directory (writes a NEW snapshot dir).
+npx tsx scripts/sample-eval-corpus.ts --rounds ~/.pi/agent/semblr/rounds \
+    --out ~/.pi/agent/semblr/snapshots/<sampled-corpus> --seed 1 --target-chains 500
+
+# 2. Expanded baseline report from the sampled corpus (optional, for comparison).
+just build-baseline-expanded ~/.pi/agent/semblr/snapshots/<sampled-corpus>
+
+# 3. Expanded pool + editable worksheet.
+#    The expanded tier targets the SC-7 bands; pass a count that covers them,
+#    e.g. --count 300 via the recipe's count parameter or a direct script call.
+just build-pool-expanded ~/.pi/agent/semblr/snapshots/<sampled-corpus>
+
+# 4. HUMAN CHECKPOINT: mark true labels in docs/eval/golden-worksheet.expanded.local.md
+#    (change [ ] to [x], optionally add (primary)). No judgments are ever manufactured
+#    automatically; the workflow stops here until a maintainer has labeled.
+
+# 5. Ingest the labeled worksheet; pass the sampled corpus to record its snapshot hash.
+just ingest-labels-expanded ~/.pi/agent/semblr/snapshots/<sampled-corpus>
+
+# 6. Evaluate across all declared modes (or the per-mode variants).
+just eval-expanded ~/.pi/agent/semblr/snapshots/<sampled-corpus>
+```
+
+Each expanded report names the sampled corpus it was evaluated against (`corpus_hash`), reports the actual per-mode N with the documented uncertainty method, and warns when a mode's N falls below the small-N floor. Declared modes and `tool_query` annotations survive ingestion exactly as in the frozen tier. All expanded artifacts match `docs/eval/*.expanded.local.*`, which `.gitignore` excludes — private prompt text and round hashes never enter git.
 
 ## Committed maintainer baseline
 

@@ -2,6 +2,8 @@
 .pi/rounds/
 docs/eval/*.local.json
 docs/eval/*.local.md
+docs/eval/*.expanded.local.json
+docs/eval/*.expanded.local.md
 docs/eval/golden-labels.json
 
 # pi session data (auto-generated)
