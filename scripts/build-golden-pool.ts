@@ -2,6 +2,12 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
+import {
+	type Bm25Index,
+	bm25IndexPathForRoundsDir,
+	loadOrRebuildBm25Index,
+	ownBm25IndexPath,
+} from "../lib/bm25-index.ts";
 import { gatherSessionFiles, parseArgValue, readCorpusRounds } from "../lib/eval-corpus.ts";
 import {
 	collectReplayableGoldenUniverse,
@@ -10,6 +16,7 @@ import {
 	type WeakBaselineEntry,
 } from "../lib/eval-golden.ts";
 import { collectWeakLabelExpansionsFromSessionJsonl } from "../lib/eval-labels.ts";
+import { resolveHostId } from "../lib/host-id.ts";
 import { describeShardSet, discoverIndexShards } from "../lib/index-shards.ts";
 import { loadIndexFromShards } from "../lib/index-storage.ts";
 import type { RoundData } from "../lib/round-data.ts";
@@ -185,6 +192,23 @@ export async function runBuildGoldenPool(options: RunBuildGoldenPoolOptions = {}
 	const rounds = readCorpusRounds(roundsDir, fsImpl);
 	const index = loadIndexFromShards(roundsDir, { shards, fsImpl, warn: (message) => err.error(message) });
 	out.log(`Corpus shards read: ${describeShardSet(shards)}`);
+	// Issue #165 SC-6: the lexical candidate channel ranks with production BM25.
+	// Prefer the host's own BM25 artifact with a legacy fallback, exactly like
+	// the eval path (eval-retrieval.ts); otherwise rebuild deterministically in
+	// memory from the round files. Nothing is ever written here.
+	const hostId = resolveHostId({ warn: (message) => err.error(message) }).hostId;
+	let bm25Index: Bm25Index | null = null;
+	try {
+		let bm25Path = ownBm25IndexPath(roundsDir, hostId);
+		if (!fsImpl.existsSync(bm25Path)) {
+			const legacyBm25Path = bm25IndexPathForRoundsDir(roundsDir);
+			if (fsImpl.existsSync(legacyBm25Path)) bm25Path = legacyBm25Path;
+		}
+		const loaded = loadOrRebuildBm25Index(bm25Path, roundsDir, fsImpl);
+		bm25Index = loaded.documentCount > 0 ? loaded : null;
+	} catch {
+		bm25Index = null;
+	}
 	const weakEntries = readWeakEntries(resolvedBaselineFile, fsImpl);
 	const queryInfo = collectQueryInfo(resolvedSessionsDir, fsImpl);
 	const universe = collectReplayableGoldenUniverse(rounds, queryInfo, weakEntries);
@@ -220,10 +244,12 @@ export async function runBuildGoldenPool(options: RunBuildGoldenPoolOptions = {}
 				difficulty: query.difficulty,
 				mode: declaredTaxonomy.get(query.query)?.mode ?? query.mode,
 				tool_query: declaredTaxonomy.get(query.query)?.tool_query ?? query.tool_query,
-				candidates: poolCandidates(query, { index, rounds, seed: seed + indexOffset }).map((file) => ({
-					file,
-					excerpt: buildCandidateExcerpt(rounds.get(file) ?? {}),
-				})),
+				candidates: poolCandidates(query, { index, rounds, bm25: bm25Index, seed: seed + indexOffset }).map(
+					(file) => ({
+						file,
+						excerpt: buildCandidateExcerpt(rounds.get(file) ?? {}),
+					}),
+				),
 			};
 		}),
 	};

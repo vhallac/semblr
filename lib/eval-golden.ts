@@ -1,3 +1,4 @@
+import { type Bm25Index, scoreBm25Query } from "./bm25-index.ts";
 import { countWordsInMessageContent, shouldDropEmbedding } from "./context-messages.ts";
 import { filterCandidatesAsOf } from "./eval-metrics.ts";
 import { indexRoundFileFromPath } from "./index-io.ts";
@@ -38,6 +39,12 @@ export interface PoolOptions {
 	index: readonly IndexEntry[];
 	rounds: ReadonlyMap<string, RoundData>;
 	seed: number;
+	/**
+	 * Issue #165 SC-6: production BM25 index for the lexical channel. When
+	 * absent, the naive token-overlap scoring is the fallback, so existing
+	 * callers and fixtures keep their behavior.
+	 */
+	bm25?: Bm25Index | null;
 	cosineTopN?: number;
 	keywordTopN?: number;
 	cap?: number;
@@ -121,6 +128,18 @@ function lexicalScore(queryTerms: ReadonlySet<string>, text: string): number {
 	return score;
 }
 
+function uniqueFileNames(entries: readonly { filePath: string }[]): string[] {
+	const names: string[] = [];
+	const seen = new Set<string>();
+	for (const entry of entries) {
+		const fileName = indexRoundFileFromPath(entry.filePath);
+		if (seen.has(fileName)) continue;
+		seen.add(fileName);
+		names.push(fileName);
+	}
+	return names;
+}
+
 function uniqueInOrder(values: readonly string[]): string[] {
 	const seen = new Set<string>();
 	return values.filter((value) => {
@@ -159,22 +178,37 @@ export function poolCandidates(query: PoolQuery, opts: PoolOptions): string[] {
 		.map((entry) => entry.fileName)
 		.filter((file) => file !== query.query);
 
-	const eligibleRounds = uniqueInOrder(filtered.entries.map((entry) => indexRoundFileFromPath(entry.filePath))).filter(
-		(file) => file !== query.query,
-	);
-	const queryTerms = new Set(tokenize(query.prompt));
-	const keyword = eligibleRounds
-		.map((file) => {
-			const round = opts.rounds.get(file);
-			return {
-				file,
-				score: round ? lexicalScore(queryTerms, `${round.userPrompt}\n${round.responseSequence}`) : 0,
-			};
-		})
-		.filter((entry) => entry.score > 0)
-		.sort((a, b) => b.score - a.score || a.file.localeCompare(b.file))
-		.slice(0, keywordTopN)
-		.map((entry) => entry.file);
+	const eligibleRounds = uniqueFileNames(filtered.entries).filter((file) => file !== query.query);
+	const keyword =
+		opts.bm25 && opts.bm25.documentCount > 0
+			? // Issue #165 SC-6: the lexical channel ranks with production BM25
+				// (scoreBm25Query) over the same strictly-earlier candidate set —
+				// term frequency, document length and inverse document frequency all
+				// bear on the ranking, where naive overlap only counted term presence.
+				// The query text is the query round's prompt, matching the hybrid
+				// retrieval contract (eval-retrieval scores with `round.userPrompt`).
+				Array.from(
+					Array.from(scoreBm25Query(opts.bm25, query.prompt).entries())
+						.filter(([file]) => eligibleRounds.includes(file) && file !== query.query)
+						.sort(([fileA, scoreA], [fileB, scoreB]) => scoreB - scoreA || fileA.localeCompare(fileB))
+						.slice(0, keywordTopN)
+						.map(([file]) => file),
+				)
+			: (() => {
+					const queryTerms = new Set(tokenize(query.prompt));
+					return eligibleRounds
+						.map((file) => {
+							const round = opts.rounds.get(file);
+							return {
+								file,
+								score: round ? lexicalScore(queryTerms, `${round.userPrompt}\n${round.responseSequence}`) : 0,
+							};
+						})
+						.filter((entry) => entry.score > 0)
+						.sort((a, b) => b.score - a.score || a.file.localeCompare(b.file))
+						.slice(0, keywordTopN)
+						.map((entry) => entry.file);
+				})();
 
 	const weak = uniqueInOrder([...(query.parentId ? [query.parentId] : []), ...query.expandedRounds]).filter(
 		(file) => file !== query.query,

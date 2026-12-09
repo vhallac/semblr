@@ -2,7 +2,10 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { buildBm25Index, roundTextForBm25 } from "../lib/bm25-index.ts";
+import { type PoolQuery, poolCandidates } from "../lib/eval-golden.ts";
 import { createRoundFilePath } from "../lib/hash.ts";
+import type { IndexEntry } from "../lib/index-storage.ts";
 import type { RoundData } from "../lib/round-data.ts";
 import { collectQueryInfo, runBuildGoldenPool } from "./build-golden-pool.ts";
 
@@ -685,6 +688,183 @@ describe("build-golden-pool script", () => {
 			// Corpus inclusion is not query eligibility: each query replays against
 			// its strictly-earlier parent, and both get the parent as a candidate.
 			expect(entry.candidates.map((candidate) => candidate.file)).toContain(olderFile);
+		}
+	});
+
+	// claim: golden-165-SC-6/6/bm25-lexical-pooling-without-judging-provenance
+	// claim text: lexical candidate ranking follows production BM25 (term frequency, document length and inverse document frequency all bear on the ranking), candidate balancing stays intact, and the worksheet reveals no pooling channel provenance
+	// scenario: SC-6 BM25 lexical pooling without judging provenance — a frequency/length-sensitive fixture distinguishes BM25 from naive overlap
+	it("ranks lexical candidates with production BM25, not naive overlap, and keeps the worksheet provenance-free (SC-6)", async () => {
+		const root = tmpDir();
+		const corpusDir = path.join(root, "snapshot-bm25");
+		const roundsDir = path.join(corpusDir, "rounds");
+		const baselineFile = path.join(root, "baseline-weak.json");
+		const outFile = path.join(root, "docs", "eval", "golden-pool.local.json");
+		const worksheetFile = path.join(root, "docs", "eval", "golden-worksheet.local.md");
+		fs.mkdirSync(roundsDir, { recursive: true });
+
+		// The prompt must clear the replayable universe's 20-word floor
+		// (shouldDropEmbedding), so the discriminating `alpha` token is embedded
+		// in a longer replayable prompt.
+		const query = {
+			userPrompt:
+				"golden alpha retrieval query prompt has enough words to replay retrieval against earlier rounds and produce a stable deterministic ranking",
+			responseSequence: "query response",
+			turnIndex: 0,
+			userTimestamp: 100,
+			promptEmbedding: [0, 0, 0, 0, 1, 0, 0, 0],
+		} satisfies RoundData;
+
+		// Candidate A: `alpha` repeated 8 times across a long filler — naive
+		// overlap counts it once (term present), while BM25 rewards the repeat and
+		// the length penalty still leaves A clearly ahead of B. The repeats are
+		// space-separated: concatenated, they would form a single token.
+		const filler = " fillword".repeat(30);
+		const candidateA = {
+			userPrompt: `alpha alpha alpha alpha alpha alpha alpha alpha${filler}`,
+			responseSequence: "",
+			turnIndex: 1,
+			userTimestamp: 10,
+			promptEmbedding: [0, 0, 1, 0, 0, 0, 0, 0],
+		} satisfies RoundData;
+		// Candidate B: `alpha` exactly once inside a short round — naive overlap
+		// scores both candidates identically (one shared term each).
+		const candidateB = {
+			userPrompt: "alpha",
+			responseSequence: "",
+			turnIndex: 2,
+			userTimestamp: 20,
+			promptEmbedding: [0, 0, 0, 1, 0, 0, 0, 0],
+		} satisfies RoundData;
+		// Candidate C: shares no term with the query at all.
+		const candidateC = {
+			userPrompt: "zulu yankee xray whiskey victor tango sierra romeo quebec papa oscar",
+			responseSequence: "",
+			turnIndex: 3,
+			userTimestamp: 30,
+			promptEmbedding: [0, 0, 0, 0, 0, 1, 0, 0],
+		} satisfies RoundData;
+
+		const files: Record<string, string> = {};
+		const rounds = new Map<string, RoundData>();
+		for (const [name, round] of [
+			["query", query],
+			["candidateA", candidateA],
+			["candidateB", candidateB],
+			["candidateC", candidateC],
+		] as const) {
+			const file = createRoundFilePath(round.userPrompt, round.responseSequence);
+			files[name] = file;
+			rounds.set(file, round);
+			fs.writeFileSync(path.join(roundsDir, file), JSON.stringify(round, null, 2));
+		}
+		// One vector row per round, each candidate carrying its OWN embedding:
+		// distinct cosines (no ties) keep the cosine channel from deciding the
+		// pool order on its own, so the discriminating assertion below tests the
+		// lexical channel only. The balanced cap (20) cannot mask the ranking.
+		fs.writeFileSync(
+			path.join(roundsDir, "index.snapshot"),
+			["query", "candidateA", "candidateB", "candidateC"]
+				.map((name) => {
+					const round =
+						name === "query"
+							? query
+							: name === "candidateA"
+								? candidateA
+								: name === "candidateB"
+									? candidateB
+									: candidateC;
+					return `${encodeVectorRow(round.promptEmbedding, `${files[name]}:prompt`)}\n`;
+				})
+				.join(""),
+		);
+		fs.writeFileSync(
+			baselineFile,
+			JSON.stringify({
+				per_query: [
+					{
+						query: files.query,
+						labels: [files.candidateA],
+						top5: [{ file: files.candidateA, score: 1 }],
+						first_hit_rank: 1,
+					},
+				],
+			}),
+		);
+
+		await expect(
+			runBuildGoldenPool({
+				args: [
+					"--corpus",
+					corpusDir,
+					"--baseline",
+					baselineFile,
+					"--out",
+					outFile,
+					"--worksheet",
+					worksheetFile,
+					"--count",
+					"1",
+				],
+			}),
+		).resolves.toBe(0);
+
+		const pool = JSON.parse(fs.readFileSync(outFile, "utf-8")) as {
+			queries: Array<{ query: string; candidates: Array<{ file: string }> }>;
+		};
+		expect(pool.queries).toHaveLength(1);
+		const candidateFiles = pool.queries[0].candidates.map((candidate) => candidate.file);
+		// Candidate balancing stays intact: every strictly-earlier lexical match
+		// survives into the pool (the balanced cap cannot mask the channels).
+		expect(candidateFiles).toContain(files.candidateA);
+		expect(candidateFiles).toContain(files.candidateB);
+
+		// The discriminating assertion, on the lexical channel itself: with
+		// production BM25 the repeated `alpha` in the long round outranks the
+		// single `alpha` in the short round; naive overlap scores both identically
+		// (one shared term each) and cannot distinguish them. Pool order alone
+		// cannot carry this claim — the balanced cap interleaves the cosine
+		// channel first — so the channel is exercised directly.
+		const poolQuery: PoolQuery = {
+			query: files.query,
+			prompt: query.userPrompt,
+			promptEmbedding: query.promptEmbedding,
+			userTimestamp: query.userTimestamp,
+			expandedRounds: [],
+		};
+		const indexEntries: IndexEntry[] = ["query", "candidateA", "candidateB", "candidateC"].map((name) => ({
+			filePath: `${files[name]}:prompt`,
+			vector:
+				name === "query"
+					? query.promptEmbedding
+					: name === "candidateA"
+						? candidateA.promptEmbedding
+						: name === "candidateB"
+							? candidateB.promptEmbedding
+							: candidateC.promptEmbedding,
+		}));
+		const bm25Index = buildBm25Index(
+			["candidateA", "candidateB", "candidateC"].map((name) => {
+				const round = name === "candidateA" ? candidateA : name === "candidateB" ? candidateB : candidateC;
+				return { fileName: files[name], text: roundTextForBm25(round) };
+			}),
+		);
+		const lexicalWithBm25 = poolCandidates(poolQuery, { index: indexEntries, rounds, bm25: bm25Index, seed: 1 });
+		const lexicalNaive = poolCandidates(poolQuery, { index: indexEntries, rounds, seed: 1 });
+		// BM25 ranking: the repeated-`alpha` candidate outranks the single-`alpha`
+		// candidate. Under naive overlap both score 1 (one shared term each), so
+		// the lexical order is decided only by the file-name tie-break — and the
+		// two rankings must differ: identical orders would prove the fixture does
+		// not discriminate at all, and an overlap regression that reproduces the
+		// BM25 order by luck would still be caught by the inequality below.
+		expect(lexicalWithBm25.indexOf(files.candidateA)).toBeLessThan(lexicalWithBm25.indexOf(files.candidateB));
+		expect(lexicalNaive.indexOf(files.candidateA)).not.toBe(lexicalWithBm25.indexOf(files.candidateA));
+
+		// Provenance stays out of the human worksheet: no channel or ranking
+		// metadata, only the checkbox list with excerpts.
+		const worksheet = fs.readFileSync(worksheetFile, "utf-8");
+		for (const provenance of ["channel", "cosine", "lexical", "score", "pooling", "ranked", "sorted"]) {
+			expect(worksheet.toLowerCase()).not.toContain(provenance);
 		}
 	});
 });
