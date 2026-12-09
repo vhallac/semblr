@@ -23,6 +23,7 @@ import { runStartupBackfill } from "./startup-backfill.ts";
 let agentDir = "";
 let roundsDir = "";
 let sessionStartHandler: ((event: unknown, ctx: unknown) => Promise<unknown>) | undefined;
+const registeredTools: Array<{ name: string; parameters: Record<string, unknown> }> = [];
 
 function writeSessionFile(dir: string, lines: object[]): string {
 	const file = path.join(dir, "session.jsonl");
@@ -66,7 +67,7 @@ beforeAll(async () => {
 	const captured = new Map<string, unknown>();
 	mod.default({
 		on: (name: string, handler: unknown) => captured.set(name, handler),
-		registerTool: () => undefined,
+		registerTool: (tool: { name: string; parameters: Record<string, unknown> }) => registeredTools.push(tool),
 		registerCommand: () => undefined,
 	} as never);
 	sessionStartHandler = captured.get("session_start") as typeof sessionStartHandler;
@@ -447,5 +448,16 @@ describe("runStartupBackfill own-shard read cost (R2.F2, issue #136)", () => {
 		}
 		// No backfill failure was swallowed.
 		expect(probe.statuses.some((m) => m.includes("backfill failed"))).toBe(false);
+	});
+});
+
+// Issue #162 Q1/C1: the published search_interactions schema no longer carries
+// `alpha`; hybrid orders by RRF and the minSimilarity text states the gate.
+describe("search_interactions tool schema (issue #162)", () => {
+	// claim: issue-162-BR-1/blend-removed-from-schema/alpha-is-absent-from-the-published-search-interactions-properties
+	it("registers search_interactions without alpha", () => {
+		const tool = registeredTools.find((candidate) => candidate.name === "search_interactions");
+		expect(tool).toBeDefined();
+		expect(tool?.parameters.properties).not.toHaveProperty("alpha");
 	});
 });
