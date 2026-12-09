@@ -1,3 +1,4 @@
+import { normalizeBm25Scores } from "./bm25-index.ts";
 import {
 	buildRelevanceEntry,
 	DEFAULT_PROMPT_TRUNCATION,
@@ -132,8 +133,10 @@ function stableChannelOrder([fileNameA, scoreA]: [string, number], [fileNameB, s
 	return scoreB - scoreA || fileNameA.localeCompare(fileNameB);
 }
 
-/** Sigmoid normalization of how far the top BM25 score stands above the median of the top 10 (Q2). */
-function lexicalConfidence(scores: ReadonlyMap<string, number>): number {
+/** Sigmoid normalization of how far the top BM25 score stands above the median of the top 10 (Q2).
+ * Must be computed on RAW BM25 scores (scoreBm25Query output) — normalizing first collapses the
+ * top-vs-median contrast it measures (issue #170 R1.F1). */
+export function lexicalConfidence(scores: ReadonlyMap<string, number>): number {
 	const positiveScores = Array.from(scores.values())
 		.filter((score) => score > 0)
 		.sort((a, b) => b - a)
@@ -203,10 +206,14 @@ function collectSearchRoundScoresWithVector(
 			return rank;
 		};
 		const semanticRanks = rankMapOf([...semanticByRound.entries()].sort(stableChannelOrder));
-		const lexicalList = [...lexicalByRound.entries()].sort(stableChannelOrder);
-		const lexicalRanks = rankMapOf(lexicalList);
-		const lexicalConf = lexicalConfidence(options.bm25Scores ?? new Map());
-		const minSimilarity = options.minSimilarity ?? 0.3;
+		// The lexical rank channel normalizes internally (issue #170 R1.F1): callers now pass raw
+		// scoreBm25Query output. The sigmoid is monotonic, so ranks are identical to raw ordering.
+		const rawBm25 = options.bm25Scores ?? new Map<string, number>();
+		const normalizedBm25 = normalizeBm25Scores(rawBm25);
+		const lexicalList = [...lexicalByRound.entries()].map(
+			([fileName, score]) => [fileName, normalizedBm25.get(fileName) ?? score] as [string, number],
+		);
+		const lexicalRanks = rankMapOf(lexicalList.sort(stableChannelOrder));
 
 		const roundScores = new Map<string, SearchRoundScore>();
 		for (const [roundFile, cosine] of semanticByRound.entries()) {
@@ -224,7 +231,9 @@ function collectSearchRoundScoresWithVector(
 				semanticScore: cosine,
 				bm25Score: lexicalByRound.get(roundFile),
 				fusedScore: rrfScore,
-				relevanceScore: cosine >= minSimilarity ? cosine : Math.max(cosine, lexicalConf),
+				// relevanceScore is the plain cosine (issue #170 R1.F1): the lexical-confidence
+				// fold let below-gate rounds sneak past the admission gate.
+				relevanceScore: cosine,
 				lexicalTopRank: lexicalRank !== undefined && lexicalRank <= LEXICAL_TOP_N_ADMISSION,
 			});
 		}
@@ -284,6 +293,22 @@ export function collectMultiModelSearchRoundScores(
 		readRound,
 		options,
 	);
+}
+
+/** Budget scalar for the hybrid hook (issue #170 R1.F2): the lexical confidence of the raw
+ * BM25 scores folded with the best relevanceScore among gate-admissible rounds, so a lexically
+ * weak top-fused round cannot collapse the budget when a later round has strong cosine. */
+export function hybridBudgetScalar(
+	scoredRounds: readonly SearchRoundScore[],
+	lexicalConf: number,
+	minSimilarity = 0.3,
+): number {
+	let best = lexicalConf;
+	for (const round of scoredRounds) {
+		const relevance = round.relevanceScore ?? round.bestScore;
+		if (relevance >= minSimilarity || round.lexicalTopRank === true) best = Math.max(best, relevance);
+	}
+	return best;
 }
 
 export function computeContextBudget(

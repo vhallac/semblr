@@ -17,7 +17,6 @@ import { Type } from "@sinclair/typebox";
 import { defaultAgentEndPersistFs, persistAgentEndRound, type WriteGapGate } from "../lib/agent-end-persist.ts";
 import {
 	loadOrRebuildBm25Index,
-	normalizeBm25Scores,
 	ownBm25IndexPath,
 	roundTextForBm25,
 	scoreBm25Query,
@@ -1415,10 +1414,10 @@ export default function (pi: ExtensionAPI) {
 						Array.from(rawBm25Scores.entries()).filter(([fileName]) => scopeSet.has(fileName)),
 					);
 				}
-				const bm25Scores = normalizeBm25Scores(rawBm25Scores);
-
+				// Raw BM25 scores (issue #170 R1.F1): ordering is normalization-invariant and the
+				// collector normalizes internally for the rank channel.
 				if (mode === "text-match") {
-					const sorted = Array.from(bm25Scores.entries())
+					const sorted = Array.from(rawBm25Scores.entries())
 						.flatMap(([fileName, bm25Score]): SearchRoundScore[] => {
 							const data = readRoundFile(fileName);
 							return data ? [{ fileName, data, bestScore: bm25Score, bm25Score }] : [];
@@ -1490,7 +1489,7 @@ export default function (pi: ExtensionAPI) {
 					SEMBLR_CONFIG.embeddingModel,
 					readRoundFile,
 					{
-						bm25Scores: mode === "hybrid" ? bm25Scores : undefined,
+						bm25Scores: mode === "hybrid" ? rawBm25Scores : undefined,
 						fuse: mode === "hybrid",
 					},
 				);

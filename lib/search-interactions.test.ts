@@ -10,6 +10,8 @@ import {
 	computeRecencyBudget,
 	filterSearchIndexByRounds,
 	getIndexEmbeddingModels,
+	hybridBudgetScalar,
+	lexicalConfidence,
 	normalizeSearchInteractionsParams,
 	prepareMultiModelQueryVectors,
 	RRF_K,
@@ -778,15 +780,112 @@ describe("issue #162 gate and budget on relevanceScore", () => {
 
 	// claim: issue-162-BR-2/gate-and-budget-read-relevanceScore-never-fusedScore/the-budget-does-not-collapse-for-high-fusedscore-results
 	it("budget interpolates on relevanceScore, not fusedScore", () => {
-		// Same relevanceScore, different fusedScore → identical budgets.
+		// Higher relevanceScore → strictly larger budget (the earlier version compared
+		// two identical calls — a tautology, issue #170 R1.F4).
 		const high = computeContextBudget(0.8, 128_000, 0.3);
-		const low = computeContextBudget(0.8, 128_000, 0.3);
-		expect(high).toBe(low);
+		const low = computeContextBudget(0.3, 128_000, 0.3);
+		expect(high).toBeGreaterThan(low);
 		// The RRF-scale value (~0.016) would sit at the budget floor if it were
 		// fed to computeContextBudget; the hook feeds relevanceScore instead.
 		const rrfScale = computeContextBudget(0.016, 128_000, 0.3);
 		const minBudget = computeContextBudget(0.3, 128_000, 0.3);
 		expect(rrfScale).toBe(minBudget);
+	});
+
+	// claim: issue-170-R1F1/relevance-score-is-plain-cosine/below-gate-round-with-high-lexical-confidence-not-admitted
+	it("does not admit a below-gate round with no BM25 row even when lexical confidence is high", () => {
+		const queryVec = [1, 0, 0];
+		const localIndex: IndexEntry[] = [{ filePath: "rounds/weak.json:prompt", vector: [0.1, 0, 0] }];
+		const localRounds: Record<string, RoundData> = {
+			"rounds/weak.json": { userPrompt: "weak", responseSequence: "r", turnIndex: 0 },
+			// Other rounds carry strong BM25 so lexicalConfidence is high, but weak.json
+			// itself has no lexical row.
+		};
+		const highLexicalBm25 = new Map<string, number>([
+			["rounds/a.json", 50],
+			["rounds/b.json", 10],
+		]);
+		const results = collectSearchRoundScores(
+			localIndex,
+			queryVec,
+			(filePath) => localRounds[indexRoundFileFromPath(filePath)] ?? null,
+			{
+				bm25Scores: highLexicalBm25,
+				fuse: true,
+				minSimilarity: 0.3,
+			},
+		);
+		expect(lexicalConfidence(highLexicalBm25)).toBeGreaterThan(0.5);
+		expect(results[0].relevanceScore).toBe(results[0].semanticScore);
+		expect(results[0].relevanceScore!).toBeLessThan(0.3);
+		const selected = selectContextRounds(results, {
+			minSimilarity: 0.3,
+			budgetTokens: 10_000,
+			estimateTokensFn: (t) => t.length,
+		});
+		expect(selected).toHaveLength(0);
+	});
+
+	// claim: issue-170-R1F1/relevance-score-is-plain-cosine/lexical-rank-beyond-top-5-not-admitted
+	it("does not admit a lexical rank-6 round whose cosine is below the gate", () => {
+		const queryVec = [1, 0, 0];
+		const localIndex: IndexEntry[] = [
+			{ filePath: "rounds/sixth.json:prompt", vector: [0.1, 0, 0] },
+			...Array.from({ length: 5 }, (_, i) => ({ filePath: `rounds/l${i + 1}.json:prompt`, vector: [0.2, 0, 0] })),
+		];
+		const localRounds: Record<string, RoundData> = {
+			"rounds/sixth.json": { userPrompt: "sixth", responseSequence: "r", turnIndex: 0 },
+			...Object.fromEntries(
+				Array.from({ length: 5 }, (_, i) => [
+					`rounds/l${i + 1}.json`,
+					{ userPrompt: `l${i + 1}`, responseSequence: "r", turnIndex: 0 },
+				]),
+			),
+		};
+		// Five rounds rank above sixth.json lexically; sixth.json is lexical rank 6 —
+		// outside LEXICAL_TOP_N_ADMISSION — and its cosine is below the gate.
+		const bm25Scores = new Map<string, number>([
+			["rounds/l1.json", 60],
+			["rounds/l2.json", 50],
+			["rounds/l3.json", 40],
+			["rounds/l4.json", 30],
+			["rounds/l5.json", 20],
+			["rounds/sixth.json", 10],
+		]);
+		const results = collectSearchRoundScores(
+			localIndex,
+			queryVec,
+			(filePath) => localRounds[indexRoundFileFromPath(filePath)] ?? null,
+			{
+				bm25Scores,
+				fuse: true,
+				minSimilarity: 0.3,
+			},
+		);
+		const sixth = results.find((result) => result.fileName === "rounds/sixth.json");
+		expect(sixth?.lexicalTopRank).toBe(false);
+		expect(sixth?.relevanceScore).toBeLessThan(0.3);
+		const selected = selectContextRounds(results, {
+			minSimilarity: 0.3,
+			budgetTokens: 10_000,
+			estimateTokensFn: (t) => t.length,
+		});
+		// The lexical top-5 rounds may still be admitted; sixth.json (rank 6) is not.
+		expect(selected.some((round) => round.fileName === "rounds/sixth.json")).toBe(false);
+	});
+
+	// claim: issue-170-R1F2/budget-scalar-folds-lexical-confidence-and-admissible-relevance/lexically-weak-top-round-does-not-collapse-the-budget
+	it("budget scalar interpolates on a later admissible round's cosine when the top-fused round is lexically weak", () => {
+		const rounds = [
+			makeFusedRound({ fileName: "rounds/top.json", fusedScore: 0.03, relevanceScore: 0.1, semanticScore: 0.1 }),
+			makeFusedRound({ fileName: "rounds/late.json", fusedScore: 0.02, relevanceScore: 0.9, semanticScore: 0.9 }),
+		];
+		// Lexical confidence 0 (no strong BM25) — the scalar must come from the
+		// later round's 0.9 cosine, not the lexically weak top-fused round.
+		expect(hybridBudgetScalar(rounds, 0, 0.3)).toBe(0.9);
+		// A high lexical confidence lifts the scalar when no round clears the gate.
+		const belowGate = [makeFusedRound({ fileName: "rounds/x.json", relevanceScore: 0.1, semanticScore: 0.1 })];
+		expect(hybridBudgetScalar(belowGate, 0.7, 0.3)).toBe(0.7);
 	});
 
 	// claim: issue-162-GUAR-1/below-gate-round-never-injected-whatever-its-fusedScore/even-the-top-fusedscore-is-refused-below-gate

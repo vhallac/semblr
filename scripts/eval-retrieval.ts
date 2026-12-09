@@ -7,7 +7,6 @@ import {
 	type Bm25Index,
 	bm25IndexPathForRoundsDir,
 	loadOrRebuildBm25Index,
-	normalizeBm25Scores,
 	ownBm25IndexPath,
 	scoreBm25Query,
 } from "../lib/bm25-index.ts";
@@ -255,11 +254,11 @@ export function evaluateRetrieval(options: {
 				: mode === "hybrid" || mode === "text-match"
 					? (() => {
 							// Issue #164 C2: hybrid goes through the production ordering —
-							// normalizeBm25Scores(scoreBm25Query(...)) blended into
-							// collectSearchRoundScores, exactly as src/semblr.ts searches.
+							// raw scoreBm25Query(...) output into collectSearchRoundScores,
+							// exactly as src/semblr.ts searches (issue #170 R1.F1).
 							// BM25 deliberately scores the RAW prompt (production F3).
 							const bm25Index = options.bm25Index as Bm25Index;
-							const bm25Scores = normalizeBm25Scores(scoreBm25Query(bm25Index, round.userPrompt ?? ""));
+							const bm25Scores = scoreBm25Query(bm25Index, round.userPrompt ?? "");
 							if (mode === "text-match") {
 								// Text-match ranks BM25 alone over the strictly-earlier
 								// candidates (C3). It cannot route through the collector:
