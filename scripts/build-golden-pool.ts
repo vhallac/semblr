@@ -7,11 +7,16 @@ import {
 	bm25IndexPathForRoundsDir,
 	loadOrRebuildBm25Index,
 	ownBm25IndexPath,
+	roundTextForBm25,
 } from "../lib/bm25-index.ts";
 import { gatherSessionFiles, parseArgValue, readCorpusRounds } from "../lib/eval-corpus.ts";
 import {
 	collectReplayableGoldenUniverse,
+	type GoldenQueryCandidate,
 	poolCandidates,
+	type QueryStratum,
+	reportStrata,
+	type StratumReport,
 	selectGoldenQueries,
 	type WeakBaselineEntry,
 } from "../lib/eval-golden.ts";
@@ -98,7 +103,20 @@ export function collectQueryInfo(
 	return info;
 }
 
-function renderWorksheet(pool: GoldenPoolFile): string {
+function formatRange(range: { min: number; max: number }): string {
+	return Number.isFinite(range.max) ? `${range.min}–${range.max}` : `${range.min}+`;
+}
+
+/** Issue #165 SC-8: render the stratum summary — target bands, actual counts, shortfalls. */
+export function renderStratumSummary(strata: readonly StratumReport[]): string {
+	const rows = strata.map((entry) => {
+		const band = `${formatRange(entry.target)} target, ${entry.actual} actual`;
+		return entry.shortfall ? `${entry.stratum}: ${band} (shortfall — not padded)` : `${entry.stratum}: ${band}`;
+	});
+	return rows.join("\n");
+}
+
+function renderWorksheet(pool: GoldenPoolFile, strata: readonly StratumReport[]): string {
 	const sections = pool.queries.map((query, index) => {
 		const candidates = query.candidates
 			.map((candidate) => `- [ ] ${candidate.file}\n      excerpt: ${candidate.excerpt}`)
@@ -106,10 +124,10 @@ function renderWorksheet(pool: GoldenPoolFile): string {
 		const modeInfo = query.mode
 			? `Mode: ${query.mode}${query.tool_query ? ` (tool_query: ${query.tool_query})` : ""}\n\n`
 			: "";
-		return `## ${index + 1}. ${query.query}\n\nPrompt:\n\n> ${query.prompt.replace(/\n/g, "\n> ")}\n\nDifficulty: ${query.difficulty}\n\n${modeInfo}Mark all true labels from the pool below by changing [ ] to [x]. Mark one selected round as (primary) on its checkbox line, for example: - [x] candidate.json (primary)\n\n${candidates}`;
+		return `## ${index + 1}. ${query.query}\n\nPrompt:\n\n> ${query.prompt.replace(/\n/g, "\n> ")}\n\nDifficulty: ${query.difficulty}\n\nStratum: ${query.stratum ?? "similarity"}\n\n${modeInfo}Mark all true labels from the pool below by changing [ ] to [x]. Mark one selected round as (primary) on its checkbox line, for example: - [x] candidate.json (primary)\n\n${candidates}`;
 	});
 
-	return `# Golden worksheet\n\nSource pool: ${pool.source_pool}\nCorpus: ${pool.corpus}\n\n${sections.join("\n\n")}${sections.length ? "\n" : ""}`;
+	return `# Golden worksheet\n\nSource pool: ${pool.source_pool}\nCorpus: ${pool.corpus}\n\nStratum summary:\n\n${renderStratumSummary(strata)}\n\n${sections.join("\n\n")}${sections.length ? "\n" : ""}`;
 }
 
 export interface GoldenPoolCandidate {
@@ -123,6 +141,8 @@ export interface GoldenPoolQuery {
 	difficulty: "miss" | "hard" | "control";
 	mode?: "similarity" | "tool" | "text-match" | "hybrid";
 	tool_query?: string;
+	/** Issue #165 SC-7: the deliberate stratum tag that drove selection. */
+	stratum?: QueryStratum;
 	candidates: GoldenPoolCandidate[];
 }
 
@@ -131,6 +151,8 @@ export interface GoldenPoolFile {
 	version: 1;
 	corpus: string;
 	source_pool: string;
+	/** Issue #165 SC-8: per-stratum target bands, actual counts and shortfalls. */
+	strata?: StratumReport[];
 	queries: GoldenPoolQuery[];
 }
 
@@ -210,19 +232,48 @@ export async function runBuildGoldenPool(options: RunBuildGoldenPoolOptions = {}
 		bm25Index = null;
 	}
 	const weakEntries = readWeakEntries(resolvedBaselineFile, fsImpl);
+	// Issue #165 SC-7: rare-anchor detection needs the strictly earlier-round
+	// texts (chronological order, query rounds excluded by timestamp) and the
+	// corpus term frequencies — both derivable from the round files and the
+	// BM25 artifact already loaded above.
+	const queryFileNames = new Set<string>();
+	for (const entry of weakEntries) queryFileNames.add(entry.query);
+	const candidateTexts = new Map<string, string>();
+	for (const [file, round] of [...rounds].sort((a, b) => (a[1].userTimestamp ?? 0) - (b[1].userTimestamp ?? 0))) {
+		if (queryFileNames.has(file)) continue;
+		candidateTexts.set(
+			file,
+			roundTextForBm25({ userPrompt: round.userPrompt, responseSequence: round.responseSequence }),
+		);
+	}
+	const corpusFreqs = new Map<string, number>();
+	if (bm25Index) {
+		for (const document of Object.values(bm25Index.documents)) {
+			for (const term of Object.keys(document.termFrequencies)) {
+				corpusFreqs.set(term, (corpusFreqs.get(term) ?? 0) + 1);
+			}
+		}
+	}
 	const queryInfo = collectQueryInfo(resolvedSessionsDir, fsImpl);
-	const universe = collectReplayableGoldenUniverse(rounds, queryInfo, weakEntries);
+	const universe = collectReplayableGoldenUniverse(rounds, queryInfo, weakEntries, {
+		earlierTexts: candidateTexts,
+		corpusFreqs,
+	});
 	const universeByQuery = new Map(universe.map((query) => [query.query, query]));
 	const chosen = selectGoldenQueries(universe, { seed, count });
 	// R1.F1 (issue #164): the replayable universe carries no mode/tool_query —
 	// declared taxonomy lives only in an existing pool file, hand-declared by the
 	// operator. Carry it over, keyed by query, so a rebuild never strips it.
-	const declaredTaxonomy = new Map<string, Pick<GoldenPoolQuery, "mode" | "tool_query">>();
+	const declaredTaxonomy = new Map<string, Pick<GoldenPoolQuery, "mode" | "tool_query" | "stratum">>();
 	if (fsImpl.existsSync(resolvedOutFile)) {
 		try {
 			const existing = JSON.parse(fsImpl.readFileSync(resolvedOutFile, "utf-8")) as GoldenPoolFile;
 			for (const query of existing.queries ?? []) {
-				declaredTaxonomy.set(query.query, { mode: query.mode, tool_query: query.tool_query });
+				declaredTaxonomy.set(query.query, {
+					mode: query.mode,
+					tool_query: query.tool_query,
+					stratum: query.stratum,
+				});
 			}
 		} catch (error) {
 			err.error(
@@ -230,11 +281,16 @@ export async function runBuildGoldenPool(options: RunBuildGoldenPoolOptions = {}
 			);
 		}
 	}
+	// Issue #165 SC-8: report every stratum's target band, actual eligible count
+	// and shortfall over the whole replayable universe — honest strata ship
+	// smaller than their target rather than padded.
+	const strata = reportStrata(universe);
 	const pool: GoldenPoolFile = {
 		kind: "golden-pool",
 		version: 1,
 		corpus: path.basename(resolvedCorpusDir),
 		source_pool: resolvedOutFile,
+		strata,
 		queries: chosen.map((candidate, indexOffset) => {
 			const query = universeByQuery.get(candidate.query);
 			if (!query) throw new Error(`Selected golden query missing from replayable universe: ${candidate.query}`);
@@ -244,6 +300,7 @@ export async function runBuildGoldenPool(options: RunBuildGoldenPoolOptions = {}
 				difficulty: query.difficulty,
 				mode: declaredTaxonomy.get(query.query)?.mode ?? query.mode,
 				tool_query: declaredTaxonomy.get(query.query)?.tool_query ?? query.tool_query,
+				stratum: declaredTaxonomy.get(query.query)?.stratum ?? (query as GoldenQueryCandidate).stratum,
 				candidates: poolCandidates(query, { index, rounds, bm25: bm25Index, seed: seed + indexOffset }).map(
 					(file) => ({
 						file,
@@ -257,7 +314,13 @@ export async function runBuildGoldenPool(options: RunBuildGoldenPoolOptions = {}
 	fsImpl.mkdirSync(path.dirname(resolvedOutFile), { recursive: true });
 	fsImpl.writeFileSync(resolvedOutFile, `${JSON.stringify(pool, null, 2)}\n`);
 	fsImpl.mkdirSync(path.dirname(resolvedWorksheetFile), { recursive: true });
-	fsImpl.writeFileSync(resolvedWorksheetFile, renderWorksheet(pool));
+	fsImpl.writeFileSync(resolvedWorksheetFile, renderWorksheet(pool, strata));
+	for (const entry of strata) {
+		const band = `${entry.target.min}–${entry.target.max}`;
+		out.log(
+			`Stratum ${entry.stratum}: target ${band}, actual ${entry.actual}${entry.shortfall ? " (shortfall — not padded)" : ""}`,
+		);
+	}
 	out.log(`Golden pool written to ${resolvedOutFile}`);
 	out.log(`Golden worksheet written to ${resolvedWorksheetFile}`);
 	return 0;

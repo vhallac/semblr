@@ -15,6 +15,29 @@ export interface WeakBaselineEntry {
 	first_hit_rank: number | null;
 }
 
+export type QueryStratum = "similarity" | "hybrid-lexical" | "text-match" | "tool";
+
+/**
+ * Issue #165 SC-7: deliberate stratification targets, as half-open query
+ * counts [min, max). A stratum ships its actual eligible count when that is
+ * below the minimum — never padded (SC-8).
+ */
+export const STRATUM_TARGETS: Record<QueryStratum, { min: number; max: number }> = {
+	similarity: { min: 80, max: 120 },
+	"hybrid-lexical": { min: 25, max: 40 },
+	tool: { min: 15, max: 25 },
+	// text-match has no target band in issue #165 ("plus text-match"): every
+	// eligible query ships, no padding. The unbounded max is JSON-safe (a
+	// literal Infinity does not serialize).
+	"text-match": { min: 0, max: Number.MAX_SAFE_INTEGER },
+};
+
+/** Issue #165 SC-7: hybrid-lexical requires weak cosine — first_hit_rank null or greater than 5. */
+export const HYBRID_WEAK_COSINE_MAX_STRONG_RANK = 5;
+
+/** Corpus-wide occurrence floor for a lexical anchor token (the rare-anchor threshold). */
+export const RARE_ANCHOR_MAX_DOC_FREQ = 3;
+
 export interface GoldenQueryCandidate {
 	query: string;
 	prompt: string;
@@ -22,6 +45,10 @@ export interface GoldenQueryCandidate {
 	semblrActive: boolean;
 	mode?: "similarity" | "tool" | "text-match" | "hybrid";
 	tool_query?: string;
+	firstHitRank?: number | null;
+	/** Tool-call count on the source round — drives the tool stratum (SC-7). */
+	toolCallCount?: number;
+	stratum?: QueryStratum;
 }
 
 export interface PoolQuery {
@@ -74,6 +101,33 @@ export function isFilePathQuery(prompt: string): boolean {
 	return /(?:^|\s)(?:[./~]?[-\w]+\/[-\w./]+|[-\w]+\.[A-Za-z0-9]{1,10})(?:\s|$)/.test(prompt);
 }
 
+const QUOTED_IDENTIFIER_PATTERN = /"[A-Za-z_][\w./-]*"/;
+const HOSTNAME_PATTERN = /\b[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+\.[a-z]{2,}\b/i;
+
+export type LexicalAnchorKind = "file-path" | "error-string" | "quoted-identifier" | "hostname";
+
+/**
+ * Issue #165 SC-7: the formalized query-type tag — the rare lexical anchors
+ * that make a query a hybrid-lexical candidate, extending file-path
+ * recognition. The anchor token is the identifier-ish portion of the match;
+ * it must be rare corpus-wide (see {@link findRareLexicalAnchor}).
+ */
+export function findLexicalAnchors(prompt: string): Array<{ kind: LexicalAnchorKind; token: string }> {
+	const anchors: Array<{ kind: LexicalAnchorKind; token: string }> = [];
+	const filePathMatch = prompt.match(/(?:^|\s)([./~]?[-\w]+\/[-\w./]+|[-\w]+\.[A-Za-z0-9]{1,10})(?:\s|$)/);
+	if (filePathMatch) anchors.push({ kind: "file-path", token: filePathMatch[1].replace(/^[./~]+/, "") });
+	if (/\b(?:error|exception|traceback|failed|failure|crash|panic|timeout)\b/i.test(prompt)) {
+		anchors.push({ kind: "error-string", token: "error" });
+	}
+	const quotedMatch = prompt.match(QUOTED_IDENTIFIER_PATTERN);
+	if (quotedMatch) {
+		anchors.push({ kind: "quoted-identifier", token: quotedMatch[0].slice(1, -1).split(/[./]/)[0] });
+	}
+	const hostnameMatch = prompt.match(HOSTNAME_PATTERN);
+	if (hostnameMatch) anchors.push({ kind: "hostname", token: hostnameMatch[0] });
+	return anchors;
+}
+
 export function classifyDifficulty(
 	entry: Pick<WeakBaselineEntry, "first_hit_rank"> & { prompt?: string },
 ): GoldenDifficulty {
@@ -107,7 +161,7 @@ export function selectGoldenQueries(
 	return shuffleSeeded([...chosen, ...remainder], opts.seed + 1);
 }
 
-function splitToken(raw: string): string[] {
+export function splitToken(raw: string): string[] {
 	return raw
 		.replace(/([a-z0-9])([A-Z])/g, "$1 $2")
 		.split(/[^a-z0-9]+/i)
@@ -115,7 +169,7 @@ function splitToken(raw: string): string[] {
 		.filter(Boolean);
 }
 
-function tokenize(value: string): string[] {
+export function tokenize(value: string): string[] {
 	return splitToken(value.replace(/_/g, " "));
 }
 
@@ -218,6 +272,36 @@ export function poolCandidates(query: PoolQuery, opts: PoolOptions): string[] {
 	return shuffleSeeded(capped, opts.seed);
 }
 
+/**
+ * Issue #165 SC-7: the rare lexical anchor check. An anchor is rare when its
+ * token occurs in at most {@link RARE_ANCHOR_MAX_DOC_FREQ} indexed documents
+ * AND at least one earlier round contains it. The caller passes the strictly
+ * earlier-round texts (chronological order, query round excluded) as
+ * `earlierTexts`; with no lexical artifact the presence check is skipped
+ * (absence of evidence is not a veto), the rarity check still applies.
+ */
+export function findRareLexicalAnchor(
+	prompt: string,
+	earlierTexts: ReadonlyMap<string, string>,
+	corpusFreqs: ReadonlyMap<string, number>,
+): { kind: LexicalAnchorKind; token: string; round: string } | null {
+	for (const anchor of findLexicalAnchors(prompt)) {
+		const token = anchor.token.toLowerCase();
+		const freq = corpusFreqs.get(token);
+		if (freq !== undefined && freq > RARE_ANCHOR_MAX_DOC_FREQ) continue;
+		if (corpusFreqs.size === 0) return { ...anchor, round: "" };
+		for (const [round, text] of earlierTexts) {
+			if (new Set(tokenize(text)).has(token)) return { ...anchor, round };
+		}
+	}
+	return null;
+}
+
+/** Issue #165 SC-7: weak cosine — first_hit_rank null or greater than 5. */
+export function hasWeakCosineForHybrid(firstHitRank: number | null | undefined): boolean {
+	return firstHitRank === null || firstHitRank === undefined || firstHitRank > HYBRID_WEAK_COSINE_MAX_STRONG_RANK;
+}
+
 export interface QuerySessionInfo {
 	expandedRounds: string[];
 	semblrActive: boolean;
@@ -243,9 +327,11 @@ export function collectReplayableGoldenUniverse(
 	rounds: ReadonlyMap<string, RoundData>,
 	queryInfo: ReadonlyMap<string, QuerySessionInfo>,
 	weakEntries: readonly WeakBaselineEntry[],
+	anchorOptions?: { earlierTexts: ReadonlyMap<string, string>; corpusFreqs: ReadonlyMap<string, number> },
 ): Array<GoldenQueryCandidate & PoolQuery> {
 	const weakByQuery = new Map(weakEntries.map((entry) => [entry.query, entry]));
 	const candidates: Array<GoldenQueryCandidate & PoolQuery> = [];
+	const ranked: Array<GoldenQueryCandidate & PoolQuery> = [];
 	for (const [query, round] of rounds) {
 		if (shouldDropEmbedding(countWordsInMessageContent(round.userPrompt ?? ""))) continue;
 		if (!round.promptEmbedding || typeof round.userTimestamp !== "number") continue;
@@ -267,7 +353,53 @@ export function collectReplayableGoldenUniverse(
 			userTimestamp: round.userTimestamp,
 			parentId: round.parentId,
 			expandedRounds: info?.expandedRounds ?? [],
+			firstHitRank: weak.first_hit_rank ?? null,
+			toolCallCount: round.toolCallCount,
 		});
 	}
-	return candidates;
+	// Issue #165 SC-7: stratify deliberately — weak cosine plus a rare lexical
+	// anchor in an earlier round earns hybrid-lexical; a tool-call query earns
+	// tool; text-match carries no corpus-side tag. The tag drives selection,
+	// not weak cosine alone.
+	const earlierTexts = anchorOptions?.earlierTexts;
+	for (const candidate of candidates) {
+		if (candidate.toolCallCount) {
+			candidate.stratum = "tool";
+		} else if (
+			earlierTexts !== undefined &&
+			earlierTexts.size > 0 &&
+			hasWeakCosineForHybrid(candidate.firstHitRank) &&
+			findRareLexicalAnchor(candidate.prompt, earlierTexts, anchorOptions?.corpusFreqs ?? new Map())
+		) {
+			candidate.stratum = "hybrid-lexical";
+		}
+		ranked.push(candidate);
+	}
+	return ranked;
+}
+
+/** Issue #165 SC-8: one stratum's honest report — target band, actual count, shortfall. */
+export interface StratumReport {
+	stratum: QueryStratum;
+	target: { min: number; max: number };
+	actual: number;
+	/** True when actual < min: the stratum ships smaller, never padded. */
+	shortfall: boolean;
+}
+
+/**
+ * Issue #165 SC-8: report each stratum's target band, actual eligible count
+ * and shortfall. A stratum below its minimum ships smaller with its true N
+ * reported — never padded up to the target.
+ */
+export function reportStrata(candidates: ReadonlyArray<GoldenQueryCandidate & PoolQuery>): StratumReport[] {
+	return (Object.keys(STRATUM_TARGETS) as QueryStratum[]).map((stratum) => {
+		const actual = candidates.filter((candidate) => candidate.stratum === stratum).length;
+		return {
+			stratum,
+			target: STRATUM_TARGETS[stratum],
+			actual,
+			shortfall: actual < STRATUM_TARGETS[stratum].min,
+		};
+	});
 }

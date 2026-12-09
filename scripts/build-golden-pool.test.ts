@@ -3,7 +3,13 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { buildBm25Index, roundTextForBm25 } from "../lib/bm25-index.ts";
-import { type PoolQuery, poolCandidates } from "../lib/eval-golden.ts";
+import {
+	findRareLexicalAnchor,
+	hasWeakCosineForHybrid,
+	type PoolQuery,
+	poolCandidates,
+	tokenize,
+} from "../lib/eval-golden.ts";
 import { createRoundFilePath } from "../lib/hash.ts";
 import type { IndexEntry } from "../lib/index-storage.ts";
 import type { RoundData } from "../lib/round-data.ts";
@@ -860,11 +866,263 @@ describe("build-golden-pool script", () => {
 		expect(lexicalWithBm25.indexOf(files.candidateA)).toBeLessThan(lexicalWithBm25.indexOf(files.candidateB));
 		expect(lexicalNaive.indexOf(files.candidateA)).not.toBe(lexicalWithBm25.indexOf(files.candidateA));
 
-		// Provenance stays out of the human worksheet: no channel or ranking
-		// metadata, only the checkbox list with excerpts.
+		// Provenance stays out of the human worksheet's query sections: no channel
+		// or ranking metadata, only the checkbox list with excerpts. The stratum
+		// summary is the SC-7/SC-8 report surface — it names strata (whose own
+		// vocabulary contains "lexical") and reports counts, not pooling channels.
 		const worksheet = fs.readFileSync(worksheetFile, "utf-8");
+		const querySections = worksheet.slice(worksheet.indexOf("## 1."));
 		for (const provenance of ["channel", "cosine", "lexical", "score", "pooling", "ranked", "sorted"]) {
-			expect(worksheet.toLowerCase()).not.toContain(provenance);
+			expect(querySections.toLowerCase()).not.toContain(provenance);
 		}
+	});
+
+	// claim: golden-165-SC-7/7/deliberate-hybrid-eligibility
+	// claim text: hybrid-lexical queries require cosine first_hit_rank null or greater than five AND a rare lexical anchor present in an earlier round; the query-type tags drive selection, not weak cosine alone
+	// scenario: SC-7 Deliberate hybrid eligibility — the anchor must occur in an earlier round, and weak cosine alone never earns the stratum
+	it("stratifies deliberately: weak cosine without a rare earlier anchor cannot enter hybrid-lexical (SC-7)", async () => {
+		const root = tmpDir();
+		const corpusDir = path.join(root, "snapshot-strata");
+		const roundsDir = path.join(corpusDir, "rounds");
+		const baselineFile = path.join(root, "baseline-weak.json");
+		const outFile = path.join(root, "docs", "eval", "golden-pool.local.json");
+		const worksheetFile = path.join(root, "docs", "eval", "golden-worksheet.local.md");
+		fs.mkdirSync(roundsDir, { recursive: true });
+
+		// Anchor round: carries the quoted identifier, and is EARLIER than the
+		// hybrid candidate — the anchor occurrence must live in an earlier round.
+		const anchor = {
+			userPrompt:
+				"the deployment script references zephyr identifier with enough filler words to stay replayable through the corpus word floor and nothing more",
+			responseSequence: "anchor round response text",
+			turnIndex: 0,
+			userTimestamp: 10,
+			promptEmbedding: [1, 0, 0, 0],
+		} satisfies RoundData;
+		// Hybrid query: weak cosine (first_hit_rank null) plus the rare anchor
+		// token quoted in the prompt.
+		const hybridQuery = {
+			userPrompt:
+				'please check why "zephyr" failed during the deploy with enough words to replay retrieval against earlier rounds and produce a stable pool build',
+			responseSequence: "hybrid query response",
+			turnIndex: 1,
+			userTimestamp: 20,
+			promptEmbedding: [0, 1, 0, 0],
+		} satisfies RoundData;
+		// Weak-cosine-only query: rank null but NO rare anchor anywhere.
+		const weakCosineOnly = {
+			userPrompt:
+				"where is the release pipeline config stored with enough words to replay retrieval against earlier rounds and produce a stable pool build",
+			responseSequence: "weak cosine only response",
+			turnIndex: 2,
+			userTimestamp: 30,
+			promptEmbedding: [0, 0, 1, 0],
+		} satisfies RoundData;
+		// Control query: first_hit_rank 1 (strong cosine) plus the anchor — the
+		// stratum still requires the weak-cosine gate.
+		const controlWithAnchor = {
+			userPrompt:
+				'what does the "zephyr" script do with enough words to replay retrieval against earlier rounds and produce a stable pool build today',
+			responseSequence: "control with anchor response",
+			turnIndex: 3,
+			userTimestamp: 40,
+			promptEmbedding: [0, 0, 0, 1],
+		} satisfies RoundData;
+
+		const files: Record<string, string> = {};
+		const rounds = new Map<string, RoundData>();
+		for (const [name, round] of [
+			["anchor", anchor],
+			["hybridQuery", hybridQuery],
+			["weakCosineOnly", weakCosineOnly],
+			["controlWithAnchor", controlWithAnchor],
+		] as const) {
+			const file = createRoundFilePath(round.userPrompt, round.responseSequence);
+			files[name] = file;
+			rounds.set(file, round);
+			fs.writeFileSync(path.join(roundsDir, file), JSON.stringify(round, null, 2));
+		}
+		fs.writeFileSync(
+			path.join(roundsDir, "index.snapshot"),
+			`${["anchor", "hybridQuery", "weakCosineOnly", "controlWithAnchor"]
+				.map((name) => encodeVectorRow(rounds.get(files[name])!.promptEmbedding!, `${files[name]}:prompt`))
+				.join("\n")}\n`,
+		);
+		fs.writeFileSync(
+			baselineFile,
+			JSON.stringify({
+				per_query: [
+					{
+						query: files.hybridQuery,
+						labels: [files.anchor],
+						top5: [],
+						first_hit_rank: null,
+					},
+					{
+						query: files.weakCosineOnly,
+						labels: [],
+						top5: [],
+						first_hit_rank: null,
+					},
+					{
+						query: files.controlWithAnchor,
+						labels: [files.anchor],
+						top5: [{ file: files.anchor, score: 1 }],
+						first_hit_rank: 1,
+					},
+				],
+			}),
+		);
+
+		const stdout: string[] = [];
+		await expect(
+			runBuildGoldenPool({
+				args: [
+					"--corpus",
+					corpusDir,
+					"--baseline",
+					baselineFile,
+					"--out",
+					outFile,
+					"--worksheet",
+					worksheetFile,
+					"--count",
+					"3",
+				],
+				stdout: { log: (value: string) => stdout.push(value) },
+			}),
+		).resolves.toBe(0);
+
+		const pool = JSON.parse(fs.readFileSync(outFile, "utf-8")) as {
+			queries: Array<{ query: string; stratum?: string }>;
+		};
+		const stratumByQuery = new Map(pool.queries.map((entry) => [entry.query, entry.stratum]));
+		// The hybrid-eligible query earns the deliberate stratum: weak cosine
+		// (null rank) plus a rare anchor present in an earlier round.
+		expect(stratumByQuery.get(files.hybridQuery)).toBe("hybrid-lexical");
+		// Weak cosine ALONE cannot earn the stratum: no rare anchor anywhere.
+		expect(stratumByQuery.get(files.weakCosineOnly)).not.toBe("hybrid-lexical");
+		// The weak-cosine gate: strong cosine (rank 1) with the anchor stays out.
+		expect(stratumByQuery.get(files.controlWithAnchor)).not.toBe("hybrid-lexical");
+
+		// The falsifier input directly: a weak-cosine query whose rare anchor has
+		// NO earlier-round occurrence cannot enter the stratum.
+		const earlierTexts = new Map<string, string>();
+		for (const [name, round] of [
+			["anchor", anchor],
+			["weakCosineOnly", weakCosineOnly],
+			["controlWithAnchor", controlWithAnchor],
+		] as const) {
+			earlierTexts.set(files[name], roundTextForBm25(round));
+		}
+		// Corpus frequencies over the same earlier texts (the query round is not
+		// part of the earlier-round corpus).
+		const freqCounts = new Map<string, number>();
+		for (const text of earlierTexts.values()) {
+			for (const term of new Set(text.split(/\s+/))) {
+				freqCounts.set(term, (freqCounts.get(term) ?? 0) + 1);
+			}
+		}
+		// Weak cosine gate itself (SC-7): rank null or > 5.
+		expect(hasWeakCosineForHybrid(null)).toBe(true);
+		expect(hasWeakCosineForHybrid(1)).toBe(false);
+		expect(hasWeakCosineForHybrid(7)).toBe(true);
+		// The rare anchor must occur in an EARLIER round: with an earlier-round
+		// corpus that carries no occurrence of the token, the stratum is refused.
+		const anchorlessTexts = new Map<string, string>();
+		for (const [file, text] of earlierTexts) {
+			if (!new Set(tokenize(text)).has("zephyr")) anchorlessTexts.set(file, text);
+		}
+		expect(anchorlessTexts.size).toBeGreaterThan(0);
+		expect(findRareLexicalAnchor(hybridQuery.userPrompt, anchorlessTexts, freqCounts)).toBeNull();
+		// With the earlier occurrence present, the anchor is found.
+		expect(findRareLexicalAnchor(hybridQuery.userPrompt, earlierTexts, freqCounts)).not.toBeNull();
+	});
+
+	// claim: golden-165-SC-8/8/honest-stratum-shortfall
+	// claim text: when fewer eligible queries exist than a stratum target, the stratum is not padded and its actual count and shortfall are reported
+	// scenario: SC-8 Honest stratum shortfall — the corpus cannot fill the stratum targets, so the report shows true N and shortfalls
+	it("reports honest stratum shortfalls instead of padding (SC-8)", async () => {
+		const root = tmpDir();
+		const corpusDir = path.join(root, "snapshot-shortfall");
+		const roundsDir = path.join(corpusDir, "rounds");
+		const baselineFile = path.join(root, "baseline-weak.json");
+		const outFile = path.join(root, "docs", "eval", "golden-pool.local.json");
+		const worksheetFile = path.join(root, "docs", "eval", "golden-worksheet.local.md");
+		fs.mkdirSync(roundsDir, { recursive: true });
+
+		// One replayable control query only: every stratum is below its target.
+		const query = {
+			userPrompt:
+				"first shortfall golden query prompt has enough words to replay retrieval against earlier rounds and produce a stable deterministic pool build for this regression case",
+			responseSequence: "shortfall query response",
+			turnIndex: 0,
+			userTimestamp: 10,
+			promptEmbedding: [1, 0, 0, 0],
+		} satisfies RoundData;
+		const earlier = {
+			userPrompt:
+				"earlier shortfall corpus round has enough words to replay retrieval against earlier rounds and produce a stable deterministic pool build for this regression case",
+			responseSequence: "earlier shortfall response",
+			turnIndex: 1,
+			userTimestamp: 20,
+			promptEmbedding: [0, 1, 0, 0],
+		} satisfies RoundData;
+
+		const queryFile = createRoundFilePath(query.userPrompt, query.responseSequence);
+		const earlierFile = createRoundFilePath(earlier.userPrompt, earlier.responseSequence);
+		fs.writeFileSync(path.join(roundsDir, queryFile), JSON.stringify(query, null, 2));
+		fs.writeFileSync(path.join(roundsDir, earlierFile), JSON.stringify(earlier, null, 2));
+		fs.writeFileSync(
+			path.join(roundsDir, "index.snapshot"),
+			`${[queryFile, earlierFile].map((file) => encodeVectorRow([1, 0, 0, 0], `${file}:prompt`)).join("\n")}\n`,
+		);
+		fs.writeFileSync(
+			baselineFile,
+			JSON.stringify({
+				per_query: [
+					{ query: queryFile, labels: [earlierFile], top5: [{ file: earlierFile, score: 1 }], first_hit_rank: 1 },
+				],
+			}),
+		);
+
+		await expect(
+			runBuildGoldenPool({
+				args: [
+					"--corpus",
+					corpusDir,
+					"--baseline",
+					baselineFile,
+					"--out",
+					outFile,
+					"--worksheet",
+					worksheetFile,
+					"--count",
+					"1",
+				],
+			}),
+		).resolves.toBe(0);
+
+		const pool = JSON.parse(fs.readFileSync(outFile, "utf-8")) as {
+			queries: unknown[];
+			strata: Array<{ stratum: string; target: { min: number; max: number }; actual: number; shortfall: boolean }>;
+		};
+		const byStratum = new Map(pool.strata.map((entry) => [entry.stratum, entry]));
+		expect(pool.queries).toHaveLength(1);
+		// Never padded: every stratum reports its true count against its target
+		// band and flags the shortfall when actual < min.
+		expect(byStratum.get("hybrid-lexical")?.actual).toBe(0);
+		expect(byStratum.get("tool")?.actual).toBe(0);
+		expect(byStratum.get("hybrid-lexical")?.shortfall).toBe(true);
+		expect(byStratum.get("tool")?.shortfall).toBe(true);
+		for (const entry of pool.strata) {
+			expect(entry.actual).toBeLessThanOrEqual(entry.target.max);
+			if (entry.actual < entry.target.min) expect(entry.shortfall).toBe(true);
+		}
+		expect(byStratum.get("similarity")?.target).toEqual({ min: 80, max: 120 });
+
+		const worksheet = fs.readFileSync(worksheetFile, "utf-8");
+		expect(worksheet).toContain("Stratum summary:");
+		expect(worksheet).toContain("shortfall — not padded");
 	});
 });
