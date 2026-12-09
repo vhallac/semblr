@@ -1,7 +1,12 @@
+import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
-import type { RoundData } from "../lib/round-data.ts";
+import { type Bm25Index, buildBm25Index, refreshBm25Stats, roundTextForBm25 } from "../lib/bm25-index.ts";
+import { indexRoundFileFromPath } from "../lib/index-io.ts";
+import { discoverIndexShards } from "../lib/index-shards.ts";
+import type { RoundData, ToolCallDetail } from "../lib/round-data.ts";
+import { buildToolIndexRows, encodeToolIndexRow } from "../lib/search-tools.ts";
 
 const EXCLUDED_ROUND_FILE = /^index|chain-read-stats\.json$/;
 
@@ -293,12 +298,197 @@ function closureReport(rootId: string, graph: CorpusGraph, requireSeedInClosure 
 	};
 }
 
+// ─── Slim sampled snapshot export (issue #165 unit-002, SC-4) ────────────────
+//
+// The export writes a NEW snapshot directory: the selected round files are
+// copied verbatim, and every retrieval artifact is rebuilt FROM the selected
+// rounds only — vector rows from the merged shard set, BM25 documents, and
+// tool-fulltext rows. Source artifacts are never opened for writing, so live
+// and foreign shards stay byte-identical (decisions 023–025). No session
+// history is copied: the snapshot is a slim retrieval corpus, not a backup.
+
+export interface CorpusIdentity {
+	seed: number;
+	targetChains: number;
+	selectedChainCount: number;
+	selectedRoundCount: number;
+	selectedChainIds: string[];
+	defectComposition: Record<string, number>;
+	exclusionReasons: Record<string, number>;
+	corpusHash: string;
+}
+
+export interface SampledSnapshotOptions {
+	seed: number;
+	targetChains: number;
+	outDir: string;
+	/** Host id used for the snapshot's own artifact names; defaults to "snapshot". */
+	hostId?: string;
+	fsImpl?: typeof fs;
+}
+
+export interface SampledSnapshotReport {
+	snapshotDir: string;
+	selectedRoundCount: number;
+	selectedChainCount: number;
+	insufficient: boolean;
+	vectorRowCount: number;
+	bm25DocumentCount: number;
+	toolRowCount: number;
+	identity: CorpusIdentity;
+}
+
+function sha256Hex(value: string): string {
+	return crypto.createHash("sha256").update(value).digest("hex");
+}
+
+function defectCompositionOf(chains: readonly SampledChain[]): Record<string, number> {
+	const composition: Record<string, number> = {};
+	for (const chain of chains) {
+		for (const round of chain.retainedRounds) {
+			for (const tag of round.tags) {
+				composition[tag] = (composition[tag] ?? 0) + 1;
+			}
+		}
+	}
+	return composition;
+}
+
+/**
+ * Export a slim sampled snapshot of `roundsDir`: only the selected rounds and
+ * their required retrieval data. Source shards are read-only; the snapshot's
+ * artifacts are written under the snapshot directory only.
+ */
+export function exportSampledSnapshot(
+	roundsDir: string,
+	opts: SampledSnapshotOptions,
+	fsImpl: typeof fs = fs,
+): SampledSnapshotReport {
+	const selection = selectChains(roundsDir, { seed: opts.seed, targetChains: opts.targetChains }, fsImpl);
+	const integrity = inspectChainIntegrity(roundsDir, fsImpl);
+	const selectedFiles = new Set(selection.selectedChains.flatMap((chain) => chain.chainIds));
+	if (selectedFiles.size === 0) {
+		throw new Error("cannot export an empty corpus: no eligible complete chains were selected");
+	}
+
+	// Corpus identity: recorded inside the snapshot so a report can name the
+	// exact selection it was produced from (SC-4 snapshot identity).
+	const identityBase = {
+		seed: selection.seed,
+		targetChains: selection.targetChains,
+		selectedChainCount: selection.selectedChainCount,
+		selectedRoundCount: selection.selectedRoundCount,
+		selectedChainIds: selection.selectedChains.map((chain) => chain.rootId),
+		defectComposition: defectCompositionOf(selection.selectedChains),
+		exclusionReasons: integrity.exclusions.reduce<Record<string, number>>((counts, exclusion) => {
+			counts[exclusion.reason] = (counts[exclusion.reason] ?? 0) + 1;
+			return counts;
+		}, {}),
+	};
+	const corpusHash = sha256Hex(JSON.stringify({ ...identityBase, selectedRoundFiles: [...selectedFiles].sort() }));
+	const identity: CorpusIdentity = { ...identityBase, corpusHash };
+
+	if (fsImpl.existsSync(opts.outDir)) {
+		throw new Error(`snapshot target already exists: ${opts.outDir}`);
+	}
+	const snapshotRoundsDir = path.join(opts.outDir, "rounds");
+	fsImpl.mkdirSync(snapshotRoundsDir, { recursive: true });
+
+	// 1. Round files: copy only the selected rounds, verbatim.
+	for (const fileName of [...selectedFiles].sort()) {
+		fsImpl.copyFileSync(path.join(roundsDir, fileName), path.join(snapshotRoundsDir, fileName));
+	}
+
+	// 2. Vector rows: filter the MERGED shard set down to the selected rounds
+	//    (dedupe first — decision 023; a foreign shard row of a selected round
+	//    is a legal retrieval row of the snapshot, and source shards are never
+	//    rewritten — decision 025).
+	const shards = discoverIndexShards(roundsDir, fsImpl);
+	const filteredVectorRows: string[] = [];
+	for (const shardPath of shards) {
+		const lines = fsImpl.existsSync(shardPath)
+			? fsImpl
+					.readFileSync(shardPath, "utf-8")
+					.split("\n")
+					.filter((line) => line.trim().length > 0)
+			: [];
+		for (const line of lines) {
+			const firstComma = line.indexOf(",");
+			if (firstComma === -1) continue;
+			const roundFile = path.basename(indexRoundFileFromPath(line.slice(firstComma + 1).split(",")[0] ?? ""));
+			if (!selectedFiles.has(roundFile)) continue;
+			filteredVectorRows.push(line);
+		}
+	}
+	const vectorRowCount = filteredVectorRows.length;
+	fsImpl.writeFileSync(
+		path.join(snapshotRoundsDir, `index.${opts.hostId ?? "snapshot"}`),
+		filteredVectorRows.length > 0 ? `${filteredVectorRows.join("\n")}\n` : "",
+	);
+
+	// 3. BM25 documents: rebuild from the selected round files only.
+	const bm25Documents = [...selectedFiles].sort().map((fileName) => {
+		const round = JSON.parse(fsImpl.readFileSync(path.join(roundsDir, fileName), "utf-8")) as RoundData;
+		return { fileName, text: roundTextForBm25(round) };
+	});
+	const bm25Index: Bm25Index = buildBm25Index(bm25Documents);
+	fsImpl.writeFileSync(
+		path.join(snapshotRoundsDir, `index.bm25.${opts.hostId ?? "snapshot"}.json`),
+		`${JSON.stringify(refreshBm25Stats(bm25Index), null, 2)}\n`,
+	);
+
+	// 4. Tool-fulltext rows: rebuild from the selected round files only.
+	const toolRows = [...selectedFiles].sort().flatMap((fileName) => {
+		const round = JSON.parse(fsImpl.readFileSync(path.join(roundsDir, fileName), "utf-8")) as RoundData;
+		return buildToolIndexRows(fileName, round.toolCalls ?? ([] as ToolCallDetail[]));
+	});
+	const toolRowCount = toolRows.length;
+	fsImpl.writeFileSync(
+		path.join(snapshotRoundsDir, `index-tools.${opts.hostId ?? "snapshot"}.fulltext.csv`),
+		toolRows.length > 0 ? `${toolRows.map(encodeToolIndexRow).join("\n")}\n` : "",
+	);
+
+	// 5. Snapshot identity record.
+	fsImpl.writeFileSync(path.join(opts.outDir, "corpus-identity.json"), `${JSON.stringify(identity, null, 2)}\n`);
+
+	return {
+		snapshotDir: opts.outDir,
+		selectedRoundCount: selection.selectedRoundCount,
+		selectedChainCount: selection.selectedChainCount,
+		insufficient: selection.insufficient,
+		vectorRowCount,
+		bm25DocumentCount: bm25Index.documentCount,
+		toolRowCount,
+		identity,
+	};
+}
+
 export function isMainModule(metaUrl: string, argv1 = process.argv[1]): boolean {
 	return argv1 ? pathToFileURL(argv1).href === metaUrl : false;
 }
 
+function parseArgValue(args: readonly string[], name: string): string | null {
+	const index = args.indexOf(name);
+	return index >= 0 ? (args[index + 1] ?? null) : null;
+}
+
 async function main(): Promise<void> {
-	// Seeded selection and corpus export are added by later plan units.
+	const args = process.argv.slice(2);
+	const roundsDir = parseArgValue(args, "--rounds");
+	const outDir = parseArgValue(args, "--out");
+	const seed = Number.parseInt(parseArgValue(args, "--seed") ?? "1", 10);
+	const targetChains = Number.parseInt(parseArgValue(args, "--target-chains") ?? "500", 10);
+	if (!roundsDir || !outDir) {
+		console.error(
+			"Usage: npx tsx scripts/sample-eval-corpus.ts --rounds <dir> --out <dir> [--seed <n>] [--target-chains <n>]",
+		);
+		process.exit(1);
+	}
+	const report = exportSampledSnapshot(roundsDir, { seed, targetChains, outDir });
+	console.log(
+		`Sampled snapshot written to ${report.snapshotDir}: ${report.selectedChainCount} chains, ${report.selectedRoundCount} rounds` +
+			`${report.insufficient ? " (insufficient eligible chains)" : ""}`,
+	);
 	process.exitCode = 0;
 }
 

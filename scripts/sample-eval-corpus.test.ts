@@ -2,8 +2,13 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { loadBm25Index } from "../lib/bm25-index.ts";
+import { indexRoundFileFromPath } from "../lib/index-io.ts";
+import { loadIndexFromShards } from "../lib/index-storage.ts";
 import type { RoundData } from "../lib/round-data.ts";
+import { loadToolIndex } from "../lib/search-tools.ts";
 import {
+	exportSampledSnapshot,
 	inspectChainIntegrity,
 	isMainModule,
 	resolveCompleteChainClosure,
@@ -249,5 +254,193 @@ describe("sample-eval-corpus complete chain closure", () => {
 		expect(() => resolveCompleteChainClosure("valid.json", roundsDir)).toThrow(
 			"cannot resolve chain closure while integrity failures exist: broken.json (missing-parent)",
 		);
+	});
+});
+
+describe("sample-eval-corpus slim snapshot export", () => {
+	function writeSnapshotSource(root: string): { roundsDir: string; indexPath: string } {
+		const roundsDir = path.join(root, "source", "rounds");
+		fs.mkdirSync(roundsDir, { recursive: true });
+
+		// Selected chain: root -> child -> terminal, with tool calls.
+		writeRound(roundsDir, "chain-root.json", {
+			userPrompt: "investigate the deployment pipeline regression",
+			responseSequence: "the deployment pipeline regression came from a stale runner image",
+			turnIndex: 0,
+			parentId: null,
+			toolCalls: [
+				{ index: 0, name: "bash", arguments: '{"command":"kubectl get pods"}', result_summary: "3 pods listed" },
+			],
+		});
+		writeRound(roundsDir, "chain-child.json", {
+			userPrompt: "continue the investigation",
+			responseSequence: "the stale runner image predates the registry mirror change",
+			turnIndex: 0,
+			parentId: "chain-root.json",
+		});
+		writeRound(roundsDir, "chain-terminal.json", {
+			userPrompt: "fix it",
+			responseSequence: "bumping the runner image tag resolved the deployment pipeline regression",
+			turnIndex: 0,
+			parentId: "chain-child.json",
+		});
+
+		// A second, disjoint eligible chain so the selection is not trivial.
+		writeRound(roundsDir, "other-root.json", {
+			userPrompt: "a separate long chain about database migrations",
+			responseSequence: "database migrations ran inside a single transaction",
+			turnIndex: 0,
+			parentId: null,
+		});
+		writeRound(roundsDir, "other-terminal.json", {
+			userPrompt: "wrap up the migration work",
+			responseSequence: "the migration transaction committed cleanly",
+			turnIndex: 0,
+			parentId: "other-root.json",
+		});
+
+		// Unselected rounds (one foreign-shard-indexed, one own-shard-indexed).
+		// They form a third eligible chain the seeded selection simply does not
+		// reach within the target; selection itself stays untouched by this unit.
+		writeRound(roundsDir, "unselected-a-root.json", {
+			userPrompt: "a separate orphan family root for unselected rounds",
+			responseSequence: "the orphan family root has children that are not selected",
+			turnIndex: 0,
+			parentId: null,
+		});
+		writeRound(roundsDir, "unselected-a.json", {
+			userPrompt: "unrelated deployment churn on the frontend",
+			responseSequence: "the frontend deployment churn was cosmetic",
+			turnIndex: 0,
+			parentId: "unselected-a-root.json",
+		});
+		writeRound(roundsDir, "unselected-b-root.json", {
+			userPrompt: "a second orphan family root for unselected rounds",
+			responseSequence: "this family is also never selected by the seed",
+			turnIndex: 0,
+			parentId: null,
+		});
+		writeRound(roundsDir, "unselected-b.json", {
+			userPrompt: "another unrelated query",
+			responseSequence: "another unrelated response",
+			turnIndex: 0,
+			parentId: "unselected-b-root.json",
+			toolCalls: [{ index: 0, name: "read", arguments: '{"path":"secrets.env"}', result_summary: "file read" }],
+		});
+
+		const b64 = (vector: number[]) => Buffer.from(JSON.stringify(vector)).toString("base64url");
+		const ownShardPath = path.join(roundsDir, "index.snapshot-host");
+		const foreignShardPath = path.join(roundsDir, "index.foreign-host");
+		fs.writeFileSync(
+			ownShardPath,
+			[
+				`${b64([0.1, 0.2])},chain-root.json:prompt`,
+				`${b64([0.3, 0.4])},chain-root.json:response`,
+				`${b64([0.5, 0.6])},chain-child.json:response`,
+				`${b64([0.7, 0.8])},unselected-b.json:prompt`,
+				`${b64([0.9, 0.1])},unselected-b.json:response`,
+			].join("\n") + `\n`,
+		);
+		fs.writeFileSync(
+			foreignShardPath,
+			[
+				`${b64([0.1, 0.2])},chain-terminal.json:prompt`,
+				`${b64([0.2, 0.3])},unselected-a.json:prompt`,
+				`${b64([0.4, 0.5])},other-root.json:prompt`,
+				`${b64([0.6, 0.7])},unselected-a-root.json:prompt`,
+				`${b64([0.8, 0.9])},unselected-b.json:response`,
+			].join("\n") + `\n`,
+		);
+		fs.writeFileSync(path.join(roundsDir, "index-tools.snapshot-host.fulltext.csv"), "");
+		return { roundsDir, indexPath: ownShardPath };
+	}
+
+	// claim: golden-165-SC-4/4/slim-subset-artifacts
+	// claim text: an exported snapshot exposes only selected rounds through every retrieval channel while source artifacts stay byte-identical
+	// scenario: SC-4 Slim subset artifacts — unselected indexed rounds appear in no exported retrieval channel
+	it("exports only selected rounds across all retrieval channels and leaves sources byte-identical", () => {
+		const root = tmpDir();
+		const { roundsDir } = writeSnapshotSource(root);
+		const sourceHashes = new Map(
+			fs
+				.readdirSync(roundsDir)
+				.filter((fileName) => fileName.startsWith("index"))
+				.sort()
+				.map((fileName) => [fileName, fs.readFileSync(path.join(roundsDir, fileName), "utf-8")]),
+		);
+
+		// Seed 5 walks other-terminal, unselected-b-root, unselected-a-root, …;
+		// targetChains 2 selects {other-root chain (2 rounds), unselected-b-root
+		// chain (2 rounds)}. The fixture deliberately keeps the chain-* family
+		// and the unselected-a family unselected so the channel assertions prove
+		// unselected INDEXED rounds stay out of every channel.
+		const outDir = path.join(root, "snapshot-out");
+		const report = exportSampledSnapshot(roundsDir, { seed: 5, targetChains: 2, outDir, hostId: "snapshot-host" });
+
+		const snapshotRoundsDir = path.join(outDir, "rounds");
+		const exportedRoundFilesList = fs
+			.readdirSync(snapshotRoundsDir)
+			.filter((fileName) => fileName.endsWith(".json") && !fileName.startsWith("index."))
+			.sort();
+		expect(exportedRoundFilesList).toEqual([
+			"other-root.json",
+			"other-terminal.json",
+			"unselected-b-root.json",
+			"unselected-b.json",
+		]);
+		expect(report.selectedChainCount).toBe(2);
+		expect(report.selectedRoundCount).toBe(4);
+		expect(report.insufficient).toBe(false);
+
+		// Channel 1: merged vector shards of the snapshot.
+		const exportedEntries = loadIndexFromShards(snapshotRoundsDir, {
+			fsImpl: fs,
+			warn: () => {},
+		});
+		const exportedRoundFiles = new Set(exportedEntries.map((entry) => indexRoundFileFromPath(entry.filePath)));
+		// Only selected rounds may appear in the merged shard set of the snapshot.
+		// The indexed unselected-a family (foreign shard) and the unselected
+		// chain-* family must be absent even though rows for them exist in the
+		// source shards. unselected-b.json is selected (own-shard row) and
+		// unselected-b-root.json has no rows.
+		expect([...exportedRoundFiles].sort()).toEqual(["other-root.json", "unselected-b.json"]);
+		expect(exportedRoundFiles.has("unselected-a.json")).toBe(false);
+		expect(exportedRoundFiles.has("unselected-a-root.json")).toBe(false);
+		expect(exportedRoundFiles.has("chain-terminal.json")).toBe(false);
+		expect(exportedRoundFiles.has("chain-root.json")).toBe(false);
+
+		// Channel 2: BM25 documents of the snapshot — every selected round.
+		const bm25 = loadBm25Index(path.join(snapshotRoundsDir, "index.bm25.snapshot-host.json"), fs);
+		expect(Object.keys(bm25.documents).sort()).toEqual([
+			"other-root.json",
+			"other-terminal.json",
+			"unselected-b-root.json",
+			"unselected-b.json",
+		]);
+
+		// Channel 3: tool-fulltext rows of the snapshot — selected rounds only.
+		// unselected-b.json is selected via its root closure and carries a tool
+		// call; chain-root.json is unselected and must contribute nothing.
+		const toolRows = loadToolIndex(path.join(snapshotRoundsDir, "index-tools.snapshot-host.fulltext.csv"), fs);
+		expect(toolRows.map((row) => row.hash)).toEqual(["unselected-b.json"]);
+
+		// Snapshot identity record exists and names the selection.
+		const identity = JSON.parse(fs.readFileSync(path.join(outDir, "corpus-identity.json"), "utf-8")) as {
+			seed: number;
+			targetChains: number;
+			selectedChainIds: string[];
+			corpusHash: string;
+			selectedRoundCount: number;
+		};
+		expect(identity.seed).toBe(5);
+		expect(identity.targetChains).toBe(2);
+		expect(identity.selectedChainIds).toEqual(["other-root.json", "unselected-b-root.json"]);
+		expect(identity.selectedRoundCount).toBe(4);
+		expect(identity.corpusHash).toMatch(/^[0-9a-f]{64}$/);
+
+		// Source artifacts (live and foreign shards) stay byte-identical.
+		for (const [fileName, content] of sourceHashes) {
+			expect(fs.readFileSync(path.join(roundsDir, fileName), "utf-8")).toBe(content);
+		}
 	});
 });

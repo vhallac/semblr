@@ -124,6 +124,16 @@ function isBm25Documents(value: unknown): value is Record<string, Bm25Document> 
 	);
 }
 
+/**
+ * Recompute the derived stats (version, document count, average document
+ * length) of an index. `refreshStats` keeps its in-place contract for the
+ * live index paths; callers that build an immutable index (snapshot export,
+ * issue #165 unit-002) use this to avoid mutating the source.
+ */
+export function refreshBm25Stats(index: Bm25Index): Bm25Index {
+	return refreshStats(index);
+}
+
 export function buildBm25Index(rounds: Array<{ fileName: string; text: string }>): Bm25Index {
 	const index: Bm25Index = {
 		version: BM25_VERSION,
