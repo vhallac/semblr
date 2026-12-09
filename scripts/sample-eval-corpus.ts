@@ -29,6 +29,29 @@ export interface CorpusClosureReport {
 	retainedRounds: RetainedRound[];
 }
 
+export interface SampledChain {
+	seedId: string;
+	rootId: string;
+	terminalId: string;
+	chainIds: string[];
+	retainedRounds: RetainedRound[];
+}
+
+export interface ChainSelectionReport {
+	seed: number;
+	targetChains: number;
+	selectedChains: SampledChain[];
+	selectedChainCount: number;
+	selectedRoundCount: number;
+	insufficient: boolean;
+}
+
+interface CorpusGraph {
+	rounds: Map<string, RoundData>;
+	parents: Map<string, string | null>;
+	children: Map<string | null, string[]>;
+}
+
 type ParsedRound = { ok: true; round: RoundData } | { ok: false; reason: CorpusExclusion["reason"]; detail: string };
 
 function parseRoundFile(raw: string): ParsedRound {
@@ -175,29 +198,97 @@ export function resolveCompleteChainClosure(
 	roundsDir: string,
 	fsImpl: typeof fs = fs,
 ): CorpusClosureReport {
+	const graph = loadCorpusGraph(roundsDir, fsImpl, "cannot resolve chain closure while integrity failures exist");
+	return closureReport(rootId, graph);
+}
+
+function mulberry32(seed: number): () => number {
+	let value = seed >>> 0;
+	return () => {
+		value += 0x6d2b79f5;
+		let result = Math.imul(value ^ (value >>> 15), value | 1);
+		result ^= result + Math.imul(result ^ (result >>> 7), result | 61);
+		return ((result ^ (result >>> 14)) >>> 0) / 4294967296;
+	};
+}
+
+export function selectChains(
+	roundsDir: string,
+	opts: { seed: number; targetChains: number },
+	fsImpl: typeof fs = fs,
+): ChainSelectionReport {
+	if (!Number.isInteger(opts.targetChains) || opts.targetChains < 1) {
+		throw new Error("targetChains must be a positive integer");
+	}
+
+	const graph = loadCorpusGraph(roundsDir, fsImpl, "cannot resolve chain selection while integrity failures exist");
+	const seedIds = [...graph.rounds.keys()].sort();
+	const rng = mulberry32(opts.seed);
+	const order: number[] = seedIds.map((_seedId, index) => index);
+	for (let index = order.length - 1; index > 0; index--) {
+		const swapIndex = Math.floor(rng() * (index + 1));
+		[order[index], order[swapIndex]] = [order[swapIndex], order[index]];
+	}
+
+	const selected = new Map<string, SampledChain>();
+	for (const seedIndex of order) {
+		if (selected.size >= opts.targetChains) break;
+		const seedId = seedIds[seedIndex];
+		const closure = closureReport(seedId, graph, false);
+		if (closure.chainIds.some((chainId) => selected.has(chainId))) continue;
+
+		const existingChain = [...selected.values()].find((chain) => chain.chainIds.includes(seedId));
+		if (existingChain) {
+			existingChain.seedId = seedId;
+			continue;
+		}
+
+		selected.set(closure.rootId, {
+			seedId,
+			rootId: closure.rootId,
+			terminalId: closure.terminalId,
+			chainIds: closure.chainIds,
+			retainedRounds: closure.retainedRounds,
+		});
+	}
+
+	const selectedChains = [...selected.values()].sort((left, right) => left.rootId.localeCompare(right.rootId));
+	return {
+		seed: opts.seed,
+		targetChains: opts.targetChains,
+		selectedChains,
+		selectedChainCount: selectedChains.length,
+		selectedRoundCount: selectedChains.reduce((total, chain) => total + chain.chainIds.length, 0),
+		insufficient: selectedChains.length < opts.targetChains,
+	};
+}
+
+function loadCorpusGraph(roundsDir: string, fsImpl: typeof fs, integrityErrorPrefix: string): CorpusGraph {
 	const { rounds, parents, exclusions } = readRoundFiles(roundsDir, fsImpl);
 	if (exclusions.length > 0) {
 		throw new Error(
-			`cannot resolve chain closure while integrity failures exist: ${exclusions
+			`${integrityErrorPrefix}: ${exclusions
 				.map((exclusion) => `${exclusion.roundId} (${exclusion.reason})`)
 				.join(", ")}`,
 		);
 	}
-	if (!rounds.has(rootId)) throw new Error(`root round ${rootId} does not exist`);
+	return { rounds, parents, children: childrenByParent(parents) };
+}
 
-	const children = childrenByParent(parents);
-	const terminalId = resolveTerminalDescendant(rootId, children);
-	const chainIds = ancestorClosure(terminalId, parents);
-	if (chainIds[0] !== rootId) {
+function closureReport(rootId: string, graph: CorpusGraph, requireSeedInClosure = true): CorpusClosureReport {
+	if (!graph.rounds.has(rootId)) throw new Error(`root round ${rootId} does not exist`);
+	const terminalId = resolveTerminalDescendant(rootId, graph.children);
+	const chainIds = ancestorClosure(terminalId, graph.parents);
+	if (requireSeedInClosure && !chainIds.includes(rootId)) {
 		throw new Error(`terminal round ${terminalId} does not include root round ${rootId}`);
 	}
 	return {
-		rootId,
+		rootId: chainIds[0],
 		terminalId,
 		chainIds,
 		retainedRounds: chainIds.map((chainId) => ({
 			fileName: chainId,
-			tags: readableDefectTags(rounds.get(chainId)!),
+			tags: readableDefectTags(graph.rounds.get(chainId)!),
 		})),
 	};
 }

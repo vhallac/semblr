@@ -3,7 +3,12 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { RoundData } from "../lib/round-data.ts";
-import { inspectChainIntegrity, isMainModule, resolveCompleteChainClosure } from "./sample-eval-corpus.ts";
+import {
+	inspectChainIntegrity,
+	isMainModule,
+	resolveCompleteChainClosure,
+	selectChains,
+} from "./sample-eval-corpus.ts";
 
 const tempDirs: string[] = [];
 
@@ -85,6 +90,73 @@ describe("sample-eval-corpus chain integrity", () => {
 		expect(isMainModule("file:///tmp/sample-eval-corpus.ts", "/tmp/sample-eval-corpus.ts")).toBe(true);
 		expect(isMainModule("file:///tmp/sample-eval-corpus.ts", "/tmp/other.ts")).toBe(false);
 		expect(isMainModule("file:///tmp/sample-eval-corpus.ts", undefined)).toBe(false);
+	});
+});
+
+describe("sample-eval-corpus seeded chain selection", () => {
+	// claim: golden-165-SC-2/2/five-hundred-distinct-chains-rather-than-rounds
+	// claim text: seeded selection takes distinct complete chains rather than rounds and counts overlapping seeds once
+	// scenario: SC-2 Five hundred distinct chains rather than rounds — two seeds in one complete chain count once
+	it("counts two seeds from the same complete chain once and retains the full round closure", () => {
+		const root = tmpDir();
+		const roundsDir = path.join(root, "rounds");
+		fs.mkdirSync(roundsDir);
+		chainRound(roundsDir, "chain-root.json", null);
+		chainRound(roundsDir, "chain-child.json", "chain-root.json");
+		chainRound(roundsDir, "chain-terminal.json", "chain-child.json");
+
+		const report = selectChains(roundsDir, { seed: 1, targetChains: 2 });
+
+		expect(report.insufficient).toBe(true);
+		expect(report.selectedChainCount).toBe(1);
+		expect(report.selectedRoundCount).toBe(3);
+		expect(report.selectedChains).toHaveLength(1);
+		expect(report.selectedChains[0]?.chainIds).toEqual([
+			"chain-root.json",
+			"chain-child.json",
+			"chain-terminal.json",
+		]);
+		expect(report.selectedChains[0]?.seedId).toBe("chain-terminal.json");
+	});
+
+	// claim: golden-165-SC-2/2/five-hundred-distinct-chains-rather-than-rounds
+	// claim text: an honest selection report distinguishes 500 complete chains from their uncapped round count
+	// scenario: SC-2 Five hundred distinct chains rather than rounds — 500 eligible multi-round chains produce 500 chains
+	it("reports 500 distinct complete chains without capping their total round count", () => {
+		const root = tmpDir();
+		const roundsDir = path.join(root, "rounds");
+		fs.mkdirSync(roundsDir);
+		for (let chainIndex = 0; chainIndex < 500; chainIndex++) {
+			const chainId = String(chainIndex).padStart(3, "0");
+			chainRound(roundsDir, `chain-${chainId}-root.json`, null);
+			chainRound(roundsDir, `chain-${chainId}-terminal.json`, `chain-${chainId}-root.json`);
+		}
+
+		const report = selectChains(roundsDir, { seed: 7, targetChains: 500 });
+
+		expect(report.insufficient).toBe(false);
+		expect(report.selectedChains).toHaveLength(500);
+		expect(report.selectedRoundCount).toBe(1000);
+		expect(new Set(report.selectedChains.map((chain) => chain.rootId))).toHaveLength(500);
+	});
+
+	// claim: golden-165-SC-2/2/five-hundred-distinct-chains-rather-than-rounds
+	// claim text: fewer eligible chains than requested are reported as insufficient rather than padded
+	// scenario: SC-2 Five hundred distinct chains rather than rounds — report an eligible-chain shortfall honestly
+	it("reports an eligible-chain shortfall without pretending the target was met", () => {
+		const root = tmpDir();
+		const roundsDir = path.join(root, "rounds");
+		fs.mkdirSync(roundsDir);
+		chainRound(roundsDir, "only-chain-root.json", null);
+		chainRound(roundsDir, "only-chain-terminal.json", "only-chain-root.json");
+
+		const report = selectChains(roundsDir, { seed: 3, targetChains: 500 });
+
+		expect(report.insufficient).toBe(true);
+		expect(report.targetChains).toBe(500);
+		expect(report.selectedChainCount).toBe(1);
+		expect(report.selectedChains).toHaveLength(1);
+		expect(report.selectedRoundCount).toBe(2);
 	});
 });
 
