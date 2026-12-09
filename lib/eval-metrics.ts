@@ -1,3 +1,6 @@
+import crypto from "node:crypto";
+import * as fs from "node:fs";
+import * as path from "node:path";
 import { indexRoundFileFromPath } from "./index-io.ts";
 import type { IndexEntry } from "./index-storage.ts";
 import type { RoundData } from "./round-data.ts";
@@ -59,6 +62,17 @@ export interface AggregateMetrics {
 	mrr: number;
 }
 
+/**
+ * Issue #165 SC-9: uncertainty over the per-query outcome values (0/1 hit@5 and
+ * recall@5) using the plain sample-variance estimator. The estimator assumes
+ * independent queries, which this corpus deliberately does not satisfy
+ * (correlated prompts and shared earlier rounds) — the intervals are
+ * descriptive spread, NOT correlation-robust, and are never presented as such.
+ * No finite precision is reported below SMALL_N_FLOOR queries.
+ */
+export const SMALL_N_FLOOR = 10;
+export const UNCERTAINTY_METHOD = `per-query sample standard deviation / sqrt(N); assumes independent queries; this corpus is intentionally correlated, so intervals are descriptive spread, not correlation-robust; no finite precision reported below N=${SMALL_N_FLOOR}`;
+
 export function evaluateQueryMetrics({ labels, ranked }: QueryRanking): QueryMetrics {
 	const top5 = ranked.slice(0, 5);
 	const top5Set = new Set(top5);
@@ -93,6 +107,80 @@ export function aggregateQueryMetrics(queries: readonly QueryRanking[]): Aggrega
 		recallAt5: withLabels.length > 0 ? sums.recallAt5 / withLabels.length : 0,
 		mrr: withLabels.length > 0 ? sums.mrr / withLabels.length : 0,
 	};
+}
+
+export interface UncertaintyBlock {
+	/** The actual number of queries evaluated into this aggregate (never assumed or padded). */
+	n: number;
+	method: string;
+	/** True when n < SMALL_N_FLOOR: noise dominates and no finite precision is claimed. */
+	small_n: boolean;
+	se_hit_at_5: number | null;
+	se_recall_at_5: number | null;
+	se_mrr: number | null;
+}
+
+export function sampleStandardDeviation(values: readonly number[]): number {
+	if (values.length < 2) return 0;
+	const mean = values.reduce((sum, value) => sum + value, 0) / values.length;
+	const variance = values.reduce((sum, value) => sum + (value - mean) ** 2, 0) / (values.length - 1);
+	return Math.sqrt(variance);
+}
+
+export function computeUncertainty(
+	queries: readonly Pick<QueryMetrics, "hitAt5" | "recallAt5" | "mrr">[],
+): UncertaintyBlock {
+	const n = queries.length;
+	const se = (values: number[]): number | null =>
+		n >= SMALL_N_FLOOR ? sampleStandardDeviation(values) / Math.sqrt(n) : null;
+	return {
+		n,
+		method: UNCERTAINTY_METHOD,
+		small_n: n < SMALL_N_FLOOR,
+		se_hit_at_5: se(queries.map((query) => query.hitAt5)),
+		se_recall_at_5: se(queries.map((query) => query.recallAt5)),
+		se_mrr: se(queries.map((query) => query.mrr)),
+	};
+}
+
+/**
+ * Issue #165 SC-9: sha256 over a corpus dir's `rounds/` tree (sorted, per-file
+ * relative path + file hash) plus `chain-read-stats.json` when present.
+ * Same algorithm as the ingest snapshot hash, kept here so weak runs (which
+ * never ingest labels) can record corpus identity too.
+ */
+export function computeCorpusHash(corpusDir: string, fsImpl: typeof fs = fs): string {
+	const roundsDir = path.join(corpusDir, "rounds");
+	const files: string[] = [];
+	const walk = (dir: string): void => {
+		for (const entry of fsImpl
+			.readdirSync(dir, { withFileTypes: true })
+			.sort((a, b) => a.name.localeCompare(b.name))) {
+			const full = path.join(dir, entry.name);
+			if (entry.isDirectory()) walk(full);
+			else if (entry.isFile()) files.push(path.relative(roundsDir, full));
+		}
+	};
+	if (fsImpl.existsSync(roundsDir)) {
+		walk(roundsDir);
+		files.sort((a, b) => a.localeCompare(b));
+	}
+	const digest = crypto.createHash("sha256");
+	for (const rel of files) {
+		digest.update(
+			`${rel}\u0000${crypto
+				.createHash("sha256")
+				.update(fsImpl.readFileSync(path.join(roundsDir, rel)))
+				.digest("hex")}\n`,
+		);
+	}
+	const statsFile = path.join(corpusDir, "chain-read-stats.json");
+	if (fsImpl.existsSync(statsFile)) {
+		digest.update(
+			`chain-read-stats.json\u0000${crypto.createHash("sha256").update(fsImpl.readFileSync(statsFile)).digest("hex")}`,
+		);
+	}
+	return digest.digest("hex");
 }
 
 export function noiseRate(stats: ChainReadStatsState): number | null {

@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { computeCorpusHash } from "../lib/eval-metrics.ts";
 import { createRoundFilePath } from "../lib/hash.ts";
 import type { RoundData } from "../lib/round-data.ts";
 import { buildToolIndexRows, encodeToolIndexRow, ownToolIndexPath } from "../lib/search-tools.ts";
@@ -214,6 +215,7 @@ describe("eval-retrieval script", () => {
 			kind: "weak",
 			config_hash: expect.any(String),
 			corpus: "snapshot-a",
+			corpus_hash: expect.any(String),
 			shards: ["index.csv"],
 			counts: {
 				total_rounds: 8,
@@ -496,6 +498,11 @@ describe("eval-retrieval script", () => {
 		expect(result.hit_at_5).toBe(1);
 		expect(result.by_mode.similarity.per_query).toEqual(result.per_query);
 		expect(result.by_mode.tool).toMatchObject({ hit_at_5: 1, recall_at_5: 1, mrr: 1 });
+		// Issue #165 SC-9: each mode reports its true evaluated N and small-N noise state.
+		expect(result.by_mode.similarity.uncertainty).toMatchObject({ n: 1, small_n: true });
+		expect(result.by_mode.similarity.uncertainty.se_hit_at_5).toBeNull();
+		expect(result.by_mode.tool.uncertainty.n).toBe(1);
+		expect(result.by_mode.tool.uncertainty.small_n).toBe(true);
 		expect(result.by_mode.tool.per_query[0]).toEqual({
 			query: toolQueryFile,
 			labels: [toolTargetFile],
@@ -515,6 +522,196 @@ describe("eval-retrieval script", () => {
 		expect(Object.keys(toolOnly.by_mode)).toEqual(["tool"]);
 		expect(toolOnly.per_query).toEqual([]);
 		expect(toolOnly.hit_at_5).toBe(0);
+	});
+
+	// claim: golden-165-SC-9/9/interpretable-uncertainty
+	// claim text: each mode shows actual evaluated N with documented SE or CI, small modes carry an explicit noise warning, interval assumptions never imply query independence is established, and the corpus hash is recorded with cross-hash headline comparison flagged invalid
+	// scenario: SC-9 Interpretable uncertainty — a two-mode golden run against a labeled corpus, plus a labels/corpus hash mismatch
+	it("reports per-mode N, documented SE with the correlation caveat, small-N warnings and corpus identity (SC-9)", async () => {
+		const root = tmpDir();
+		const corpusDir = path.join(root, "snapshot-uncertainty");
+		const roundsDir = path.join(corpusDir, "rounds");
+		const outFile = path.join(root, "out", "eval-golden.json");
+		const goldenFile = path.join(root, "docs", "eval", "golden-labels.json");
+		fs.mkdirSync(roundsDir, { recursive: true });
+
+		const makeRound = (words: string, turnIndex: number, userTimestamp: number, embedding: number[]): RoundData =>
+			({
+				userPrompt: words,
+				responseSequence: `response ${turnIndex}`,
+				turnIndex,
+				userTimestamp,
+				promptEmbedding: embedding,
+			}) satisfies RoundData;
+
+		// Twelve similarity queries above the small-N floor. The corpus holds one
+		// shared earlier candidate plus 12 query-own rows; each query's strictly-earlier
+		// candidate set is exactly {shared} (timestamp 10 < every query timestamp ≥20),
+		// so every query is labeled with `shared` and hits it at rank 1. All per-query
+		// values are 1 ⇒ SE exactly 0 (deterministic fixture, no randomness).
+		const shared = makeRound(
+			"shared earlier candidate words alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon",
+			0,
+			10,
+			[1, 0],
+		);
+		const queryRounds = Array.from({ length: 12 }, (_, index) =>
+			makeRound(
+				`similarity query ${index} words alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau`,
+				index + 1,
+				20 + index * 10,
+				[1, 0],
+			),
+		);
+
+		const sharedFile = writeRound(roundsDir, shared);
+		const queryFiles = queryRounds.map((round) => writeRound(roundsDir, round));
+		const encodeRow = (vector: number[], filePath: string) =>
+			`${Buffer.from(JSON.stringify(vector)).toString("base64url")},${filePath}:prompt,test-model`;
+		const rows = [encodeRow([1, 0], sharedFile), ...queryFiles.map((file) => encodeRow([1, 0], file))];
+		fs.writeFileSync(path.join(roundsDir, "index.snapshot"), `${rows.join("\n")}\n`);
+		fs.writeFileSync(
+			path.join(corpusDir, "chain-read-stats.json"),
+			JSON.stringify(createDefaultStatsState("2026-06-12T03:01:09.000Z"), null, 2),
+		);
+
+		fs.mkdirSync(path.dirname(goldenFile), { recursive: true });
+		fs.writeFileSync(
+			goldenFile,
+			JSON.stringify({
+				kind: "golden-labels",
+				version: 1,
+				source_pool: "/tmp/golden-pool.local.json",
+				queries: queryFiles.map((queryFile, index) => ({
+					query: queryFile,
+					prompt: queryRounds[index].userPrompt,
+					difficulty: "hard",
+					primary: sharedFile,
+					labels: [sharedFile],
+				})),
+			}),
+		);
+
+		await expect(
+			runEvalRetrieval({
+				args: ["--corpus", corpusDir, "--out", outFile, "--golden", goldenFile],
+				outFile,
+				gitRev: "test-rev",
+				hostname: "host-e",
+			}),
+		).resolves.toBe(0);
+
+		const result = JSON.parse(fs.readFileSync(outFile, "utf-8"));
+		// Corpus identity is recorded and equals the deterministic rounds+stats hash.
+		expect(result.corpus_hash).toMatch(/^[0-9a-f]{64}$/);
+		expect(result.corpus_hash).toBe(computeCorpusHash(corpusDir));
+		// Per-mode uncertainty: actual evaluated N (12 queries, not the 16 rounds),
+		// SE present (exactly 0 on this deterministic fixture), small-N false, and
+		// the method text states the correlation assumption instead of implying
+		// independence.
+		const similarity = result.by_mode.similarity;
+		expect(similarity.uncertainty.n).toBe(12);
+		expect(similarity.uncertainty.small_n).toBe(false);
+		expect(similarity.uncertainty.se_hit_at_5).toBe(0);
+		expect(similarity.uncertainty.se_recall_at_5).toBe(0);
+		expect(similarity.uncertainty.se_mrr).toBe(0);
+		expect(similarity.uncertainty.method).toMatch(/correlated/);
+		expect(similarity.uncertainty.method).toMatch(/not correlation-robust/);
+		expect(result).not.toHaveProperty("labels_snapshot_hash");
+	});
+
+	// claim: golden-165-SC-9/9/interpretable-uncertainty
+	// claim text: small modes carry an explicit noise warning with no finite precision, and a labels snapshot_hash mismatch flags headline comparison invalid
+	// scenario: SC-9 falsifier — a 1-query mode (below the small-N floor) reports null SE, and mismatched corpus/labels hashes are flagged
+	it("reports null SE below the small-N floor and flags a mismatched labels snapshot hash (SC-9 falsifier)", async () => {
+		const root = tmpDir();
+		const corpusDir = path.join(root, "snapshot-mismatch");
+		const roundsDir = path.join(corpusDir, "rounds");
+		const outFile = path.join(root, "out", "eval-golden.json");
+		const goldenFile = path.join(root, "docs", "eval", "golden-labels.json");
+		fs.mkdirSync(roundsDir, { recursive: true });
+
+		const older = {
+			userPrompt: prompt(
+				"older corpus round words alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau",
+			),
+			responseSequence: "older response",
+			turnIndex: 0,
+			userTimestamp: 10,
+			promptEmbedding: [1, 0],
+		} satisfies RoundData;
+		const onlyQuery = {
+			userPrompt: prompt(
+				"the only golden query words alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau",
+			),
+			responseSequence: "query response",
+			turnIndex: 1,
+			userTimestamp: 20,
+			promptEmbedding: [1, 0],
+		} satisfies RoundData;
+
+		const olderFile = writeRound(roundsDir, older);
+		const queryFile = writeRound(roundsDir, onlyQuery);
+		fs.writeFileSync(
+			path.join(roundsDir, "index.csv"),
+			`${[encodeEntry([1, 0], `${olderFile}:prompt`), encodeEntry([1, 0], `${queryFile}:prompt`)].join("\n")}\n`,
+		);
+		fs.writeFileSync(
+			path.join(corpusDir, "chain-read-stats.json"),
+			JSON.stringify(createDefaultStatsState("2026-06-12T03:01:09.000Z"), null, 2),
+		);
+
+		fs.mkdirSync(path.dirname(goldenFile), { recursive: true });
+		fs.writeFileSync(
+			goldenFile,
+			JSON.stringify({
+				kind: "golden-labels",
+				version: 1,
+				snapshot_hash: "f".repeat(64),
+				source_pool: "/tmp/golden-pool.local.json",
+				queries: [
+					{
+						query: queryFile,
+						prompt: onlyQuery.userPrompt,
+						difficulty: "hard",
+						primary: olderFile,
+						labels: [olderFile],
+					},
+				],
+			}),
+		);
+
+		const stderrLines: string[] = [];
+		const stderrImpl = {
+			error: (message?: unknown, ...rest: unknown[]) => {
+				stderrLines.push(String(message));
+				for (const extra of rest) stderrLines.push(String(extra));
+			},
+		};
+
+		await expect(
+			runEvalRetrieval({
+				args: ["--corpus", corpusDir, "--out", outFile, "--golden", goldenFile],
+				outFile,
+				gitRev: "test-rev",
+				stderr: stderrImpl,
+			}),
+		).resolves.toBe(0);
+
+		const result = JSON.parse(fs.readFileSync(outFile, "utf-8"));
+		// Small-N floor: one evaluated query ⇒ small_n true and NO finite precision
+		// (every SE field null, not a misleading zero).
+		expect(result.by_mode.similarity.uncertainty.n).toBe(1);
+		expect(result.by_mode.similarity.uncertainty.small_n).toBe(true);
+		expect(result.by_mode.similarity.uncertainty.se_hit_at_5).toBeNull();
+		expect(result.by_mode.similarity.uncertainty.se_recall_at_5).toBeNull();
+		expect(result.by_mode.similarity.uncertainty.se_mrr).toBeNull();
+		expect(stderrLines.join("\n")).toMatch(/small-N noise warning/);
+		// Cross-hash invalidity: the labels were ingested against a different corpus,
+		// so the run flags headline comparison invalid.
+		expect(result.labels_snapshot_hash).toBe("f".repeat(64));
+		expect(result.corpus_hash).not.toBe("f".repeat(64));
+		expect(stderrLines.join("\n")).toMatch(/headline comparisons across this mismatch are invalid/);
 	});
 
 	it("rejects an invalid --mode value", async () => {
