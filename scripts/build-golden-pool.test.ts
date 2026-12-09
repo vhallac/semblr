@@ -24,6 +24,16 @@ function encodeVector(vector: number[]): string {
 	return Buffer.from(JSON.stringify(vector)).toString("base64url");
 }
 
+// The embedding model column is part of the merged-read dedup key: identical
+// rows under two model names survive dedup as distinct entries (issue #149
+// OI-4, lib/index-io.ts indexRowMergeKey). Fixtures that must guarantee one
+// scored entry per round encode their rows with a model column.
+const TEST_EMBEDDING_MODEL = "test-model";
+
+function encodeVectorRow(vector: number[], filePath: string, model = TEST_EMBEDDING_MODEL): string {
+	return `${encodeVector(vector)},${filePath},${model}`;
+}
+
 interface TwoQueryCorpus {
 	corpusDir: string;
 	baselineFile: string;
@@ -110,7 +120,7 @@ function setupTwoQueryCorpus(root: string): TwoQueryCorpus {
 	}
 	fs.writeFileSync(
 		path.join(roundsDir, "index.csv"),
-		[olderFile, queryAFile, queryBFile].map((file) => `${encodeVector([1, 0, 0, 0])},${file}:prompt`).join("\n") +
+		[olderFile, queryAFile, queryBFile].map((file) => encodeVectorRow([1, 0, 0, 0], `${file}:prompt`)).join("\n") +
 			"\n",
 	);
 
@@ -441,11 +451,13 @@ describe("build-golden-pool script", () => {
 		fs.writeFileSync(path.join(roundsDir, queryFile), JSON.stringify(query, null, 2));
 
 		// The query's row lives in one shard, the other rounds' rows in another.
-		const vector = Buffer.from(JSON.stringify([1, 0, 0, 0])).toString("base64url");
-		fs.writeFileSync(path.join(roundsDir, "index.host-a"), `${vector},${queryFile}:prompt\n`);
+		fs.writeFileSync(
+			path.join(roundsDir, "index.host-a"),
+			`${encodeVectorRow([1, 0, 0, 0], `${queryFile}:prompt`)}\n`,
+		);
 		fs.writeFileSync(
 			path.join(roundsDir, "index.host-b"),
-			`${vector},${olderFile}:prompt\n${vector},${neighborFile}:prompt\n`,
+			`${encodeVectorRow([1, 0, 0, 0], `${olderFile}:prompt`)}\n${encodeVectorRow([1, 0, 0, 0], `${neighborFile}:prompt`)}\n`,
 		);
 
 		fs.writeFileSync(
@@ -560,5 +572,119 @@ describe("build-golden-pool script", () => {
 		const worksheet = fs.readFileSync(corpus.worksheetFile, "utf-8");
 		expect(worksheet).toContain(`Mode: tool (tool_query: ${TOOL_QUERY_A})`);
 		expect(worksheet.match(/Mode:/g) ?? []).toHaveLength(1);
+	});
+
+	// claim: golden-165-SC-5/5/slim-replay-with-intentional-correlation
+	// claim text: slim-corpus query discovery and replay never require full sessions; strict-earlier timestamp and mode/tool_query validation remain enforced
+	// scenario: SC-5 Slim replay with intentional correlation — pool builds against a slim snapshot without a sessions directory
+	it("builds the pool against a slim snapshot without any sessions directory (SC-5)", async () => {
+		const root = tmpDir();
+		const corpusDir = path.join(root, "snapshot-slim");
+		const roundsDir = path.join(corpusDir, "rounds");
+		const baselineFile = path.join(root, "baseline-weak.json");
+		const outFile = path.join(root, "docs", "eval", "golden-pool.local.json");
+		const worksheetFile = path.join(root, "docs", "eval", "golden-worksheet.local.md");
+		fs.mkdirSync(roundsDir, { recursive: true });
+		// No sessions directory at all: a slim sampled snapshot carries only the
+		// selected round files, never full session transcripts.
+
+		const older = {
+			userPrompt:
+				"alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon with enough extra words to make the excerpt test meaningful here today",
+			responseSequence: "older response contains extra context for the candidate pool",
+			turnIndex: 0,
+			userTimestamp: 10,
+			promptEmbedding: [1, 0, 0, 0],
+		} satisfies RoundData;
+		const olderFile = createRoundFilePath(older.userPrompt, older.responseSequence);
+
+		// Two correlated queries from the same conversation turn lineage, both
+		// parented to the older round. Corpus inclusion is not query eligibility:
+		// both stay eligible and are replayed against the shared earlier round.
+		const correlated = [
+			{
+				userPrompt:
+					"first correlated golden prompt has enough words to replay retrieval against earlier rounds and produce a stable deterministic pool build for this slim-corpus regression case",
+				responseSequence: "correlated response one",
+				turnIndex: 1,
+				userTimestamp: 20,
+				promptEmbedding: [1, 0, 0, 0],
+				parentId: olderFile,
+			},
+			{
+				userPrompt:
+					"second correlated golden prompt has enough words to replay retrieval against earlier rounds and produce a stable deterministic pool build for this slim-corpus regression case",
+				responseSequence: "correlated response two",
+				turnIndex: 2,
+				userTimestamp: 30,
+				promptEmbedding: [0, 1, 0, 0],
+				parentId: olderFile,
+			},
+		] satisfies RoundData[];
+		const correlatedFiles = correlated.map((round) => {
+			const file = createRoundFilePath(round.userPrompt, round.responseSequence);
+			fs.writeFileSync(path.join(roundsDir, file), JSON.stringify(round, null, 2));
+			return file;
+		});
+		fs.writeFileSync(path.join(roundsDir, olderFile), JSON.stringify(older, null, 2));
+
+		fs.writeFileSync(
+			path.join(roundsDir, "index.snapshot"),
+			[olderFile, ...correlatedFiles].map((file) => encodeVectorRow([1, 0, 0, 0], `${file}:prompt`)).join("\n") +
+				"\n",
+		);
+
+		fs.writeFileSync(
+			baselineFile,
+			JSON.stringify({
+				per_query: [
+					{
+						query: correlatedFiles[0],
+						labels: [olderFile],
+						top5: [{ file: olderFile, score: 1 }],
+						first_hit_rank: 1,
+					},
+					{
+						query: correlatedFiles[1],
+						labels: [olderFile],
+						top5: [{ file: olderFile, score: 1 }],
+						first_hit_rank: 1,
+					},
+				],
+			}),
+		);
+
+		const stdout: string[] = [];
+		const stderr: string[] = [];
+		await expect(
+			runBuildGoldenPool({
+				args: [
+					"--corpus",
+					corpusDir,
+					"--baseline",
+					baselineFile,
+					"--out",
+					outFile,
+					"--worksheet",
+					worksheetFile,
+					"--count",
+					"2",
+				],
+				stdout: { log: (value: string) => stdout.push(value) },
+				stderr: { error: (value: string) => stderr.push(value) },
+			}),
+		).resolves.toBe(0);
+		expect(stderr).toEqual([]);
+
+		const pool = JSON.parse(fs.readFileSync(outFile, "utf-8")) as {
+			queries: Array<{ query: string; candidates: Array<{ file: string }> }>;
+		};
+		// Correlated queries are retained — never thinned for independence.
+		expect(pool.queries.map((entry) => entry.query).sort()).toEqual([...correlatedFiles].sort());
+		for (const entry of pool.queries) {
+			// Corpus inclusion is not query eligibility: each query replays against
+			// its strictly-earlier parent, and both get the parent as a candidate.
+			expect(entry.candidates.map((candidate) => candidate.file)).toContain(olderFile);
+		}
 	});
 });

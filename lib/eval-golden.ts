@@ -184,9 +184,30 @@ export function poolCandidates(query: PoolQuery, opts: PoolOptions): string[] {
 	return shuffleSeeded(capped, opts.seed);
 }
 
+export interface QuerySessionInfo {
+	expandedRounds: string[];
+	semblrActive: boolean;
+}
+
+/**
+ * Build the replayable golden universe from corpus rounds, session-derived
+ * query info, and the weak baseline.
+ *
+ * A round enters the universe only when the weak baseline carries a
+ * `per_query` entry for it — the baseline is the replayable-query contract:
+ * every golden query round was retrieved against during the baseline run, and
+ * the difficulty classification is derived from its recorded `first_hit_rank`.
+ *
+ * Issue #165 SC-5: query discovery works without full session transcripts — a
+ * slim sampled snapshot carries only round files, and its rounds ARE the
+ * semblr corpus. When a round has no session entry, it stays eligible with an
+ * empty expansion set; the session-derived `semblrActive` flag still applies
+ * wherever sessions are available (a round observed only in semblr-inactive
+ * sessions is skipped).
+ */
 export function collectReplayableGoldenUniverse(
 	rounds: ReadonlyMap<string, RoundData>,
-	queryInfo: ReadonlyMap<string, { expandedRounds: string[]; semblrActive: boolean }>,
+	queryInfo: ReadonlyMap<string, QuerySessionInfo>,
 	weakEntries: readonly WeakBaselineEntry[],
 ): Array<GoldenQueryCandidate & PoolQuery> {
 	const weakByQuery = new Map(weakEntries.map((entry) => [entry.query, entry]));
@@ -195,18 +216,23 @@ export function collectReplayableGoldenUniverse(
 		if (shouldDropEmbedding(countWordsInMessageContent(round.userPrompt ?? ""))) continue;
 		if (!round.promptEmbedding || typeof round.userTimestamp !== "number") continue;
 		const info = queryInfo.get(query);
-		if (!info?.semblrActive) continue;
+		// Sessions absent ⇒ corpus-derived eligibility; sessions present ⇒ the
+		// semblr-active flag governs as before.
+		if (info && !info.semblrActive) continue;
+		// No weak-baseline entry ⇒ the round was never retrieved as a query in
+		// the baseline run ⇒ not replayable as a golden query.
 		const weak = weakByQuery.get(query);
+		if (!weak) continue;
 		const prompt = round.userPrompt ?? "";
 		candidates.push({
 			query,
 			prompt,
-			difficulty: classifyDifficulty({ first_hit_rank: weak?.first_hit_rank ?? null, prompt }),
-			semblrActive: info.semblrActive,
+			difficulty: classifyDifficulty({ first_hit_rank: weak.first_hit_rank ?? null, prompt }),
+			semblrActive: info?.semblrActive ?? true,
 			promptEmbedding: round.promptEmbedding,
 			userTimestamp: round.userTimestamp,
 			parentId: round.parentId,
-			expandedRounds: info.expandedRounds,
+			expandedRounds: info?.expandedRounds ?? [],
 		});
 	}
 	return candidates;

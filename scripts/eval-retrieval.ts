@@ -12,8 +12,7 @@ import {
 	scoreBm25Query,
 } from "../lib/bm25-index.ts";
 import { countWordsInMessageContent, shouldDropEmbedding } from "../lib/context-messages.ts";
-import { gatherSessionFiles, readCorpusRounds } from "../lib/eval-corpus.ts";
-import { collectWeakLabelExpansionsFromSessionJsonl } from "../lib/eval-labels.ts";
+import { collectQueryWeakExpansions, readCorpusRounds } from "../lib/eval-corpus.ts";
 import { aggregateQueryMetrics, evaluateQueryMetrics, filterCandidatesAsOf, noiseRate } from "../lib/eval-metrics.ts";
 import { indexRoundFileFromPath } from "../lib/index-io.ts";
 import { discoverIndexShards, shardNames } from "../lib/index-shards.ts";
@@ -42,17 +41,6 @@ function parseArgValue(args: readonly string[], name: string): string | null {
 
 function sha256Json(value: unknown): string {
 	return crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex");
-}
-
-function collectWeakLabelsByQuery(sessionsDir: string, fsImpl: typeof fs = fs): Map<string, string[]> {
-	const combined = new Map<string, string[]>();
-	for (const sessionFile of gatherSessionFiles(sessionsDir, fsImpl)) {
-		const labels = collectWeakLabelExpansionsFromSessionJsonl(fsImpl.readFileSync(sessionFile, "utf-8"));
-		for (const [query, expansions] of labels) {
-			combined.set(query, [...(combined.get(query) ?? []), ...expansions]);
-		}
-	}
-	return combined;
 }
 
 function dedupe(values: readonly string[]): string[] {
@@ -147,7 +135,9 @@ export function evaluateRetrieval(options: {
 	fsImpl?: typeof fs;
 }): EvalRetrievalResult {
 	const fsImpl = options.fsImpl ?? fs;
-	const weakExpansions = options.goldenLabels ? null : collectWeakLabelsByQuery(options.sessionsDir, fsImpl);
+	// Issue #165 SC-5: weak labels come from session transcripts; a slim sampled
+	// snapshot has none, so the corpus-derived parentId labels carry the eval.
+	const weakExpansions = options.goldenLabels ? null : collectQueryWeakExpansions(options.sessionsDir, fsImpl);
 	const counts: EvalRetrievalCounts = {
 		total_rounds: options.rounds.size,
 		replayed: 0,

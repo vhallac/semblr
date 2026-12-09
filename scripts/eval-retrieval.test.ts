@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { createRoundFilePath } from "../lib/hash.ts";
 import type { RoundData } from "../lib/round-data.ts";
-import { ownToolIndexPath } from "../lib/search-tools.ts";
+import { buildToolIndexRows, encodeToolIndexRow, ownToolIndexPath } from "../lib/search-tools.ts";
 import { createDefaultStatsState } from "../lib/stats.ts";
 import { runEvalRetrieval } from "./eval-retrieval.ts";
 
@@ -934,5 +934,288 @@ describe("eval-retrieval script", () => {
 		const result = JSON.parse(fs.readFileSync(outFile, "utf-8"));
 		expect(result.shards).toEqual([]);
 		expect(result.counts.total_rounds).toBe(0);
+	});
+
+	// claim: golden-165-SC-5/5/slim-replay-with-intentional-correlation
+	// claim text: eligible related prompts are not removed for independence and strict-earlier timestamp plus mode/tool_query validation remain enforced on a slim snapshot
+	// scenario: SC-5 Slim replay with intentional correlation — all four declared modes replay against a sessions-less slim snapshot
+	it("replays all four declared modes against a slim snapshot without sessions (SC-5)", async () => {
+		const root = tmpDir();
+		const corpusDir = path.join(root, "snapshot-slim");
+		const roundsDir = path.join(corpusDir, "rounds");
+		const outFile = path.join(root, "out", "eval-golden.json");
+		const goldenFile = path.join(root, "docs", "eval", "golden-labels.json");
+		fs.mkdirSync(roundsDir, { recursive: true });
+		// No sessions directory: a slim sampled snapshot carries only selected
+		// round files. The snapshot shard is named `index.snapshot` like the
+		// unit-002 export.
+
+		const makeRound = (words: string, turnIndex: number, userTimestamp: number, embedding: number[]): RoundData =>
+			({
+				userPrompt: words,
+				responseSequence: `response ${turnIndex}`,
+				turnIndex,
+				userTimestamp,
+				promptEmbedding: embedding,
+			}) satisfies RoundData;
+
+		// Earlier rounds: each query's only strictly-earlier candidate, so every
+		// declared mode's ranking is fully determined.
+		const olderRound = makeRound(
+			"older round words alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon",
+			0,
+			10,
+			[1, 0],
+		);
+		const toolTargetRound = makeRound(
+			"tool target round words charlie delta foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra",
+			1,
+			15,
+			[0, 1],
+		);
+		// Later round: strict-earlier filtering must exclude it from every query.
+		const futureRound = makeRound(
+			"future round words tango victor whiskey xray yankee zulu one two three four five six seven eight nine ten eleven twelve thirteen",
+			2,
+			90,
+			[1, 0],
+		);
+
+		const toolQueryRound = {
+			...makeRound(
+				"tool query round words bravo alpha charlie delta foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo",
+				3,
+				40,
+				[0, 1],
+			),
+			toolCallCount: 1,
+			toolCallNames: ["bash"],
+			toolCalls: [
+				{
+					index: 0,
+					name: "bash",
+					arguments: JSON.stringify({ command: "ssh prod-db-2" }),
+					result_summary: "",
+				},
+			],
+		} satisfies RoundData;
+		const simQueryRound = makeRound(
+			"similarity query round words alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau",
+			4,
+			50,
+			[1, 0],
+		);
+		const textQueryRound = makeRound(
+			"text query round words charlie delta foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra",
+			5,
+			60,
+			[0.5, 0.5],
+		);
+		const hybridQueryRound = makeRound(
+			"hybrid query round words alpha gamma epsilon zeta theta iota kappa mu nu xi omicron pi rho sigma tau upsilon",
+			6,
+			70,
+			[1, 0],
+		);
+
+		const olderFile = writeRound(roundsDir, olderRound);
+		const toolTargetFile = writeRound(roundsDir, toolTargetRound);
+		const futureFile = writeRound(roundsDir, futureRound);
+		const toolQueryFile = writeRound(roundsDir, toolQueryRound);
+		const simQueryFile = writeRound(roundsDir, simQueryRound);
+		const textQueryFile = writeRound(roundsDir, textQueryRound);
+		const hybridQueryFile = writeRound(roundsDir, hybridQueryRound);
+
+		const encodeRow = (vector: number[], filePath: string) =>
+			`${Buffer.from(JSON.stringify(vector)).toString("base64url")},${filePath}:prompt,test-model`;
+		fs.writeFileSync(
+			path.join(roundsDir, "index.snapshot"),
+			`${[
+				encodeRow([1, 0], olderFile),
+				encodeRow([0, 1], toolTargetFile),
+				encodeRow([1, 0], futureFile),
+				encodeRow([0, 1], toolQueryFile),
+				encodeRow([1, 0], simQueryFile),
+				encodeRow([0.5, 0.5], textQueryFile),
+				encodeRow([1, 0], hybridQueryFile),
+			].join("\n")}\n`,
+		);
+		// Tool-fulltext artifact: tool mode needs a declared tool_query AND a row
+		// whose searchable text contains its keywords (host-e own-artifact routing).
+		fs.writeFileSync(
+			ownToolIndexPath(roundsDir, "host-e"),
+			`${buildToolIndexRows(toolTargetFile, toolQueryRound.toolCalls ?? [])
+				.map(encodeToolIndexRow)
+				.join("\n")}\n`,
+		);
+		fs.writeFileSync(
+			path.join(corpusDir, "chain-read-stats.json"),
+			JSON.stringify(createDefaultStatsState("2026-06-12T03:01:09.000Z"), null, 2),
+		);
+
+		fs.mkdirSync(path.dirname(goldenFile), { recursive: true });
+		fs.writeFileSync(
+			goldenFile,
+			JSON.stringify({
+				kind: "golden-labels",
+				version: 1,
+				source_pool: "/tmp/golden-pool.local.json",
+				queries: [
+					{
+						query: simQueryFile,
+						prompt: simQueryRound.userPrompt,
+						difficulty: "hard",
+						primary: olderFile,
+						labels: [olderFile],
+					},
+					{
+						query: toolQueryFile,
+						prompt: toolQueryRound.userPrompt,
+						difficulty: "hard",
+						mode: "tool",
+						tool_query: "prod-db-2",
+						primary: toolTargetFile,
+						labels: [toolTargetFile],
+					},
+					{
+						query: textQueryFile,
+						prompt: textQueryRound.userPrompt,
+						difficulty: "hard",
+						mode: "text-match",
+						primary: toolTargetFile,
+						labels: [toolTargetFile],
+					},
+					{
+						query: hybridQueryFile,
+						prompt: hybridQueryRound.userPrompt,
+						difficulty: "hard",
+						mode: "hybrid",
+						primary: olderFile,
+						labels: [olderFile],
+					},
+				],
+			}),
+		);
+
+		await expect(
+			runEvalRetrieval({
+				args: ["--corpus", corpusDir, "--out", outFile, "--golden", goldenFile],
+				outFile,
+				gitRev: "test-rev",
+				hostname: "host-e",
+			}),
+		).resolves.toBe(0);
+
+		const result = JSON.parse(fs.readFileSync(outFile, "utf-8"));
+		expect(Object.keys(result.by_mode).sort()).toEqual(["hybrid", "similarity", "text-match", "tool"]);
+		expect(result.counts.replayed).toBe(4);
+
+		// Strict-earlier timestamp filtering stays enforced: every mode ranks
+		// only the earlier round(s); the later round appears in no top5.
+		for (const mode of ["similarity", "tool", "text-match", "hybrid"]) {
+			const rows = result.by_mode[mode].per_query;
+			expect(rows).toHaveLength(1);
+			for (const row of rows) {
+				expect(row.top5.map((entry: { file: string }) => entry.file)).not.toContain(futureFile);
+			}
+		}
+		expect(result.by_mode.similarity.per_query[0].top5[0].file).toBe(olderFile);
+		expect(result.by_mode.tool.per_query[0].top5[0].file).toBe(toolTargetFile);
+		// Text-match and hybrid rank through the corpus BM25 index (rebuilt in
+		// memory from the snapshot round files — no BM25 artifact is required).
+		expect(result.by_mode["text-match"].per_query[0].top5[0].file).toBe(toolTargetFile);
+		expect(result.by_mode.hybrid.per_query[0].top5[0].file).toBe(olderFile);
+	});
+
+	// claim: golden-165-SC-5/5/slim-replay-with-intentional-correlation
+	// claim text: a tool-mode entry missing its declared tool_query is skipped with a reason while the remaining queries still replay
+	// scenario: SC-5 falsifier — missing tool_query is still rejected according to the existing #167 contract
+	it("skips a tool-mode query without tool_query on a slim snapshot with a recorded reason (SC-5 falsifier)", async () => {
+		const root = tmpDir();
+		const corpusDir = path.join(root, "snapshot-slim");
+		const roundsDir = path.join(corpusDir, "rounds");
+		const outFile = path.join(root, "out", "eval-golden.json");
+		const goldenFile = path.join(root, "docs", "eval", "golden-labels.json");
+		fs.mkdirSync(roundsDir, { recursive: true });
+
+		const olderRound = {
+			userPrompt:
+				"older round words alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon",
+			responseSequence: "older response",
+			turnIndex: 0,
+			userTimestamp: 10,
+			promptEmbedding: [1, 0],
+		} satisfies RoundData;
+		const queryRound = {
+			userPrompt:
+				"tool query round words bravo alpha charlie delta foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango",
+			responseSequence: "query response",
+			turnIndex: 1,
+			userTimestamp: 20,
+			promptEmbedding: [0, 1],
+		} satisfies RoundData;
+		const olderFile = writeRound(roundsDir, olderRound);
+		const queryFile = writeRound(roundsDir, queryRound);
+
+		const encodeRow = (vector: number[], filePath: string) =>
+			`${Buffer.from(JSON.stringify(vector)).toString("base64url")},${filePath}:prompt,test-model`;
+		fs.writeFileSync(
+			path.join(roundsDir, "index.snapshot"),
+			`${[encodeRow([1, 0], olderFile), encodeRow([0, 1], queryFile)].join("\n")}\n`,
+		);
+		// The corpus carries a tool index artifact: the #167 skip of a missing
+		// tool_query must not be confused with the tool-artifact existence gate.
+		fs.writeFileSync(
+			ownToolIndexPath(roundsDir, "host-e"),
+			`${[`${olderFile},0,bash,bash ssh prod-db-2`].join("\n")}\n`,
+		);
+		fs.writeFileSync(
+			path.join(corpusDir, "chain-read-stats.json"),
+			JSON.stringify(createDefaultStatsState("2026-06-12T03:01:09.000Z"), null, 2),
+		);
+
+		fs.mkdirSync(path.dirname(goldenFile), { recursive: true });
+		fs.writeFileSync(
+			goldenFile,
+			JSON.stringify({
+				kind: "golden-labels",
+				version: 1,
+				source_pool: "/tmp/golden-pool.local.json",
+				queries: [
+					{
+						query: queryFile,
+						prompt: queryRound.userPrompt,
+						difficulty: "hard",
+						mode: "tool",
+						// Deliberately missing tool_query: the #167 contract skips it.
+						primary: olderFile,
+						labels: [olderFile],
+					},
+				],
+			}),
+		);
+
+		const stderr: string[] = [];
+		await expect(
+			runEvalRetrieval({
+				args: ["--corpus", corpusDir, "--out", outFile, "--golden", goldenFile],
+				outFile,
+				gitRev: "test-rev",
+				hostname: "host-e",
+				stderr: { error: (value: string) => stderr.push(value) },
+			}),
+		).resolves.toBe(0);
+
+		const result = JSON.parse(fs.readFileSync(outFile, "utf-8"));
+		expect(result.counts.skipped_missing_tool_query).toBe(1);
+		expect(result.counts.replayed).toBe(0);
+		expect(result.skipped_queries).toEqual([
+			{
+				query: queryFile,
+				mode: "tool",
+				reason: "Missing tool_query — tool ranking impossible without a declared tool query",
+			},
+		]);
+		expect(stderr.join("\n")).toContain("Missing tool_query");
 	});
 });
