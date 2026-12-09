@@ -1,5 +1,9 @@
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+
+const justRoot = fileURLToPath(new URL("..", import.meta.url));
 
 describe("golden evaluation recipes", () => {
 	const justfile = fs.readFileSync(new URL("../justfile", import.meta.url), "utf8");
@@ -82,8 +86,31 @@ describe("expanded local tier recipes (issue #165 SC-10)", () => {
 	});
 
 	it("passes the corpus hash through to ingest when one is supplied", () => {
-		const body = recipeBody("ingest-labels-expanded");
-		expect(body).toContain("{% if corpus %}--corpus {{corpus}}{% endif %}");
+		// Behavioral: dry-run the recipe with and without a positional corpus and
+		// compare the rendered command. The corpus parameter is first so the
+		// documented positional usage (`just ingest-labels-expanded <corpus>`) works.
+		// A shebang recipe renders its dry-run script on stderr.
+		const render = (args: string[]): string => {
+			const run = spawnSync("just", ["--dry-run", "ingest-labels-expanded", ...args], {
+				cwd: justRoot,
+				encoding: "utf8",
+			});
+			expect(run.status).toBe(0);
+			return run.stdout + run.stderr;
+		};
+		const withCorpus = render(["/tmp/a-corpus"]);
+		const withoutCorpus = render([]);
+		// With a corpus the rendered condition passes the path; without one the
+		// rendered condition is always false ([ -n "" ]), so --corpus is never
+		// appended at runtime.
+		expect(withCorpus).toContain('if [ -n "/tmp/a-corpus" ]; then args+=(--corpus "/tmp/a-corpus"); fi');
+		expect(withoutCorpus).toContain('if [ -n "" ]; then args+=(--corpus ""); fi');
+		// Both invocations keep the expanded defaults; neither touches frozen paths.
+		for (const run of [withCorpus, withoutCorpus]) {
+			expect(run).toContain('--pool "docs/eval/golden-pool.expanded.local.json"');
+			expect(run).toContain('--out "docs/eval/golden-labels.expanded.local.json"');
+			expect(run).not.toContain("golden-pool.local.json");
+		}
 	});
 
 	it("ignores expanded local artifacts in git", () => {

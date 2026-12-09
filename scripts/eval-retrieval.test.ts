@@ -714,6 +714,99 @@ describe("eval-retrieval script", () => {
 		expect(stderrLines.join("\n")).toMatch(/headline comparisons across this mismatch are invalid/);
 	});
 
+	// claim: golden-165-SC-11/11/regression-anchor-usable
+	// claim text: the frozen-tier report shape stays runnable and unchanged, and an expanded-tier labels artifact (ingested from the expanded worksheet, queries carry no mode) still evaluates under the same report shape, with the sampled corpus identified by corpus_hash and the actual evaluated per-mode count reported
+	// scenario: SC-11 Existing regression anchor remains usable — an expanded-tier labels file (no per-query mode, matching what ingest-golden-labels writes for worksheet-only labels) is evaluated; the report carries the same top-level keys as the frozen tier, only a similarity by_mode entry, and honest per-mode N
+	it("evaluates expanded-tier labels without modes under the unchanged report shape, identifying corpus and per-mode N (SC-11)", async () => {
+		const root = tmpDir();
+		const corpusDir = path.join(root, "snapshot-anchor");
+		const roundsDir = path.join(corpusDir, "rounds");
+		const outFile = path.join(root, "out", "eval-golden.json");
+		const goldenFile = path.join(root, "docs", "eval", "golden-labels.json");
+		fs.mkdirSync(roundsDir, { recursive: true });
+
+		const shared = {
+			userPrompt: prompt(
+				"shared earlier candidate words alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon",
+			),
+			responseSequence: "shared response",
+			turnIndex: 0,
+			userTimestamp: 10,
+			promptEmbedding: [1, 0],
+		} satisfies RoundData;
+		const queryRounds = [20, 30, 40].map(
+			(userTimestamp, index) =>
+				({
+					userPrompt: prompt(
+						`anchor query ${index} words alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon`,
+					),
+					responseSequence: `query response ${index}`,
+					turnIndex: index + 1,
+					userTimestamp,
+					promptEmbedding: [1, 0],
+				}) satisfies RoundData,
+		);
+
+		const sharedFile = writeRound(roundsDir, shared);
+		const queryFiles = queryRounds.map((round) => writeRound(roundsDir, round));
+		fs.writeFileSync(
+			path.join(roundsDir, "index.snapshot"),
+			`${[
+				encodeEntry([1, 0], `${sharedFile}:prompt`),
+				...queryFiles.map((file) => encodeEntry([1, 0], `${file}:prompt`)),
+			].join("\n")}\n`,
+		);
+		fs.writeFileSync(
+			path.join(corpusDir, "chain-read-stats.json"),
+			JSON.stringify(createDefaultStatsState("2026-06-12T03:01:09.000Z"), null, 2),
+		);
+
+		fs.mkdirSync(path.dirname(goldenFile), { recursive: true });
+		// Expanded-tier shape: queries carry no mode field (worksheet-only labels).
+		fs.writeFileSync(
+			goldenFile,
+			JSON.stringify({
+				kind: "golden-labels",
+				version: 1,
+				snapshot_hash: computeCorpusHash(corpusDir),
+				source_pool: "/tmp/golden-pool.expanded.local.json",
+				queries: queryFiles.map((queryFile, index) => ({
+					query: queryFile,
+					prompt: queryRounds[index].userPrompt,
+					difficulty: "hard",
+					primary: sharedFile,
+					labels: [sharedFile],
+				})),
+			}),
+		);
+
+		await expect(
+			runEvalRetrieval({
+				args: ["--corpus", corpusDir, "--out", outFile, "--golden", goldenFile],
+				outFile,
+				gitRev: "test-rev",
+			}),
+		).resolves.toBe(0);
+
+		const result = JSON.parse(fs.readFileSync(outFile, "utf-8"));
+		// The frozen-tier report shape is unchanged: the top-level keys the
+		// regression anchor has always written are all present, with similarity
+		// top-level metrics (the pre-#165 anchor keys).
+		for (const key of ["kind", "corpus_hash", "by_mode", "hit_at_5", "recall_at_5", "mrr", "per_query", "counts"]) {
+			expect(result, `missing frozen-anchor key ${key}`).toHaveProperty(key);
+		}
+		// Mode-less expanded labels evaluate as similarity (the documented default)
+		// and no other mode is invented.
+		expect(Object.keys(result.by_mode)).toStrictEqual(["similarity"]);
+		// The sampled corpus is identified and the actual evaluated per-mode N is
+		// the three labeled queries — not the four corpus rounds.
+		expect(result.corpus_hash).toBe(computeCorpusHash(corpusDir));
+		expect(result.labels_snapshot_hash).toBe(computeCorpusHash(corpusDir));
+		expect(result.by_mode.similarity.uncertainty.n).toBe(3);
+		expect(result.per_query).toHaveLength(3);
+		expect(result.counts.replayed).toBe(3);
+	});
+
 	it("rejects an invalid --mode value", async () => {
 		const stderr: string[] = [];
 

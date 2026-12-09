@@ -2,6 +2,12 @@
 
 One indexed line per decision. Newest at the top.
 
+## Golden evaluation
+
+- 029 — Corpus identity: snapshot hash on every eval run — accepted
+- 028 — Golden uncertainty method: descriptive SE with a small-N floor — accepted
+- 027 — Expanded golden tier: slim sampled corpus and separate local recipes — accepted
+
 ## Multi-host index layout
 
 - 026 — Per-host keyword indexes: BM25 and tool-index shards — proposed

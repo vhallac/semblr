@@ -157,9 +157,12 @@ build-pool-expanded corpus out="docs/eval/golden-pool.expanded.local.json" works
 # Ingest maintainer worksheet selections into the expanded local labels artifact
 # Usage: just ingest-labels-expanded
 #        just ingest-labels-expanded /path/to/sampled-corpus   # also record --corpus hash
-ingest-labels-expanded pool="docs/eval/golden-pool.expanded.local.json" worksheet="docs/eval/golden-worksheet.expanded.local.md" out="docs/eval/golden-labels.expanded.local.json" corpus="":
-    npx tsx scripts/ingest-golden-labels.ts --pool {{pool}} --worksheet {{worksheet}} --out {{out}} \
-        {% if corpus %}--corpus {{corpus}}{% endif %}
+ingest-labels-expanded corpus="" pool="docs/eval/golden-pool.expanded.local.json" worksheet="docs/eval/golden-worksheet.expanded.local.md" out="docs/eval/golden-labels.expanded.local.json":
+    #!/usr/bin/env bash
+    set -eu
+    args=(--pool "{{pool}}" --worksheet "{{worksheet}}" --out "{{out}}")
+    if [ -n "{{corpus}}" ]; then args+=(--corpus "{{corpus}}"); fi
+    npx tsx scripts/ingest-golden-labels.ts "${args[@]}"
 
 # Evaluate the expanded labels across all declared modes
 # Usage: just eval-expanded /path/to/sampled-corpus

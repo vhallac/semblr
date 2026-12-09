@@ -119,6 +119,12 @@ just eval-expanded ~/.pi/agent/semblr/snapshots/<sampled-corpus>
 
 Each expanded report names the sampled corpus it was evaluated against (`corpus_hash`), reports the actual per-mode N with the documented uncertainty method, and warns when a mode's N falls below the small-N floor. Declared modes and `tool_query` annotations survive ingestion exactly as in the frozen tier. All expanded artifacts match `docs/eval/*.expanded.local.*`, which `.gitignore` excludes — private prompt text and round hashes never enter git.
 
+## Uncertainty and corpus identity
+
+Every golden report records a `corpus_hash` (sha256 over the corpus `rounds/` tree plus `chain-read-stats.json`) identifying the exact corpus it measured. Labels ingested with `--corpus` carry their corpus's `snapshot_hash`, echoed as `labels_snapshot_hash`; a mismatch makes the run flag headline comparisons across the two corpora as invalid.
+
+Each mode in `by_mode` reports the actual evaluated query count (`uncertainty.n`) with a descriptive standard error (`se_hit_at_5`, `se_recall_at_5`, `se_mrr`) computed as per-query sample standard deviation / sqrt(N). Golden queries are intentionally correlated (shared earlier rounds, related prompts), so the intervals are descriptive spread, not correlation-robust. Below 10 evaluated queries every SE field is `null` and the mode is flagged `small_n: true` with a noise warning — no finite precision is reported for small modes. See design decisions 028 and 029.
+
 ## Committed maintainer baseline
 
 Current committed baseline was computed against snapshot `corpus-2026-06-12`
