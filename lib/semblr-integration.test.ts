@@ -1,10 +1,32 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { appendIndexRowToShards, embeddingClientDeps, loadMergedIndex } from "../src/semblr.ts";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { appendIndexRowToShards, embeddingClientDeps, loadMergedIndex, scoreInjectionRounds } from "../src/semblr.ts";
 import { loadShardVectorIndex } from "./index-io.ts";
+import type { IndexEntry } from "./index-storage.ts";
+import { collectSearchRoundScores } from "./search-interactions.ts";
 import { buildCurrentModelRowPredicate } from "./session-backfill.ts";
+import { createRound } from "./state.ts";
+
+// The cache-hit branch of scoreInjectionRounds reuses the cached query vector
+// by reference — never re-normalized (issue #153 BR-2, assumption A-2). The
+// assembled per-model vector map is only observable through its scoring
+// consumer, so capture it here; the wrapper delegates to the real
+// implementation, leaving every other export untouched.
+const capturedQueryVectors = vi.hoisted(() => ({ current: null as ReadonlyMap<string, number[]> | null }));
+
+vi.mock("./search-interactions.ts", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("./search-interactions.ts")>();
+	const original = actual.collectMultiModelSearchRoundScores;
+	return {
+		...actual,
+		collectMultiModelSearchRoundScores: (...args: Parameters<typeof original>) => {
+			capturedQueryVectors.current = new Map(args[1].entries());
+			return original(...args);
+		},
+	};
+});
 
 describe("embeddingClientDeps", () => {
 	it("overrides only the embedding model for a model-specific query", () => {
@@ -122,5 +144,238 @@ describe("startup pending predicate spans shards (D-010, #149)", () => {
 		const indexEntries = loadShardVectorIndex(tempDir);
 		const hasCurrentModelRows = buildCurrentModelRowPredicate(indexEntries, "test-model");
 		expect(hasCurrentModelRows("foreign.json")).toBe(true);
+	});
+});
+
+describe("injection per-model query vectors (#153)", () => {
+	// The injection path must score every merged shard row in its own embedding
+	// model's vector space (issue #153): the configured model reuses the cached
+	// query vector, foreign models get one of their own, and no row is ever
+	// cross-scored against another model's query vector. Two orthogonal 3-dim
+	// spaces with a fake embedder make own-space scores exact and cross-space
+	// scores different numbers.
+	const embedQuery = async (_input: string, model: string) => (model === "model-b" ? [0, 1, 0] : [1, 0, 0]);
+	const readRound = () => ({ userPrompt: "u", responseSequence: "r", turnIndex: 1 });
+	const twoModelIndex = (): IndexEntry[] => [
+		{ filePath: "rounds/a.json:prompt", vector: [1, 0, 0], model: "model-a" },
+		{ filePath: "rounds/d.json:prompt", vector: [0.8, 0.6, 0], model: "model-a" },
+		{ filePath: "rounds/b.json:prompt", vector: [0, 1, 0], model: "model-b" },
+		{ filePath: "rounds/c.json:prompt", vector: [0.6, 0.8, 0], model: "model-b" },
+	];
+
+	// claim: issue-153-BR-1/BR-1/two_model_merged_shard_set_yields_no_nan_scores
+	// claim text: A merged shard set containing rows of two models produces no NaN score in the injection path.
+	// scenario: Scenario: Two-model merged shard set yields no NaN scores — Given a merged index with rows written by two different embedding models, When the context-injection path scores the index, Then no produced score is NaN
+	it("scores a two-model merged shard set with no NaN", async () => {
+		const scored = await scoreInjectionRounds(createRound(), {
+			userPrompt: "how should the injection path score mixed-model rows",
+			envPreamble: "",
+			index: twoModelIndex(),
+			configuredModel: "model-a",
+			embedQuery,
+			readRound,
+		});
+		expect(scored.map((result) => result.fileName).sort()).toEqual([
+			"rounds/a.json",
+			"rounds/b.json",
+			"rounds/c.json",
+			"rounds/d.json",
+		]);
+		expect(scored.every((result) => Number.isFinite(result.bestScore) && Number.isFinite(result.semanticScore))).toBe(
+			true,
+		);
+	});
+
+	// claim: issue-153-BR-2/BR-2/every_row_is_scored_in_its_own_model_s_vector_space
+	// claim text: Every injected round is scored in its own model's vector space.
+	// scenario: Scenario: Each row is scored in its own model's vector space — Given a merged index with rows written by two different embedding models, When the context-injection path scores the index, Then every row is scored against the query vector built for its own model
+	it("scores every row against its own model's query vector", async () => {
+		const scored = await scoreInjectionRounds(createRound(), {
+			userPrompt: "which query vector scores which model's rows",
+			envPreamble: "",
+			index: twoModelIndex(),
+			configuredModel: "model-a",
+			embedQuery,
+			readRound,
+		});
+		const byFile = new Map(scored.map((result) => [result.fileName, result.bestScore]));
+		// model-a rows against model-a's query [1,0,0]; model-b rows against [0,1,0].
+		expect(byFile.get("rounds/a.json")!).toBeCloseTo(1.0, 5);
+		expect(byFile.get("rounds/d.json")!).toBeCloseTo(0.8, 5); // 0.6 if cross-scored against model-b's query
+		expect(byFile.get("rounds/b.json")!).toBeCloseTo(1.0, 5);
+		expect(byFile.get("rounds/c.json")!).toBeCloseTo(0.8, 5); // 0.6 if cross-scored against model-a's query
+	});
+
+	// claim: issue-153-BR-2/BR-2/test_caches_query_vectors_per_prompt_and_reuses_them_across_tool_turns
+	// claim text: Each foreign model is embedded at most once across two passes with an unchanged user prompt, and its rows are scored in both passes.
+	// scenario: Scenario: BR-2 caching cost — foreign model embedded at most once per prompt — Given a prompt scored twice with an unchanged user prompt, When foreign-model rows are present in both passes, Then each foreign model is embedded at most once across the two passes and its rows are scored in both
+	it("caches query vectors per prompt and reuses them across tool turns", async () => {
+		const cache = createRound();
+		const calls: string[] = [];
+		const countingEmbed = async (input: string, model: string) => {
+			calls.push(model);
+			return embedQuery(input, model);
+		};
+		const params = {
+			userPrompt: "the same prompt across tool turns",
+			envPreamble: "",
+			index: twoModelIndex(),
+			configuredModel: "model-a",
+			embedQuery: countingEmbed,
+			readRound,
+		};
+		const first = await scoreInjectionRounds(cache, params);
+		expect([...calls].sort()).toEqual(["model-a", "model-b"]);
+		// Second turn with the same prompt: no re-embedding at all.
+		const second = await scoreInjectionRounds(cache, params);
+		expect(calls).toHaveLength(2);
+		// The foreign model's rows are scored in both passes — the cache saves the
+		// embedding call, never the scoring.
+		expect(first.map((result) => result.fileName)).toEqual(
+			expect.arrayContaining(["rounds/b.json", "rounds/c.json"]),
+		);
+		expect(second.map((result) => result.fileName)).toEqual(
+			expect.arrayContaining(["rounds/b.json", "rounds/c.json"]),
+		);
+		// A new prompt re-embeds the configured and the foreign model once each.
+		await scoreInjectionRounds(cache, { ...params, userPrompt: "a different prompt" });
+		expect([...calls].sort()).toEqual(["model-a", "model-a", "model-b", "model-b"]);
+	});
+
+	// claim: issue-153-BR-2/BR-2/test_embeds_a_mid_cycle_foreign_model_once_on_the_cache_hit_path_and_scores_its_rows
+	// claim text: A foreign model whose rows first appear mid-cycle is embedded exactly once on the cache-hit path, and its rows are scored in their own model's vector space.
+	// scenario: Scenario: BR-2 caching completeness — mid-cycle model on a cache hit — Given a cached prompt whose second pass sees rows of a model absent from the first, When the second pass runs on the cache-hit path, Then the new model is embedded once and its rows are scored
+	it("embeds a mid-cycle foreign model once on the cache-hit path and scores its rows", async () => {
+		const calls: string[] = [];
+		const countingEmbed = async (input: string, model: string) => {
+			calls.push(model);
+			return embedQuery(input, model);
+		};
+		const cache = createRound();
+		const params = {
+			userPrompt: "a prompt whose index grows mid-cycle",
+			envPreamble: "",
+			configuredModel: "model-a",
+			embedQuery: countingEmbed,
+			readRound,
+		};
+		const modelAOnly: IndexEntry[] = [{ filePath: "rounds/a.json:prompt", vector: [1, 0, 0], model: "model-a" }];
+		// First pass: only the configured model's rows — no foreign embedding.
+		const first = await scoreInjectionRounds(cache, { ...params, index: modelAOnly });
+		expect(calls).toEqual(["model-a"]);
+		expect(first.map((result) => result.fileName)).toEqual(["rounds/a.json"]);
+
+		// Mid-cycle: the same prompt now sees model-b rows. The cache-hit path
+		// embeds the new foreign model exactly once and scores its rows in its
+		// own space ([0,1,0]: b.json 1.0, c.json 0.8 — not model-a's [1,0,0]).
+		const grownIndex: IndexEntry[] = [
+			...modelAOnly,
+			{ filePath: "rounds/b.json:prompt", vector: [0, 1, 0], model: "model-b" },
+			{ filePath: "rounds/c.json:prompt", vector: [0.6, 0.8, 0], model: "model-b" },
+		];
+		const second = await scoreInjectionRounds(cache, { ...params, index: grownIndex });
+		expect(calls).toEqual(["model-a", "model-b"]);
+		const byFile = new Map(second.map((result) => [result.fileName, result.bestScore]));
+		expect(byFile.get("rounds/a.json")!).toBeCloseTo(1.0, 5);
+		expect(byFile.get("rounds/b.json")!).toBeCloseTo(1.0, 5);
+		expect(byFile.get("rounds/c.json")!).toBeCloseTo(0.8, 5);
+
+		// A third pass keeps the mid-cycle model cached — no new embeddings.
+		await scoreInjectionRounds(cache, { ...params, index: grownIndex });
+		expect(calls).toEqual(["model-a", "model-b"]);
+	});
+
+	// claim: issue-153-BR-2/BR-2/test_reuses_the_cached_query_vector_by_reference_on_the_cache_hit_path
+	// claim text: On a cache hit, the configured model's query vector is the cached array by reference — never a re-normalized copy.
+	// scenario: Scenario: BR-2 vector identity — configured model reuses the exact cached vector — Given a cache hit for the configured model, When query vectors are assembled, Then the configured model's entry is the same array object as the cached query vector (no re-normalization)
+	it("reuses the cached query vector by reference on the cache-hit path", async () => {
+		const cache = createRound();
+		const params = {
+			userPrompt: "the identity prompt",
+			envPreamble: "",
+			index: twoModelIndex(),
+			configuredModel: "model-a",
+			embedQuery,
+			readRound,
+		};
+		await scoreInjectionRounds(cache, params);
+		const cachedVec = cache.lastContextVec;
+		expect(cachedVec).toEqual([1, 0, 0]);
+		// Cache hit: the assembled map must carry the cached array itself — a
+		// re-normalized copy would be value-identical under cosine scoring and
+		// only this reference check can catch it (falsifier: renormalize).
+		capturedQueryVectors.current = null;
+		const scored = await scoreInjectionRounds(cache, params);
+		expect(scored).toHaveLength(4);
+		expect(capturedQueryVectors.current!.get("model-a")).toBe(cachedVec);
+	});
+
+	// claim: issue-153-BR-2/BR-2/test_retries_a_rejected_foreign_embedding_on_the_next_pass_and_scores_its_rows_once_cached
+	// claim text: A foreign model whose query embedding rejects on one pass is retried on the next pass for the same prompt; once embedded it is cached like any other foreign model.
+	// scenario: Scenario: BR-2 failure path — rejected foreign embedding is retried — Given a foreign model whose query embedding rejects on the first pass, When a later pass for the same prompt embeds it successfully, Then the first pass skips its rows, the second pass scores them in its own space, and the vector is cached from then on
+	it("retries a rejected foreign embedding on the next pass and scores its rows once cached", async () => {
+		let foreignEmbedsFailing = true;
+		const flakyEmbed = async (input: string, model: string) => {
+			if (model === "model-b" && foreignEmbedsFailing) {
+				throw new Error("simulated provider failure");
+			}
+			return embedQuery(input, model);
+		};
+		const cache = createRound();
+		const params = {
+			userPrompt: "the retry prompt across two passes",
+			envPreamble: "",
+			index: twoModelIndex(),
+			configuredModel: "model-a",
+			embedQuery: flakyEmbed,
+			readRound,
+		};
+		// First pass: the foreign embed rejects. Its rows are skipped; the
+		// configured model's rows are still scored; nothing crashes.
+		const first = await scoreInjectionRounds(cache, params);
+		expect(first.map((result) => result.fileName)).not.toContain("rounds/b.json");
+		expect(first.map((result) => result.fileName)).toContain("rounds/a.json");
+
+		// Same prompt, second pass: the rejected embed is retried and succeeds.
+		foreignEmbedsFailing = false;
+		const second = await scoreInjectionRounds(cache, params);
+		const byFile = new Map(second.map((result) => [result.fileName, result.bestScore]));
+		expect(byFile.get("rounds/b.json")!).toBeCloseTo(1.0, 5);
+		expect(byFile.get("rounds/c.json")!).toBeCloseTo(0.8, 5);
+
+		// Once embedded, the rejected-then-succeeded model is cached like any
+		// other: a third pass scores it without re-embedding.
+		const third = await scoreInjectionRounds(cache, params);
+		expect(third.map((result) => result.fileName)).toContain("rounds/b.json");
+		expect(cache.lastContextForeignVecs.get("model-b")).toEqual([0, 1, 0]);
+	});
+
+	// claim: issue-153-BR-4/BR-4/test_matches_collect_search_round_scores_per_round_on_a_single_model_fixture_with_a_dimension_mismatched_row
+	// claim text: The injection seam and the shared scoring helper produce identical per-round scores (values and order) on the same single-model rows, with a dimension-mismatched row skipped by both.
+	// scenario: Scenario: BR-4 single-model parity through the injection seam — Given a single-model single-host index with one well-formed row and one dimension-mismatched row, When the injection seam and the shared scoring helper score the same rows with the same query vector, Then per-round scores (values and order) are equal on both paths, and the mismatched row is skipped by both
+	it("matches collectSearchRoundScores per-round on a single-model fixture with a dimension-mismatched row", async () => {
+		const fixture: IndexEntry[] = [
+			{ filePath: "rounds/a.json:prompt", vector: [0.8, 0.6, 0], model: "model-a" },
+			// Dimension-mismatched row: the BR-3 guard must skip it on both scoring paths.
+			{ filePath: "rounds/m.json:prompt", vector: [0.5, 0.5, 0.5, 0.5], model: "model-a" },
+		];
+		// Unit query vector: normalize is the identity on it, so the seam's cached
+		// vector is bit-identical to the vector handed to the helper.
+		const queryVec = [1, 0, 0];
+		const scored = await scoreInjectionRounds(createRound(), {
+			userPrompt: "parity prompt through both scoring paths",
+			envPreamble: "",
+			index: fixture,
+			configuredModel: "model-a",
+			embedQuery: async () => queryVec,
+			readRound,
+		});
+		const viaHelper = collectSearchRoundScores(fixture, queryVec, readRound);
+		expect(scored).toEqual(viaHelper);
+		// Discriminating: the well-formed row scores 0.8 against [1,0,0], and the
+		// mismatched row is skipped — a missing guard would surface a NaN row here.
+		expect(scored.map((result) => result.fileName)).toEqual(["rounds/a.json"]);
+		expect(viaHelper.map((result) => result.fileName)).toEqual(["rounds/a.json"]);
+		expect(scored[0]!.bestScore).toBeCloseTo(0.8, 10);
 	});
 });

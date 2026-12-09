@@ -76,9 +76,9 @@ import {
 } from "../lib/round-tool-results.ts";
 import {
 	collectMultiModelSearchRoundScores,
-	collectSearchRoundScores,
 	computeContextBudget,
 	computeRecencyBudget,
+	getIndexEmbeddingModels,
 	normalizeSearchInteractionsParams,
 	prepareMultiModelQueryVectors,
 	renderSearchInteractionsToolResult,
@@ -413,6 +413,114 @@ export function embeddingClientDeps(ctx: ExtensionContext, embeddingModel = SEMB
 		config: { ...SEMBLR_CONFIG, embeddingModel },
 		modelRegistry: ctx.modelRegistry,
 	};
+}
+
+// ────────────────────────────────────────────
+// Injection query vectors (issue #153) — one query vector per embedding model
+// present in the merged index, extracted from the context hook so the
+// per-model scoring surface is testable without the pi harness. The configured
+// model reuses the exact cached query vector (never re-normalized —
+// re-normalizing a unit vector drifts the cached vector, assumption A-2);
+// foreign models embed the same derived input through their own client deps
+// and are cached per prompt next to lastContextVec. A foreign model whose
+// embedding rejects is omitted from the map — the scoring pass skips its rows
+// (the tool path's failedModels semantics). The configured model's embed is
+// not settled: its rejection throws out of this seam, and the context hook
+// degrades the injection path to recency-only.
+// ────────────────────────────────────────────
+
+/** The cache fields the injection query-vector seam reads and mutates on RoundState. */
+export interface InjectionQueryCache {
+	lastContextUserPrompt: string | null;
+	lastContextVec: number[];
+	lastContextForeignVecs: Map<string, number[]>;
+	promptVec: number[] | null;
+	promptVecHash: string | null;
+}
+
+export interface InjectionScoringParams {
+	/** The user prompt as the hook sees it (carries the env preamble). */
+	userPrompt: string;
+	/** The env preamble the hook added — stripped before deriving the embedding input. */
+	envPreamble: string;
+	/** The merged index rows to score. */
+	index: readonly IndexEntry[];
+	/** The model injection queries with by default. */
+	configuredModel: string;
+	/** Embeds the derived embedding input for one model. */
+	embedQuery: (embeddingInput: string, model: string) => Promise<number[]>;
+	readRound: (filePath: string) => RoundData | null;
+	bm25Scores?: ReadonlyMap<string, number>;
+	semanticWeight?: number;
+}
+
+export async function scoreInjectionRounds(
+	cache: InjectionQueryCache,
+	params: InjectionScoringParams,
+): Promise<SearchRoundScore[]> {
+	const models = getIndexEmbeddingModels(params.index, params.configuredModel);
+	const promptCacheHit = params.userPrompt === cache.lastContextUserPrompt;
+
+	// Derive the embedding input once over the SAME preprocessing domain as the
+	// stored :prompt rows (issue #107 F3): buildPromptEmbeddingInput over the
+	// env-preamble-stripped prompt. Lazily — only when an embedding is needed.
+	let derived: { text: string; hash: string } | null = null;
+	const getDerived = () => {
+		if (derived === null) {
+			derived = buildPromptEmbeddingInput(
+				stripEnvPreamble(params.userPrompt, params.envPreamble),
+				PROMPT_NOISE_CLEANUP,
+				SEMBLR_CONFIG.embeddingMaxTokens,
+			);
+		}
+		return derived;
+	};
+
+	const queryVectors = new Map<string, number[]>();
+
+	// Configured model: reuse the exact cached query vector, or embed once per
+	// user prompt. The derivation is byte-identical to agent_end's :prompt
+	// embedding input, which is what makes the round.promptVec stash exactly
+	// reusable (hash-gated).
+	if (promptCacheHit) {
+		queryVectors.set(params.configuredModel, cache.lastContextVec);
+	} else {
+		cache.lastContextForeignVecs = new Map();
+		const { text, hash } = getDerived();
+		const queryVec = normalize(await params.embedQuery(text, params.configuredModel));
+		cache.lastContextUserPrompt = params.userPrompt;
+		cache.lastContextVec = queryVec;
+		cache.promptVecHash = hash;
+		// Stash for agent_end to reuse (saves 1 embedding call per round)
+		cache.promptVec = queryVec;
+		queryVectors.set(params.configuredModel, queryVec);
+	}
+
+	// Foreign models: embed the same derived input per model, cached per prompt.
+	// A rejection omits the model — its rows are skipped by the scoring pass.
+	const foreignModels = models.filter((model) => model !== params.configuredModel);
+	const missingForeign = foreignModels.filter((model) => !cache.lastContextForeignVecs.has(model));
+	if (missingForeign.length > 0) {
+		const { text } = getDerived();
+		const results = await Promise.allSettled(
+			missingForeign.map(async (model) => [model, normalize(await params.embedQuery(text, model))] as const),
+		);
+		for (let i = 0; i < results.length; i++) {
+			const result = results[i];
+			if (result.status === "fulfilled") {
+				cache.lastContextForeignVecs.set(result.value[0], result.value[1]);
+			}
+		}
+	}
+	for (const model of foreignModels) {
+		const vec = cache.lastContextForeignVecs.get(model);
+		if (vec) queryVectors.set(model, vec);
+	}
+
+	return collectMultiModelSearchRoundScores(params.index, queryVectors, params.configuredModel, params.readRound, {
+		bm25Scores: params.bm25Scores,
+		semanticWeight: params.semanticWeight,
+	});
 }
 
 function extensionRoot(): string {
@@ -780,49 +888,33 @@ export default function (pi: ExtensionAPI) {
 				return assembleDegradedContext();
 			}
 
-			// Embed the semantic query over the SAME preprocessing domain as the stored
-			// :prompt rows (issue #107 F3): the stored vectors are embedded over
-			// buildPromptEmbeddingInput(rawPrompt), so the query must be too — otherwise
-			// query and stored vectors come from different preprocessing domains and the
-			// cosine comparison is systematically degraded. The derived userPrompt carries
-			// the env preamble this hook added (and a 200-word clip for string content),
-			// so strip the exact prefix back off before cleaning; the derivation below is
-			// byte-identical to agent_end's :prompt embedding input, which is what makes
-			// the round.promptVec stash exactly reusable (hash-gated).
-			// Cached per agent cycle to avoid redundant API calls across multiple tool
-			// turns within the same user prompt.
-			let queryVec: number[];
-			if (userPrompt === round.lastContextUserPrompt) {
-				queryVec = round.lastContextVec;
-			} else {
-				const { text: queryEmbeddingInput, hash: queryInputHash } = buildPromptEmbeddingInput(
-					stripEnvPreamble(userPrompt, envPreamble),
-					PROMPT_NOISE_CLEANUP,
-					SEMBLR_CONFIG.embeddingMaxTokens,
-				);
-				queryVec = normalize(await embedText(queryEmbeddingInput, apiKey, embeddingClientDeps(ctx)));
-				round.lastContextUserPrompt = userPrompt;
-				round.lastContextVec = queryVec;
-				round.promptVecHash = queryInputHash;
-			}
-			// Stash for agent_end to reuse (saves 1 embedding call per round)
-			round.promptVec = queryVec;
-
-			// Load and score the index
+			// Query-vector construction and per-model scoring live in
+			// scoreInjectionRounds (issue #153): one query vector per embedding model
+			// present in the merged rows, cached per agent cycle next to
+			// round.lastContextVec so repeated tool turns don't re-embed. The semantic
+			// query is embedded over the SAME preprocessing domain as the stored
+			// :prompt rows (issue #107 F3) inside the seam; the round.promptVec stash
+			// stays hash-gated and exactly reusable.
 			const index = loadIndex();
+
+			// BM25 deliberately scores the RAW prompt (issue #107 F3): the lexical path
+			// stays on the derived prompt text, un-cleaned — only the semantic query goes
+			// through buildPromptEmbeddingInput inside the seam.
+			const bm25Scores = normalizeBm25Scores(scoreBm25Query(loadSearchBm25Index(), userPrompt));
+			const scoredRounds = await scoreInjectionRounds(round, {
+				userPrompt,
+				envPreamble,
+				index,
+				configuredModel: SEMBLR_CONFIG.embeddingModel,
+				embedQuery: (embeddingInput, model) => embedText(embeddingInput, apiKey, embeddingClientDeps(ctx, model)),
+				readRound: readRoundFile,
+				bm25Scores,
+				semanticWeight: SEMBLR_CONFIG.hybridSemanticWeight,
+			});
 			if (index.length === 0) {
 				// Empty index — recency still ships (issue #107 F1).
 				return assembleDegradedContext();
 			}
-
-			// BM25 deliberately scores the RAW prompt (issue #107 F3): the lexical path
-			// stays on the derived prompt text, un-cleaned — only the semantic query goes
-			// through buildPromptEmbeddingInput above.
-			const bm25Scores = normalizeBm25Scores(scoreBm25Query(loadSearchBm25Index(), userPrompt));
-			const scoredRounds = collectSearchRoundScores(index, queryVec, readRoundFile, {
-				bm25Scores,
-				semanticWeight: SEMBLR_CONFIG.hybridSemanticWeight,
-			});
 			const bestScore = scoredRounds.length > 0 ? scoredRounds[0].bestScore : 0;
 
 			// --- Dynamic budget ---
