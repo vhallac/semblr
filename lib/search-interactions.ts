@@ -140,7 +140,10 @@ function lexicalConfidence(scores: ReadonlyMap<string, number>): number {
 		.slice(0, LEXICAL_CONFIDENCE_WINDOW);
 	if (positiveScores.length === 0) return 0;
 	const middle = Math.floor(positiveScores.length / 2);
-	const medianScale = positiveScores.length % 2 === 0 ? (positiveScores[middle - 1] + positiveScores[middle]) / 2 : positiveScores[middle];
+	const medianScale =
+		positiveScores.length % 2 === 0
+			? (positiveScores[middle - 1] + positiveScores[middle]) / 2
+			: positiveScores[middle];
 	const topScore = positiveScores[0];
 	if (!(topScore > medianScale)) return 0;
 	return 1 / (1 + Math.exp(-(topScore - medianScale) / (medianScale || 1)));
@@ -196,7 +199,7 @@ function collectSearchRoundScoresWithVector(
 		// deduped list; no per-candidate scan. Each channel contributes 1/(k+rank).
 		const rankMapOf = (entries: Array<[string, number]>): Map<string, number> => {
 			const rank = new Map<string, number>();
-			entries.forEach(([fileName], i) => rank.set(fileName, i + 1));
+			for (let i = 0; i < entries.length; i++) rank.set(entries[i][0], i + 1);
 			return rank;
 		};
 		const semanticRanks = rankMapOf([...semanticByRound.entries()].sort(stableChannelOrder));

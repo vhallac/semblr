@@ -253,10 +253,11 @@ describe("hybridSemanticWeight retirement (issue #162)", () => {
 
 	// claim: issue-162-BR-5/blend-knob-retired-from-config/hybridsemanticweight-and-env-var-are-absent-from-the-resolved-config-surface
 	it("does not resolve SEMBLR_HYBRID_SEMANTIC_WEIGHT into any config field", () => {
+		const env: Record<string, string> = { SEMBLR_HYBRID_SEMANTIC_WEIGHT: "0.4" };
 		const config = loadSemblrConfig({
 			cwd: "/repo",
 			agentDir: "/agent",
-			env: { SEMBLR_HYBRID_SEMANTIC_WEIGHT: "0.4" },
+			env: env as never,
 		});
 		expect(config).not.toHaveProperty("hybridSemanticWeight");
 		expect(JSON.stringify(config)).not.toContain("0.4");
