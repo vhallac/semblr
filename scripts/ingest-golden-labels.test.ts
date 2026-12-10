@@ -156,6 +156,55 @@ describe("ingest-golden-labels script", () => {
 		expect(JSON.parse(fs.readFileSync(outFile, "utf-8"))).not.toHaveProperty("snapshot_hash");
 	});
 
+	it("R1.F4: snapshot hash excludes derived index artifacts (decision 029)", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "semblr-ingest-derived-hash-test-"));
+		dirs.push(root);
+		const poolFile = path.join(root, "golden-pool.local.json");
+		const worksheetFile = path.join(root, "golden-worksheet.local.md");
+		const outFile = path.join(root, "golden-labels.local.json");
+		const corpusDir = path.join(root, "snapshot");
+		const roundsDir = path.join(corpusDir, "rounds");
+		fs.mkdirSync(roundsDir, { recursive: true });
+		fs.writeFileSync(
+			poolFile,
+			JSON.stringify({
+				kind: "golden-pool",
+				version: 1,
+				corpus: "snapshot",
+				source_pool: poolFile,
+				queries: [
+					{
+						query: "query-a.json",
+						prompt: "prompt a",
+						difficulty: "hard",
+						candidates: [{ file: "older-a.json", excerpt: "older a" }],
+					},
+				],
+			}),
+		);
+		fs.writeFileSync(worksheetFile, "# Golden worksheet\n\n## 1. query-a.json\n\n- [x] older-a.json (primary)\n");
+		fs.writeFileSync(path.join(roundsDir, "a.json"), JSON.stringify({ userPrompt: "alpha round text" }));
+
+		const runIngest = () =>
+			runIngestGoldenLabels({
+				args: ["--pool", poolFile, "--worksheet", worksheetFile, "--out", outFile, "--corpus", corpusDir],
+				stdout: { log: () => {}, warn: () => {} },
+			});
+
+		await expect(runIngest()).resolves.toBe(0);
+		const before = JSON.parse(fs.readFileSync(outFile, "utf-8")).snapshot_hash;
+		// Derived artifacts must not change the snapshot hash.
+		fs.writeFileSync(path.join(roundsDir, "index.cowork"), "vector-row-data");
+		fs.writeFileSync(path.join(roundsDir, "index.bm25.cowork.json"), JSON.stringify({ documents: {} }));
+		fs.writeFileSync(path.join(roundsDir, "index-tools.cowork.fulltext.csv"), "tool,row,data");
+		await expect(runIngest()).resolves.toBe(0);
+		expect(JSON.parse(fs.readFileSync(outFile, "utf-8")).snapshot_hash).toBe(before);
+		// Round content still participates.
+		fs.writeFileSync(path.join(roundsDir, "a.json"), JSON.stringify({ userPrompt: "alpha round text changed" }));
+		await expect(runIngest()).resolves.toBe(0);
+		expect(JSON.parse(fs.readFileSync(outFile, "utf-8")).snapshot_hash).not.toBe(before);
+	});
+
 	// claim: issue167-SC-1/ingest-warns-and-skips-a-tool-mode-entry-without-tool-query/the-warned-entry-is-omitted-from-the-artifact-while-the-remaining-queries-ingest-and-the-command-exits-zero
 	it("SC-1: a tool-mode pool entry without tool_query is warned about, omitted from the artifact, and ingest still exits 0", async () => {
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), "semblr-ingest-tool-query-test-"));

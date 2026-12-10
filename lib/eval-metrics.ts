@@ -148,6 +148,11 @@ export function computeUncertainty(
  * relative path + file hash) plus `chain-read-stats.json` when present.
  * Same algorithm as the ingest snapshot hash, kept here so weak runs (which
  * never ingest labels) can record corpus identity too.
+ *
+ * R1.F4 / decision 029: derived index artifacts are excluded — the vector
+ * index, BM25 sidecars and tool-fulltext rows are rebuildable state, not
+ * evaluated content. Only round-file content plus chain-read-stats.json is
+ * hashed, so the corpus identity is keyed on what was evaluated.
  */
 export function computeCorpusHash(corpusDir: string, fsImpl: typeof fs = fs): string {
 	const roundsDir = path.join(corpusDir, "rounds");
@@ -158,7 +163,9 @@ export function computeCorpusHash(corpusDir: string, fsImpl: typeof fs = fs): st
 			.sort((a, b) => a.name.localeCompare(b.name))) {
 			const full = path.join(dir, entry.name);
 			if (entry.isDirectory()) walk(full);
-			else if (entry.isFile()) files.push(path.relative(roundsDir, full));
+			else if (entry.isFile() && !entry.name.startsWith("index")) {
+				files.push(path.relative(roundsDir, full));
+			}
 		}
 	};
 	if (fsImpl.existsSync(roundsDir)) {

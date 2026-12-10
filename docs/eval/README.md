@@ -79,7 +79,7 @@ just eval-golden-tool <snapshot>
 
 Golden reports expose each mode's metrics and query rows under `by_mode` (the row count per mode is that mode's N). The existing top-level `hit_at_5`, `recall_at_5`, `mrr`, and `per_query` fields remain similarity-only so older baselines stay directly comparable.
 
-Pass `--corpus <snapshot>` to `ingest-golden-labels` to record a `snapshot_hash` in the output artifact — a sha256 over the snapshot's `rounds/` files plus `chain-read-stats.json` — so a re-baselined artifact states which frozen corpus it was computed against.
+Pass `--corpus <snapshot>` to `ingest-golden-labels` to record a `snapshot_hash` in the output artifact — a sha256 over the snapshot's round files (derived `index*` artifacts excluded) plus `chain-read-stats.json` — so a re-baselined artifact states which frozen corpus it was computed against.
 
 ## Expanded local tier (issue #165)
 
@@ -121,7 +121,12 @@ Each expanded report names the sampled corpus it was evaluated against (`corpus_
 
 ## Uncertainty and corpus identity
 
-Every golden report records a `corpus_hash` (sha256 over the corpus `rounds/` tree plus `chain-read-stats.json`) identifying the exact corpus it measured. Labels ingested with `--corpus` carry their corpus's `snapshot_hash`, echoed as `labels_snapshot_hash`; a mismatch makes the run flag headline comparisons across the two corpora as invalid.
+Two hashes name a corpus, and they are not the same thing:
+
+- `corpus_hash` (every golden report; `computeCorpusHash` in `lib/eval-metrics.ts`): sha256 over the corpus `rounds/` tree plus `chain-read-stats.json`, identifying the exact corpus the report measured.
+- `corpus-identity.json.corpusHash` (written by `scripts/sample-eval-corpus.ts`): a selection fingerprint over the sampler's identity inputs and the selected round files — it identifies how the sampled corpus was chosen, not the content that was evaluated.
+
+Both content hashes (report `corpus_hash` and ingested `snapshot_hash`) exclude derived `index*` artifacts — vector shards, BM25 sidecars, tool-fulltext rows — because they are rebuildable state, not evaluated content (decision 029). Labels ingested with `--corpus` carry their corpus's `snapshot_hash`, echoed as `labels_snapshot_hash`; a mismatch makes the run flag headline comparisons across the two corpora as invalid.
 
 Each mode in `by_mode` reports the actual evaluated query count (`uncertainty.n`) with a descriptive standard error (`se_hit_at_5`, `se_recall_at_5`, `se_mrr`) computed as per-query sample standard deviation / sqrt(N). Golden queries are intentionally correlated (shared earlier rounds, related prompts), so the intervals are descriptive spread, not correlation-robust. Below 10 evaluated queries every SE field is `null` and the mode is flagged `small_n: true` with a noise warning — no finite precision is reported for small modes. See design decisions 028 and 029.
 

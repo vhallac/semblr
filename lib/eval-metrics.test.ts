@@ -146,4 +146,28 @@ describe("eval metrics", () => {
 		expect(computeCorpusHash(root)).not.toBe(second);
 		fs.rmSync(root, { recursive: true, force: true });
 	});
+
+	it("R1.F4: excludes derived index artifacts from the corpus hash (decision 029)", () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "semblr-corpus-hash-derived-test-"));
+		const roundsDir = path.join(root, "rounds");
+		fs.mkdirSync(roundsDir, { recursive: true });
+		fs.writeFileSync(path.join(roundsDir, "a.json"), JSON.stringify({ turnIndex: 0 }));
+
+		const before = computeCorpusHash(root);
+		// Derived artifacts: vector shard, BM25 sidecar, tool-fulltext rows, and
+		// the legacy index.csv — all index* files. Adding or rewriting them must
+		// not change the corpus identity hash.
+		fs.writeFileSync(path.join(roundsDir, "index.cowork"), "vector-row-data");
+		fs.writeFileSync(path.join(roundsDir, "index.bm25.cowork.json"), JSON.stringify({ documents: {} }));
+		fs.writeFileSync(path.join(roundsDir, "index-tools.cowork.fulltext.csv"), "tool,row,data");
+		fs.writeFileSync(path.join(roundsDir, "index.csv"), "legacy,index,data");
+		expect(computeCorpusHash(root)).toBe(before);
+		// Rewriting derived artifacts also leaves the hash unchanged.
+		fs.writeFileSync(path.join(roundsDir, "index.cowork"), "different-vector-row-data");
+		expect(computeCorpusHash(root)).toBe(before);
+		// Round content still participates (sensitivity anchor).
+		fs.writeFileSync(path.join(roundsDir, "a.json"), JSON.stringify({ turnIndex: 0, changed: true }));
+		expect(computeCorpusHash(root)).not.toBe(before);
+		fs.rmSync(root, { recursive: true, force: true });
+	});
 });
