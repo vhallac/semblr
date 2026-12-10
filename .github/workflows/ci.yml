@@ -31,6 +31,12 @@ jobs:
       - uses: biomejs/setup-biome@v2
         with:
           version: ${{ steps.biome-version.outputs.version }}
+      # just is an external dependency of the SC-10 recipe-rendering tests
+      # (scripts/justfile.test.ts spawns `just --dry-run`); install it so the
+      # gate exercises them (R2.F4, operator-signed).
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just
       - run: npm ci
       - run: npm test --if-present
       - run: npm run lint --if-present
