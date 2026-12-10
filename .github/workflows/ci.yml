@@ -21,6 +21,10 @@ jobs:
       - uses: biomejs/setup-biome@v2
         with:
           version: ${{ steps.biome-version.outputs.version }}
+      # `just` is required by scripts/justfile.test.ts (it dry-runs recipes).
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just
       - run: npm ci
       - run: npm test --if-present
       - run: npm run lint --if-present
