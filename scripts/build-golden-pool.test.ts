@@ -1172,9 +1172,9 @@ describe("build-golden-pool script", () => {
 					worksheetFile,
 					"--count",
 					"3",
-			],
-			stdout: { log: () => {} },
-		}),
+				],
+				stdout: { log: () => {} },
+			}),
 		).resolves.toBe(0);
 
 		const pool = JSON.parse(fs.readFileSync(outFile, "utf-8")) as {

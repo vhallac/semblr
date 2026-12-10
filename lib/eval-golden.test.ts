@@ -51,8 +51,6 @@ function realisticCorpusDocs(common: string, count: number): Map<string, Readonl
 	return docs;
 }
 
-
-
 function expectKind(
 	found: { kind: LexicalAnchorKind; token: string; round: string } | null,
 	kind: LexicalAnchorKind,
