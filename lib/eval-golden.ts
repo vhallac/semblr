@@ -330,37 +330,43 @@ export function poolCandidates(query: PoolQuery, opts: PoolOptions): string[] {
 
 /**
  * Issue #165 SC-7: the rare lexical anchor check. An anchor is rare when its
- * token occurs in at most {@link RARE_ANCHOR_MAX_DOC_FREQ} indexed documents
- * AND at least one earlier round contains it. The caller passes the strictly
- * earlier-round texts (chronological order, query round excluded) as
- * `earlierTexts`; with no lexical artifact the presence check is skipped
- * (absence of evidence is not a veto), the rarity check still applies.
+ * full normalized term set occurs in at most {@link RARE_ANCHOR_MAX_DOC_FREQ}
+ * indexed documents (phrase-level document frequency — decision 030 as
+ * amended by PR #171 review round 2) AND at least one earlier round contains
+ * it. The caller passes the strictly earlier-round texts (chronological
+ * order, query round excluded) as `earlierTexts`; with no lexical artifact
+ * the presence check is skipped (absence of evidence is not a veto), the
+ * rarity check still applies.
  *
  * R1.F2: presence matches normalized token runs — every token of the anchor
  * must occur in the earlier text. A raw Set membership test can never match
  * anchors containing '/', '.' or '-' (tokenize splits on them), nor
  * mixed-case identifiers (camelCase-split text never yields the merged word).
+ *
+ * R2.F1: rarity is measured over the whole anchor phrase, not per subtoken —
+ * an anchor whose subtokens are individually corpus-common is still rare when
+ * its full phrase is uncommon, and a corpus-common whole phrase is rejected
+ * regardless of its subtokens. `corpusDocTerms` holds one normalized term
+ * set per indexed document (the same normalization tokenize applies); the
+ * caller derives it from the BM25 document term frequencies.
  */
 export function findRareLexicalAnchor(
 	prompt: string,
 	earlierTexts: ReadonlyMap<string, string>,
-	corpusFreqs: ReadonlyMap<string, number>,
+	corpusDocTerms: ReadonlyMap<string, ReadonlySet<string>>,
 ): { kind: LexicalAnchorKind; token: string; round: string } | null {
 	for (const anchor of findLexicalAnchors(prompt)) {
 		const anchorTerms = tokenize(anchor.token);
 		if (anchorTerms.length === 0) continue;
-		// Rarity cap over the normalized anchor terms — corpus term frequencies
-		// are BM25 term keys, which are likewise normalized tokens.
-		let rare = true;
-		for (const term of anchorTerms) {
-			const freq = corpusFreqs.get(term);
-			if (freq !== undefined && freq > RARE_ANCHOR_MAX_DOC_FREQ) {
-				rare = false;
-				break;
-			}
+		// R2.F1: rarity cap over the normalized anchor phrase — count the
+		// documents whose term set contains every anchor term (whole-phrase
+		// document frequency), not the frequency of each subtoken.
+		let phraseDocFreq = 0;
+		for (const terms of corpusDocTerms.values()) {
+			if (anchorTerms.every((term) => terms.has(term))) phraseDocFreq++;
 		}
-		if (!rare) continue;
-		if (corpusFreqs.size === 0) return { ...anchor, round: "" };
+		if (phraseDocFreq > RARE_ANCHOR_MAX_DOC_FREQ) continue;
+		if (corpusDocTerms.size === 0) return { ...anchor, round: "" };
 		for (const [round, text] of earlierTexts) {
 			const textTerms = new Set(tokenize(text));
 			if (anchorTerms.every((term) => textTerms.has(term))) return { ...anchor, round };
@@ -401,7 +407,7 @@ export function collectReplayableGoldenUniverse(
 	weakEntries: readonly WeakBaselineEntry[],
 	anchorOptions?: {
 		earlierTextsByQuery: ReadonlyMap<string, ReadonlyMap<string, string>>;
-		corpusFreqs: ReadonlyMap<string, number>;
+		corpusDocTerms: ReadonlyMap<string, ReadonlySet<string>>;
 	},
 ): Array<GoldenQueryCandidate & PoolQuery> {
 	const weakByQuery = new Map(weakEntries.map((entry) => [entry.query, entry]));
@@ -450,7 +456,7 @@ export function collectReplayableGoldenUniverse(
 				earlierTexts !== undefined &&
 				earlierTexts.size > 0 &&
 				hasWeakCosineForHybrid(candidate.firstHitRank) &&
-				findRareLexicalAnchor(candidate.prompt, earlierTexts, anchorOptions?.corpusFreqs ?? new Map())
+				findRareLexicalAnchor(candidate.prompt, earlierTexts, anchorOptions?.corpusDocTerms ?? new Map())
 			) {
 				candidate.stratum = "hybrid-lexical";
 			} else {

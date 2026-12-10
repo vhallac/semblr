@@ -284,18 +284,19 @@ export async function runBuildGoldenPool(options: RunBuildGoldenPoolOptions = {}
 		}
 		earlierTextsByQuery.set(file, earlier);
 	}
-	const corpusFreqs = new Map<string, number>();
+	// R2.F1: the rarity cap is measured at phrase level — collect the per-doc
+	// normalized term sets (one set per BM25 document) the anchor check counts
+	// whole-phrase document frequency over, not a per-term frequency map.
+	const corpusDocTerms = new Map<string, ReadonlySet<string>>();
 	if (bm25Index) {
-		for (const document of Object.values(bm25Index.documents)) {
-			for (const term of Object.keys(document.termFrequencies)) {
-				corpusFreqs.set(term, (corpusFreqs.get(term) ?? 0) + 1);
-			}
+		for (const [fileName, document] of Object.entries(bm25Index.documents)) {
+			corpusDocTerms.set(fileName, new Set(Object.keys(document.termFrequencies)));
 		}
 	}
 	const queryInfo = collectQueryInfo(resolvedSessionsDir, fsImpl);
 	const universe = collectReplayableGoldenUniverse(rounds, queryInfo, weakEntries, {
 		earlierTextsByQuery,
-		corpusFreqs,
+		corpusDocTerms,
 	});
 	const universeByQuery = new Map(universe.map((query) => [query.query, query]));
 	const chosen = selectGoldenQueries(universe, { seed, count });

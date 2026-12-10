@@ -1015,13 +1015,12 @@ describe("build-golden-pool script", () => {
 		] as const) {
 			earlierTexts.set(files[name], roundTextForBm25(round));
 		}
-		// Corpus frequencies over the same earlier texts (the query round is not
-		// part of the earlier-round corpus).
-		const freqCounts = new Map<string, number>();
-		for (const text of earlierTexts.values()) {
-			for (const term of new Set(text.split(/\s+/))) {
-				freqCounts.set(term, (freqCounts.get(term) ?? 0) + 1);
-			}
+		// R2.F1: per-doc term sets over the same earlier texts (the query round
+		// is not part of the earlier-round corpus); the anchor phrase occurs in
+		// one document — at or below the rarity cap.
+		const docTerms = new Map<string, ReadonlySet<string>>();
+		for (const [file, text] of earlierTexts) {
+			docTerms.set(file, new Set(tokenize(text)));
 		}
 		// Weak cosine gate itself (SC-7): rank null or > 5.
 		expect(hasWeakCosineForHybrid(null)).toBe(true);
@@ -1030,13 +1029,156 @@ describe("build-golden-pool script", () => {
 		// The rare anchor must occur in an EARLIER round: with an earlier-round
 		// corpus that carries no occurrence of the token, the stratum is refused.
 		const anchorlessTexts = new Map<string, string>();
+		const anchorlessDocTerms = new Map<string, ReadonlySet<string>>();
 		for (const [file, text] of earlierTexts) {
-			if (!new Set(tokenize(text)).has("zephyr")) anchorlessTexts.set(file, text);
+			if (!new Set(tokenize(text)).has("zephyr")) {
+				anchorlessTexts.set(file, text);
+				anchorlessDocTerms.set(file, new Set(tokenize(text)));
+			}
 		}
 		expect(anchorlessTexts.size).toBeGreaterThan(0);
-		expect(findRareLexicalAnchor(hybridQuery.userPrompt, anchorlessTexts, freqCounts)).toBeNull();
+		expect(findRareLexicalAnchor(hybridQuery.userPrompt, anchorlessTexts, anchorlessDocTerms)).toBeNull();
 		// With the earlier occurrence present, the anchor is found.
-		expect(findRareLexicalAnchor(hybridQuery.userPrompt, earlierTexts, freqCounts)).not.toBeNull();
+		expect(findRareLexicalAnchor(hybridQuery.userPrompt, earlierTexts, docTerms)).not.toBeNull();
+	});
+
+	// claim: golden-165-SC-7/7/anchor-kind-presence/rarity-cap
+	// claim text: an anchor whose full normalized term set occurs verbatim in a
+	//   round strictly earlier than the query is matched even when its
+	//   individual subtokens are corpus-common; an anchor whose whole phrase
+	//   occurs in more than RARE_ANCHOR_MAX_DOC_FREQ documents is rejected.
+	// scenario: R2.F1 end-to-end — a path anchor with corpus-common subtokens
+	//   fills the hybrid-lexical stratum through the real builder pipeline
+	it("fills hybrid-lexical end-to-end for a path anchor with a corpus-common subtoken (R2.F1)", async () => {
+		const root = tmpDir();
+		const corpusDir = path.join(root, "snapshot-r2f1");
+		const roundsDir = path.join(corpusDir, "rounds");
+		const baselineFile = path.join(root, "baseline-weak.json");
+		const outFile = path.join(root, "docs", "eval", "golden-pool.local.json");
+		const worksheetFile = path.join(root, "docs", "eval", "golden-worksheet.local.md");
+		fs.mkdirSync(roundsDir, { recursive: true });
+
+		// Realistic frequencies (R2.F1): the anchor is the multi-token path
+		// `lib/eval-golden.ts` (terms lib, eval, golden, ts), which occurs
+		// verbatim in the anchor round (earlier than the query) and nowhere
+		// else — phrase df 1 ≤ cap. The filler rounds below make the subtoken
+		// `lib` corpus-common (7 documents, over the cap of 3) WITHOUT ever
+		// assembling the anchor phrase, so the anchor survives the rarity cap at
+		// realistic frequencies. Under the former per-term cap the query's `lib`
+		// (df > 3) re-rejected the anchor and this query stayed text-match. (A
+		// multi-token anchor with one corpus-common subtoken is the discriminating
+		// shape: phrase-df ≤ min subtoken-df, so only one subtoken can exceed
+		// the cap while the phrase stays rare.) The unit fixture pins the same
+		// policy in isolation; this fixture pins it through the real builder
+		// pipeline (BM25 rebuild → per-doc term sets → stratify).
+		const filler =
+			" with enough words to stay replayable through the corpus word floor and produce a stable pool build and more filler text to be safe";
+		const anchor = {
+			userPrompt: `the fix landed in lib/eval-golden.ts last night${filler}`,
+			responseSequence: "anchor round response",
+			turnIndex: 0,
+			userTimestamp: 10,
+			promptEmbedding: [1, 0, 0, 0],
+		} satisfies RoundData;
+		const hybridQuery = {
+			userPrompt: `what changed in lib/eval-golden.ts compared to yesterday${filler}`,
+			responseSequence: "hybrid query response",
+			turnIndex: 1,
+			userTimestamp: 20,
+			promptEmbedding: [0, 1, 0, 0],
+		} satisfies RoundData;
+		const weakCosineOnly = {
+			userPrompt: `where is the release pipeline config stored${filler}`,
+			responseSequence: "weak cosine only response",
+			turnIndex: 2,
+			userTimestamp: 30,
+			promptEmbedding: [0, 0, 1, 0],
+		} satisfies RoundData;
+		const controlWithAnchor = {
+			userPrompt: `what does the script in lib/eval-golden.ts do${filler}`,
+			responseSequence: "control with anchor response",
+			turnIndex: 3,
+			userTimestamp: 40,
+			promptEmbedding: [0, 0, 0, 1],
+		} satisfies RoundData;
+		// Seven filler rounds carry the subtoken `lib` (corpus-common: df 8 > cap
+		// of 3) without carrying the anchor phrase `lib/eval-golden.ts`.
+		const fillerRounds = [0, 1, 2, 3, 4, 5, 6].map((roundIndex) => ({
+			userPrompt: `aaa filler round ${roundIndex} the lib config stays stable${filler}`,
+			responseSequence: "filler round response",
+			turnIndex: 100 + roundIndex,
+			userTimestamp: 1000 + roundIndex * 10,
+			promptEmbedding: [0, 0, 0, 1],
+		}));
+
+		const files: Record<string, string> = {};
+		const rounds = new Map<string, RoundData>();
+		for (const [name, round] of [
+			["anchor", anchor],
+			["hybridQuery", hybridQuery],
+			["weakCosineOnly", weakCosineOnly],
+			["controlWithAnchor", controlWithAnchor],
+			...fillerRounds.map((round, index) => [`filler${index}`, round] as const),
+		] as const) {
+			const file = createRoundFilePath(round.userPrompt, round.responseSequence);
+			files[name] = file;
+			rounds.set(file, round);
+			fs.writeFileSync(path.join(roundsDir, file), JSON.stringify(round, null, 2));
+		}
+		fs.writeFileSync(
+			path.join(roundsDir, "index.snapshot"),
+			`${[...rounds.entries()]
+				.map(([file, round]) => encodeVectorRow(round.promptEmbedding!, `${file}:prompt`))
+				.join("\n")}\n`,
+		);
+		fs.writeFileSync(
+			baselineFile,
+			JSON.stringify({
+				per_query: [
+					{ query: files.hybridQuery, labels: [], top5: [], first_hit_rank: null },
+					{ query: files.weakCosineOnly, labels: [], top5: [], first_hit_rank: null },
+					{
+						query: files.controlWithAnchor,
+						labels: [files.anchor],
+						top5: [{ file: files.anchor, score: 1 }],
+						first_hit_rank: 1,
+					},
+				],
+			}),
+		);
+
+		await expect(
+			runBuildGoldenPool({
+				args: [
+					"--corpus",
+					corpusDir,
+					"--baseline",
+					baselineFile,
+					"--out",
+					outFile,
+					"--worksheet",
+					worksheetFile,
+					"--count",
+					"3",
+			],
+			stdout: { log: () => {} },
+		}),
+		).resolves.toBe(0);
+
+		const pool = JSON.parse(fs.readFileSync(outFile, "utf-8")) as {
+			queries: Array<{ query: string; stratum?: string }>;
+		};
+		const stratumByQuery = new Map(pool.queries.map((entry) => [entry.query, entry.stratum]));
+		// The discriminating assertion: the path anchor with a corpus-common
+		// subtoken fills hybrid-lexical end-to-end. Under the former per-term
+		// cap the subtoken `lib` (corpus-common, df > 3) re-rejected the anchor
+		// and this query would have stayed text-match.
+		expect(stratumByQuery.get(files.hybridQuery)).toBe("hybrid-lexical");
+		// Weak cosine alone still cannot earn the stratum: no rare anchor.
+		expect(stratumByQuery.get(files.weakCosineOnly)).not.toBe("hybrid-lexical");
+		// The weak-cosine gate still holds: strong cosine (rank 1) with the
+		// anchor stays out.
+		expect(stratumByQuery.get(files.controlWithAnchor)).not.toBe("hybrid-lexical");
 	});
 
 	// claim: golden-165-SC-7/7/stratum-directed-selection
@@ -1174,12 +1316,12 @@ describe("build-golden-pool script", () => {
 		const worksheetFile = path.join(root, "docs", "eval", "golden-worksheet.local.md");
 		fs.mkdirSync(roundsDir, { recursive: true });
 
-		// Disjoint round vocabularies keep the BM25-derived corpusFreqs rare: the
-		// anchor token "Ztar" occurs in exactly 2 documents (the baseline query
-		// round and the control query), at or below the rarity cap
-		// (RARE_ANCHOR_MAX_DOC_FREQ = 3). The later carrier and the
-		// later-anchor-only candidate use distinct tokens so they do not push
-		// "ztar" over the cap.
+		// Disjoint round vocabularies keep the BM25-derived corpus rare at the
+		// phrase level (R2.F1): the anchor phrase "Ztar" occurs in exactly 2
+		// documents (the baseline query round and the control query), at or
+		// below the rarity cap (RARE_ANCHOR_MAX_DOC_FREQ = 3). The later carrier
+		// and the later-anchor-only candidate use distinct tokens so they do
+		// not push "ztar" over the cap.
 		const filler =
 			" with enough words to stay replayable through the corpus word floor and produce a stable pool build";
 		// Candidate query (t=20): the anchor token "Bravo" exists ONLY in a round
