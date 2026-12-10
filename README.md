@@ -247,15 +247,17 @@ By default, embeddings go to OpenRouter → `openai/text-embedding-3-small`. If 
 
 The ongoing cost is ~2–3 embeddings per user prompt (the prompt embedding from context assembly is reused for saving, so the net cost is one response embedding plus one combined embedding).
 
+In practice, a full year of semblr's embedding traffic on OpenRouter (`text-embedding-3-small`) totaled **$0.52**.
+
 ### Caching
 
 #### Cross-round vs cross-turn tradeoff
 
-Every user prompt is a **separate LLM call** with freshly assembled context. Even though the prompt looks similar to the last round's, the LLM provider sees each as an independent request — so there's **no KV/prompt cache carryover from round to round**. Each round pays full attention-computation cost on the newly injected rounds.
+Every user prompt is a **separate LLM call** with freshly assembled context. Even though the prompt looks similar to the last round's, the LLM provider sees each as an independent request — so the newly injected round context always pays uncached. The **shared prompt prefix** (system prompt + unchanged session history), however, does carry over when the next round starts within the provider's cache TTL: measured across a year of sessions, round-starts continuing an active session served **52.6%** of input tokens from cache, decaying with inactivity — 74.8% within a minute of the previous call, 51% after 1–5 minutes, ~13% after 2–24 hours, ~5% after a day.
 
 **Within a round**, however, tool calls (like `get_round_details()` or `search_interactions()`) happen in the same LLM invocation — a single streaming conversation with back-and-forth tool turns. The provider's cache persists across those turns, so the cost of repeatedly expanding retrieved rounds from collapsed stubs is mostly in latency, not in re-processing the full context from scratch.
 
-The asymmetry: you pay for full re-processing between rounds, but within a round the tool-based drill-down is comparatively cheap.
+The asymmetry: within a round, **91.6%** of input tokens are served from cache, versus the decay curve above between rounds. Aggregated over a year of sessions, **90.1%** of all served context tokens came from cache — so the tool-based drill-down within a round is comparatively cheap, and long sessions dominate the cost picture.
 
 #### Context stability fix
 
