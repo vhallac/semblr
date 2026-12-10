@@ -46,7 +46,7 @@ Build the local pool and worksheet from a snapshot:
 just build-golden-pool ~/.pi/agent/semblr/snapshots/<snapshot-dir>
 ```
 
-Pass `--count` (or the recipe's `count` parameter) to select more queries; the default is 30. The stratum summary printed by the build reports each stratum's target band against the actual eligible count over the whole replayable universe — a stratum below its target ships smaller and is never padded.
+Pass `--count` directly to `scripts/build-golden-pool.ts` to select more queries (the recipe has no `count` parameter); the default is 30. The stratum summary printed by the build reports each stratum's target band against the actual eligible count over the whole replayable universe — a stratum below its target ships smaller and is never padded.
 
 Then edit `docs/eval/golden-worksheet.local.md`, marking true labels by changing `- [ ] candidate.json` to `- [x] candidate.json`.
 Each candidate now includes a short excerpt under the hash, and you may mark one selected candidate as primary by adding `(primary)` on its checkbox line.
@@ -102,8 +102,9 @@ npx tsx scripts/sample-eval-corpus.ts --rounds ~/.pi/agent/semblr/rounds \
 just build-baseline-expanded ~/.pi/agent/semblr/snapshots/<sampled-corpus>
 
 # 3. Expanded pool + editable worksheet.
-#    The expanded tier targets the SC-7 bands; pass a count that covers them,
-#    e.g. --count 300 via the recipe's count parameter or a direct script call.
+#    The expanded tier targets the SC-7 bands; pass a count that covers them
+#    via a direct script call (the recipe has no count parameter), e.g.
+#    npx tsx scripts/build-golden-pool.ts --corpus <sampled> --count 300.
 just build-pool-expanded ~/.pi/agent/semblr/snapshots/<sampled-corpus>
 
 # 4. HUMAN CHECKPOINT: mark true labels in docs/eval/golden-worksheet.expanded.local.md

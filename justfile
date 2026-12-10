@@ -105,7 +105,10 @@ eval corpus out="docs/eval/baseline-weak.local.json":
 
 # Evaluate retrieval against local golden labels across all declared modes (frozen tier default)
 # Usage: just eval-golden /path/to/unpacked-snapshot
-#        just eval-golden /path/to/unpacked-snapshot /tmp/golden-eval.json
+#        just eval-golden /path/to/unpacked-snapshot /path/to/golden-labels.json
+# The second positional is the golden-labels path; the report goes to the
+# --out default (docs/eval/golden-eval.local.json) unless overridden via
+# just eval-golden <corpus> <golden> <out>.
 eval-golden corpus golden="docs/eval/golden-labels.local.json" out="docs/eval/golden-eval.local.json":
     npx tsx scripts/eval-retrieval.ts --corpus {{corpus}} --sessions {{corpus}}/sessions --golden {{golden}} --out {{out}}
 
@@ -133,7 +136,9 @@ build-golden-pool corpus out="docs/eval/golden-pool.local.json" worksheet="docs/
 
 # Ingest maintainer worksheet selections into the local golden labels artifact (frozen tier default)
 # Usage: just ingest-golden-labels
-#        just ingest-golden-labels /tmp/golden-labels.json
+#        just ingest-golden-labels /path/to/golden-pool.json
+# The first positional is the pool path; the worksheet and output paths keep
+# their defaults unless passed as further positionals.
 ingest-golden-labels pool="docs/eval/golden-pool.local.json" worksheet="docs/eval/golden-worksheet.local.md" out="docs/eval/golden-labels.local.json":
     npx tsx scripts/ingest-golden-labels.ts --pool {{pool}} --worksheet {{worksheet}} --out {{out}}
 
