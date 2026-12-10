@@ -468,4 +468,52 @@ describe("sample-eval-corpus slim snapshot export", () => {
 		};
 		expect(identity.exclusionReasons["missing-parent"]).toBe(1);
 	});
+
+	// claim: golden-165-SC-3/3/realistic-defects-versus-broken-closure/cascade-exclusions
+	// claim text: rounds dropped because their parent was excluded are recorded in
+	//   identity.exclusionReasons with reason parent-excluded, to fixpoint.
+	// scenario: R2.F3 — a cascade of drops (root, child, grandchild) is fully
+	// accounted for in identity.exclusionReasons.
+	it("records cascade drops as parent-excluded to fixpoint (R2.F3)", () => {
+		const root = tmpDir();
+		const roundsDir = path.join(root, "source", "rounds");
+		fs.mkdirSync(roundsDir, { recursive: true });
+		// An intact chain that selection can use (otherwise export throws on an
+		// empty corpus).
+		chainRound(roundsDir, "ok-root.json", null);
+		chainRound(roundsDir, "ok-child.json", "ok-root.json");
+		// The cascade: a broken round whose parentId does not resolve (root),
+		// its child, and its grandchild. Every round missing versus the source
+		// directory must be accounted for: missing-parent for the root,
+		// parent-excluded for the child and the grandchild (fixpoint).
+		chainRound(roundsDir, "broken-root.json", "absent-parent.json");
+		chainRound(roundsDir, "broken-child.json", "broken-root.json");
+		chainRound(roundsDir, "broken-grandchild.json", "broken-child.json");
+
+		const outDir = path.join(root, "snapshot-out");
+		exportSampledSnapshot(roundsDir, { seed: 1, targetChains: 5, outDir, hostId: "test-host" });
+
+		const identity = JSON.parse(fs.readFileSync(path.join(outDir, "corpus-identity.json"), "utf-8")) as {
+			exclusionReasons: Record<string, number>;
+			selectedRoundCount: number;
+		};
+		expect(identity.exclusionReasons["missing-parent"]).toBe(1);
+		expect(identity.exclusionReasons["parent-excluded"]).toBe(2);
+		// Fixpoint accounting against the source directory: 5 source rounds,
+		// 2 selected (the whole ok chain — selection ships the complete chain)
+		// => 3 missing rounds, accounted for EXACTLY by the exclusion reasons:
+		// 1 missing-parent (broken-root) + 2 parent-excluded (broken-child,
+		// broken-grandchild — the cascade, to fixpoint). Every round missing
+		// versus the source directory carries a reason.
+		const sourceRounds = fs.readdirSync(roundsDir).filter((file) => file.endsWith(".json"));
+		const snapshotRounds = fs
+			.readdirSync(path.join(outDir, "rounds"))
+			.filter((file) => file.endsWith(".json") && !file.startsWith("index"));
+		const missing = sourceRounds.length - snapshotRounds.length;
+		const accounted = Object.values(identity.exclusionReasons).reduce((total, count) => total + count, 0);
+		expect(missing).toBe(3);
+		expect(accounted).toBe(3);
+		expect(snapshotRounds).toContain("ok-root.json");
+		expect(snapshotRounds).toContain("ok-child.json");
+	});
 });

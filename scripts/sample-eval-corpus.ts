@@ -15,7 +15,7 @@ const EXCLUDED_ROUND_FILE = /^(?:index|chain-read-stats\.json$)/;
 
 export interface CorpusExclusion {
 	roundId: string;
-	reason: "unreadable-round" | "invalid-round" | "missing-parent" | "cycle";
+	reason: "unreadable-round" | "invalid-round" | "missing-parent" | "cycle" | "parent-excluded";
 	detail: string;
 }
 
@@ -296,10 +296,27 @@ function loadSelectionGraph(
 ): { graph: CorpusGraph; exclusions: CorpusExclusion[] } {
 	const { rounds, parents, exclusions } = readRoundFiles(roundsDir, fsImpl);
 	const excluded = new Set(exclusions.map((exclusion) => exclusion.roundId));
-	// Drop rounds whose parent was excluded (closure completeness).
-	for (const [roundId, parentId] of parents) {
-		if (parentId !== null && excluded.has(parentId)) {
+	// R2.F3: drop rounds whose parent was excluded (closure completeness) and
+	// record every cascade drop as a parent-excluded exclusion, to fixpoint —
+	// a grandchild of an excluded root is dropped (and recorded) too, because
+	// its parent joined the excluded set in the same pass. identity.exclusionReasons
+	// then accounts for every round missing versus the source directory.
+	const recorded = new Set(exclusions.map((exclusion) => exclusion.roundId));
+	let changed = true;
+	while (changed) {
+		changed = false;
+		for (const [roundId, parentId] of parents) {
+			if (parentId === null || excluded.has(roundId) || !excluded.has(parentId)) continue;
 			excluded.add(roundId);
+			if (!recorded.has(roundId)) {
+				recorded.add(roundId);
+				exclusions.push({
+					roundId,
+					reason: "parent-excluded",
+					detail: `parent round ${parentId} was excluded`,
+				});
+				changed = true;
+			}
 		}
 	}
 	const keptRounds = new Map<string, RoundData>();
@@ -309,6 +326,9 @@ function loadSelectionGraph(
 		keptRounds.set(roundId, round);
 		keptParents.set(roundId, parents.get(roundId) ?? null);
 	}
+	exclusions.sort(
+		(left, right) => left.roundId.localeCompare(right.roundId) || left.reason.localeCompare(right.reason),
+	);
 	return { graph: { rounds: keptRounds, parents: keptParents, children: childrenByParent(keptParents) }, exclusions };
 }
 
