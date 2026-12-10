@@ -192,6 +192,9 @@ describe("sample-eval-corpus complete chain closure", () => {
 		expect(first.terminalId).toBe("terminal-child.json");
 	});
 
+	// claim: golden-165-SC-12/12/defect-tag-taxonomy-and-thresholds
+	// claim text: readable defective rounds are tagged with the implementation taxonomy (short-prompt <=10 chars, noisy >100-char response, empty-response, interrupted) and empty-response takes precedence over interrupted
+	// scenario: SC-12 defect-tag taxonomy — thresholds and precedence are pinned by this test
 	it("retains readable short, noisy, empty and interrupted rounds with distinct tags", () => {
 		const root = tmpDir();
 		const roundsDir = path.join(root, "rounds");
