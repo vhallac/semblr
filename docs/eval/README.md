@@ -46,7 +46,7 @@ Build the local pool and worksheet from a snapshot:
 just build-golden-pool ~/.pi/agent/semblr/snapshots/<snapshot-dir>
 ```
 
-Pass `--count` directly to `scripts/build-golden-pool.ts` to select more queries (the recipe has no `count` parameter); the default is 30. The stratum summary printed by the build reports each stratum's target band against the actual eligible count over the whole replayable universe — a stratum below its target ships smaller and is never padded.
+Pass `--count` directly to `scripts/build-golden-pool.ts` to select more queries (the recipe has no `count` parameter); the default is 30. The build prints two stratum reports: the **stratum summary** compares each target band against the eligible count over the whole replayable universe, and the **selected strata summary** (also in the worksheet and the pool's `selected_strata` field) compares the bands against the counts the delivered worksheet actually composes. Selection is stratum-directed: each stratum fills up to its SC-7 band minimum first (hybrid-lexical, tool, text-match, then similarity), bounded strata extend toward their maximum with freed capacity, and a stratum below its minimum ships smaller — never padded. Candidates that are neither tool nor hybrid-lexical are tagged `text-match`, so that stratum is never silently empty. To cover the full bands, pass a `--count` large enough (e.g. 300 for the expanded tier).
 
 Then edit `docs/eval/golden-worksheet.local.md`, marking true labels by changing `- [ ] candidate.json` to `- [x] candidate.json`.
 Each candidate now includes a short excerpt under the hash, and you may mark one selected candidate as primary by adding `(primary)` on its checkbox line.

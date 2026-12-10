@@ -4,6 +4,7 @@ One indexed line per decision. Newest at the top.
 
 ## Golden evaluation
 
+- 030 — Rare-anchor matching: token-run presence, trigger-word tokens, timestamp-only earlier filter — proposed
 - 029 — Corpus identity: snapshot hash on every eval run — accepted
 - 028 — Golden uncertainty method: descriptive SE with a small-N floor — accepted
 - 027 — Expanded golden tier: slim sampled corpus and separate local recipes — accepted
