@@ -103,21 +103,24 @@ snapshot *args:
 eval corpus out="docs/eval/baseline-weak.local.json":
     npx tsx scripts/eval-retrieval.ts --corpus {{corpus}} --sessions {{corpus}}/sessions --out {{out}}
 
-# Evaluate retrieval against local golden labels across all declared modes
+# Evaluate retrieval against local golden labels across all declared modes (frozen tier default)
 # Usage: just eval-golden /path/to/unpacked-snapshot
-#        just eval-golden /path/to/unpacked-snapshot /tmp/golden-eval.json
-eval-golden corpus out="docs/eval/golden-eval.local.json":
-    npx tsx scripts/eval-retrieval.ts --corpus {{corpus}} --sessions {{corpus}}/sessions --golden docs/eval/golden-labels.local.json --out {{out}}
+#        just eval-golden /path/to/unpacked-snapshot /path/to/golden-labels.json
+# The second positional is the golden-labels path; the report goes to the
+# --out default (docs/eval/golden-eval.local.json) unless overridden via
+# just eval-golden <corpus> <golden> <out>.
+eval-golden corpus golden="docs/eval/golden-labels.local.json" out="docs/eval/golden-eval.local.json":
+    npx tsx scripts/eval-retrieval.ts --corpus {{corpus}} --sessions {{corpus}}/sessions --golden {{golden}} --out {{out}}
 
-# Evaluate only similarity-mode golden labels
+# Evaluate only similarity-mode golden labels (frozen tier default)
 # Usage: just eval-golden-similarity /path/to/unpacked-snapshot
-eval-golden-similarity corpus out="docs/eval/golden-eval-similarity.local.json":
-    npx tsx scripts/eval-retrieval.ts --corpus {{corpus}} --sessions {{corpus}}/sessions --golden docs/eval/golden-labels.local.json --mode similarity --out {{out}}
+eval-golden-similarity corpus golden="docs/eval/golden-labels.local.json" out="docs/eval/golden-eval-similarity.local.json":
+    npx tsx scripts/eval-retrieval.ts --corpus {{corpus}} --sessions {{corpus}}/sessions --golden {{golden}} --mode similarity --out {{out}}
 
-# Evaluate only tool-mode golden labels
+# Evaluate only tool-mode golden labels (frozen tier default)
 # Usage: just eval-golden-tool /path/to/unpacked-snapshot
-eval-golden-tool corpus out="docs/eval/golden-eval-tool.local.json":
-    npx tsx scripts/eval-retrieval.ts --corpus {{corpus}} --sessions {{corpus}}/sessions --golden docs/eval/golden-labels.local.json --mode tool --out {{out}}
+eval-golden-tool corpus golden="docs/eval/golden-labels.local.json" out="docs/eval/golden-eval-tool.local.json":
+    npx tsx scripts/eval-retrieval.ts --corpus {{corpus}} --sessions {{corpus}}/sessions --golden {{golden}} --mode tool --out {{out}}
 
 # Build a local weak baseline from a snapshot without overwriting the committed maintainer baseline
 # Usage: just build-baseline-weak /path/to/unpacked-snapshot
@@ -125,14 +128,58 @@ eval-golden-tool corpus out="docs/eval/golden-eval-tool.local.json":
 build-baseline-weak corpus out="docs/eval/baseline-weak.local.json":
     npx tsx scripts/eval-retrieval.ts --corpus {{corpus}} --sessions {{corpus}}/sessions --out {{out}}
 
-# Build a local golden-label candidate pool plus editable worksheet from a snapshot
+# Build a local golden-label candidate pool plus editable worksheet from a snapshot (frozen tier default)
 # Usage: just build-golden-pool /path/to/unpacked-snapshot
 #        just build-golden-pool /path/to/unpacked-snapshot /tmp/golden-pool.local.json
-build-golden-pool corpus out="docs/eval/golden-pool.local.json":
-    npx tsx scripts/build-golden-pool.ts --corpus {{corpus}} --sessions {{corpus}}/sessions --out {{out}} --worksheet docs/eval/golden-worksheet.local.md
+build-golden-pool corpus out="docs/eval/golden-pool.local.json" worksheet="docs/eval/golden-worksheet.local.md":
+    npx tsx scripts/build-golden-pool.ts --corpus {{corpus}} --sessions {{corpus}}/sessions --out {{out}} --worksheet {{worksheet}}
 
-# Ingest maintainer worksheet selections into the local golden labels artifact
+# Ingest maintainer worksheet selections into the local golden labels artifact (frozen tier default)
 # Usage: just ingest-golden-labels
-#        just ingest-golden-labels /tmp/golden-labels.json
-ingest-golden-labels out="docs/eval/golden-labels.local.json":
-    npx tsx scripts/ingest-golden-labels.ts --pool docs/eval/golden-pool.local.json --worksheet docs/eval/golden-worksheet.local.md --out {{out}}
+#        just ingest-golden-labels /path/to/golden-pool.json
+# The first positional is the pool path; the worksheet and output paths keep
+# their defaults unless passed as further positionals.
+ingest-golden-labels pool="docs/eval/golden-pool.local.json" worksheet="docs/eval/golden-worksheet.local.md" out="docs/eval/golden-labels.local.json":
+    npx tsx scripts/ingest-golden-labels.ts --pool {{pool}} --worksheet {{worksheet}} --out {{out}}
+
+# ─── Expanded local tier (issue #165) ─────────────────────────────────────────
+# Separate local paths for the expanded worksheet workflow: a sampled-corpus
+# eval (from scripts/sample-eval-corpus.ts), pool, worksheet, labels and
+# baseline under docs/eval/*.expanded.local.*. The frozen-tier defaults above
+# are untouched; these artifacts are git-ignored and never committed.
+
+# Build an expanded baseline report from a sampled corpus without touching the
+# committed weak baseline
+# Usage: just build-baseline-expanded /path/to/sampled-corpus
+build-baseline-expanded corpus out="docs/eval/baseline-expanded.local.json":
+    npx tsx scripts/eval-retrieval.ts --corpus {{corpus}} --sessions {{corpus}}/sessions --out {{out}}
+
+# Build the expanded local pool plus editable worksheet from a sampled corpus
+# Usage: just build-pool-expanded /path/to/sampled-corpus
+build-pool-expanded corpus out="docs/eval/golden-pool.expanded.local.json" worksheet="docs/eval/golden-worksheet.expanded.local.md" baseline="docs/eval/baseline-expanded.local.json":
+    npx tsx scripts/build-golden-pool.ts --corpus {{corpus}} --sessions {{corpus}}/sessions --out {{out}} --worksheet {{worksheet}} --baseline {{baseline}}
+
+# Ingest maintainer worksheet selections into the expanded local labels artifact
+# Usage: just ingest-labels-expanded
+#        just ingest-labels-expanded /path/to/sampled-corpus   # also record --corpus hash
+ingest-labels-expanded corpus="" pool="docs/eval/golden-pool.expanded.local.json" worksheet="docs/eval/golden-worksheet.expanded.local.md" out="docs/eval/golden-labels.expanded.local.json":
+    #!/usr/bin/env bash
+    set -eu
+    args=(--pool "{{pool}}" --worksheet "{{worksheet}}" --out "{{out}}")
+    if [ -n "{{corpus}}" ]; then args+=(--corpus "{{corpus}}"); fi
+    npx tsx scripts/ingest-golden-labels.ts "${args[@]}"
+
+# Evaluate the expanded labels across all declared modes
+# Usage: just eval-expanded /path/to/sampled-corpus
+eval-expanded corpus golden="docs/eval/golden-labels.expanded.local.json" out="docs/eval/golden-eval.expanded.local.json":
+    npx tsx scripts/eval-retrieval.ts --corpus {{corpus}} --sessions {{corpus}}/sessions --golden {{golden}} --out {{out}}
+
+# Evaluate only similarity-mode expanded golden labels
+# Usage: just eval-expanded-similarity /path/to/sampled-corpus
+eval-expanded-similarity corpus golden="docs/eval/golden-labels.expanded.local.json" out="docs/eval/golden-eval-similarity.expanded.local.json":
+    npx tsx scripts/eval-retrieval.ts --corpus {{corpus}} --sessions {{corpus}}/sessions --golden {{golden}} --mode similarity --out {{out}}
+
+# Evaluate only tool-mode expanded golden labels
+# Usage: just eval-expanded-tool /path/to/sampled-corpus
+eval-expanded-tool corpus golden="docs/eval/golden-labels.expanded.local.json" out="docs/eval/golden-eval-tool.expanded.local.json":
+    npx tsx scripts/eval-retrieval.ts --corpus {{corpus}} --sessions {{corpus}}/sessions --golden {{golden}} --mode tool --out {{out}}

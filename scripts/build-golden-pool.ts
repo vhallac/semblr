@@ -2,14 +2,28 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
+import {
+	type Bm25Index,
+	bm25IndexPathForRoundsDir,
+	loadOrRebuildBm25Index,
+	ownBm25IndexPath,
+	roundTextForBm25,
+} from "../lib/bm25-index.ts";
 import { gatherSessionFiles, parseArgValue, readCorpusRounds } from "../lib/eval-corpus.ts";
 import {
 	collectReplayableGoldenUniverse,
+	type GoldenQueryCandidate,
 	poolCandidates,
+	type QueryStratum,
+	reportSelectedStrata,
+	reportStrata,
+	type StratumReport,
+	type StratumSelectionReport,
 	selectGoldenQueries,
 	type WeakBaselineEntry,
 } from "../lib/eval-golden.ts";
 import { collectWeakLabelExpansionsFromSessionJsonl } from "../lib/eval-labels.ts";
+import { resolveHostId } from "../lib/host-id.ts";
 import { describeShardSet, discoverIndexShards } from "../lib/index-shards.ts";
 import { loadIndexFromShards } from "../lib/index-storage.ts";
 import type { RoundData } from "../lib/round-data.ts";
@@ -91,7 +105,36 @@ export function collectQueryInfo(
 	return info;
 }
 
-function renderWorksheet(pool: GoldenPoolFile): string {
+function formatRange(range: { min: number; max: number }): string {
+	return Number.isFinite(range.max) ? `${range.min}–${range.max}` : `${range.min}+`;
+}
+
+/** Issue #165 SC-8: render the stratum summary — target bands, actual counts, shortfalls. */
+export function renderStratumSummary(strata: readonly StratumReport[]): string {
+	const rows = strata.map((entry) => {
+		const band = `${formatRange(entry.target)} target, ${entry.actual} actual`;
+		return entry.shortfall ? `${entry.stratum}: ${band} (shortfall — not padded)` : `${entry.stratum}: ${band}`;
+	});
+	return rows.join("\n");
+}
+
+/**
+ * R1.F5: render the selected-strata summary — target bands against the counts
+ * the delivered worksheet actually composes, with honest shortfall flags.
+ */
+export function renderSelectedStratumSummary(reports: readonly StratumSelectionReport[]): string {
+	const rows = reports.map((entry) => {
+		const band = `${formatRange(entry.target)} target, ${entry.selected} selected`;
+		return entry.shortfall ? `${entry.stratum}: ${band} (shortfall — not padded)` : `${entry.stratum}: ${band}`;
+	});
+	return rows.join("\n");
+}
+
+function renderWorksheet(
+	pool: GoldenPoolFile,
+	strata: readonly StratumReport[],
+	selectedStrata?: readonly StratumSelectionReport[],
+): string {
 	const sections = pool.queries.map((query, index) => {
 		const candidates = query.candidates
 			.map((candidate) => `- [ ] ${candidate.file}\n      excerpt: ${candidate.excerpt}`)
@@ -99,10 +142,13 @@ function renderWorksheet(pool: GoldenPoolFile): string {
 		const modeInfo = query.mode
 			? `Mode: ${query.mode}${query.tool_query ? ` (tool_query: ${query.tool_query})` : ""}\n\n`
 			: "";
-		return `## ${index + 1}. ${query.query}\n\nPrompt:\n\n> ${query.prompt.replace(/\n/g, "\n> ")}\n\nDifficulty: ${query.difficulty}\n\n${modeInfo}Mark all true labels from the pool below by changing [ ] to [x]. Mark one selected round as (primary) on its checkbox line, for example: - [x] candidate.json (primary)\n\n${candidates}`;
+		return `## ${index + 1}. ${query.query}\n\nPrompt:\n\n> ${query.prompt.replace(/\n/g, "\n> ")}\n\nDifficulty: ${query.difficulty}\n\nStratum: ${query.stratum ?? "similarity"}\n\n${modeInfo}Mark all true labels from the pool below by changing [ ] to [x]. Mark one selected round as (primary) on its checkbox line, for example: - [x] candidate.json (primary)\n\n${candidates}`;
 	});
 
-	return `# Golden worksheet\n\nSource pool: ${pool.source_pool}\nCorpus: ${pool.corpus}\n\n${sections.join("\n\n")}${sections.length ? "\n" : ""}`;
+	const selectedSection = selectedStrata
+		? `\n\nSelected strata summary:\n\n${renderSelectedStratumSummary(selectedStrata)}`
+		: "";
+	return `# Golden worksheet\n\nSource pool: ${pool.source_pool}\nCorpus: ${pool.corpus}\n\nStratum summary:\n\n${renderStratumSummary(strata)}${selectedSection}\n\n${sections.join("\n\n")}${sections.length ? "\n" : ""}`;
 }
 
 export interface GoldenPoolCandidate {
@@ -116,6 +162,8 @@ export interface GoldenPoolQuery {
 	difficulty: "miss" | "hard" | "control";
 	mode?: "similarity" | "tool" | "text-match" | "hybrid";
 	tool_query?: string;
+	/** Issue #165 SC-7: the deliberate stratum tag that drove selection. */
+	stratum?: QueryStratum;
 	candidates: GoldenPoolCandidate[];
 }
 
@@ -124,6 +172,10 @@ export interface GoldenPoolFile {
 	version: 1;
 	corpus: string;
 	source_pool: string;
+	/** Issue #165 SC-8: per-stratum target bands, actual counts and shortfalls. */
+	strata?: StratumReport[];
+	/** R1.F5: per-stratum target bands against the selected (delivered) counts. */
+	selected_strata?: StratumSelectionReport[];
 	queries: GoldenPoolQuery[];
 }
 
@@ -185,20 +237,82 @@ export async function runBuildGoldenPool(options: RunBuildGoldenPoolOptions = {}
 	const rounds = readCorpusRounds(roundsDir, fsImpl);
 	const index = loadIndexFromShards(roundsDir, { shards, fsImpl, warn: (message) => err.error(message) });
 	out.log(`Corpus shards read: ${describeShardSet(shards)}`);
+	// Issue #165 SC-6: the lexical candidate channel ranks with production BM25.
+	// Prefer the host's own BM25 artifact with a legacy fallback, exactly like
+	// the eval path (eval-retrieval.ts); otherwise rebuild deterministically in
+	// memory from the round files. Nothing is ever written here.
+	const hostId = resolveHostId({ warn: (message) => err.error(message) }).hostId;
+	let bm25Index: Bm25Index | null = null;
+	try {
+		let bm25Path = ownBm25IndexPath(roundsDir, hostId);
+		if (!fsImpl.existsSync(bm25Path)) {
+			const legacyBm25Path = bm25IndexPathForRoundsDir(roundsDir);
+			if (fsImpl.existsSync(legacyBm25Path)) bm25Path = legacyBm25Path;
+		}
+		const loaded = loadOrRebuildBm25Index(bm25Path, roundsDir, fsImpl);
+		bm25Index = loaded.documentCount > 0 ? loaded : null;
+	} catch {
+		bm25Index = null;
+	}
 	const weakEntries = readWeakEntries(resolvedBaselineFile, fsImpl);
+	// Issue #165 SC-7: rare-anchor detection needs the strictly earlier-round
+	// texts and the corpus term frequencies — both derivable from the round
+	// files and the BM25 artifact already loaded above.
+	// R1.F3: the anchor search set is per candidate query — rounds with
+	// userTimestamp strictly earlier than the candidate only (matching the
+	// eval's filterCandidatesAsOf contract). A-1 baseline-query policy
+	// (findings.md): weak-baseline query rounds MAY carry the anchor when
+	// they are earlier than the candidate — the filter keys on timestamp
+	// order only, not on query membership. Source ordering is by timestamp
+	// ascending so the per-query maps preserve chronological order.
+	const anchorSourceTexts = new Map<string, string>();
+	for (const [file, round] of [...rounds].sort((a, b) => (a[1].userTimestamp ?? 0) - (b[1].userTimestamp ?? 0))) {
+		anchorSourceTexts.set(
+			file,
+			roundTextForBm25({ userPrompt: round.userPrompt, responseSequence: round.responseSequence }),
+		);
+	}
+	const earlierTextsByQuery = new Map<string, Map<string, string>>();
+	for (const [file, round] of rounds) {
+		if (typeof round.userTimestamp !== "number") continue;
+		const earlier = new Map<string, string>();
+		for (const [otherFile, text] of anchorSourceTexts) {
+			if (otherFile === file) continue;
+			const otherTimestamp = rounds.get(otherFile)?.userTimestamp;
+			if (typeof otherTimestamp !== "number" || otherTimestamp >= round.userTimestamp) continue;
+			earlier.set(otherFile, text);
+		}
+		earlierTextsByQuery.set(file, earlier);
+	}
+	// R2.F1: the rarity cap is measured at phrase level — collect the per-doc
+	// normalized term sets (one set per BM25 document) the anchor check counts
+	// whole-phrase document frequency over, not a per-term frequency map.
+	const corpusDocTerms = new Map<string, ReadonlySet<string>>();
+	if (bm25Index) {
+		for (const [fileName, document] of Object.entries(bm25Index.documents)) {
+			corpusDocTerms.set(fileName, new Set(Object.keys(document.termFrequencies)));
+		}
+	}
 	const queryInfo = collectQueryInfo(resolvedSessionsDir, fsImpl);
-	const universe = collectReplayableGoldenUniverse(rounds, queryInfo, weakEntries);
+	const universe = collectReplayableGoldenUniverse(rounds, queryInfo, weakEntries, {
+		earlierTextsByQuery,
+		corpusDocTerms,
+	});
 	const universeByQuery = new Map(universe.map((query) => [query.query, query]));
 	const chosen = selectGoldenQueries(universe, { seed, count });
 	// R1.F1 (issue #164): the replayable universe carries no mode/tool_query —
 	// declared taxonomy lives only in an existing pool file, hand-declared by the
 	// operator. Carry it over, keyed by query, so a rebuild never strips it.
-	const declaredTaxonomy = new Map<string, Pick<GoldenPoolQuery, "mode" | "tool_query">>();
+	const declaredTaxonomy = new Map<string, Pick<GoldenPoolQuery, "mode" | "tool_query" | "stratum">>();
 	if (fsImpl.existsSync(resolvedOutFile)) {
 		try {
 			const existing = JSON.parse(fsImpl.readFileSync(resolvedOutFile, "utf-8")) as GoldenPoolFile;
 			for (const query of existing.queries ?? []) {
-				declaredTaxonomy.set(query.query, { mode: query.mode, tool_query: query.tool_query });
+				declaredTaxonomy.set(query.query, {
+					mode: query.mode,
+					tool_query: query.tool_query,
+					stratum: query.stratum,
+				});
 			}
 		} catch (error) {
 			err.error(
@@ -206,11 +320,20 @@ export async function runBuildGoldenPool(options: RunBuildGoldenPoolOptions = {}
 			);
 		}
 	}
+	// Issue #165 SC-8: report every stratum's target band, actual eligible count
+	// and shortfall over the whole replayable universe — honest strata ship
+	// smaller than their target rather than padded.
+	const strata = reportStrata(universe);
+	// R1.F5: the honest report of what the delivered worksheet composes —
+	// selected counts per stratum against the SC-7 target bands.
+	const selectedStrata = reportSelectedStrata(chosen);
 	const pool: GoldenPoolFile = {
 		kind: "golden-pool",
 		version: 1,
 		corpus: path.basename(resolvedCorpusDir),
 		source_pool: resolvedOutFile,
+		strata,
+		selected_strata: selectedStrata,
 		queries: chosen.map((candidate, indexOffset) => {
 			const query = universeByQuery.get(candidate.query);
 			if (!query) throw new Error(`Selected golden query missing from replayable universe: ${candidate.query}`);
@@ -220,10 +343,13 @@ export async function runBuildGoldenPool(options: RunBuildGoldenPoolOptions = {}
 				difficulty: query.difficulty,
 				mode: declaredTaxonomy.get(query.query)?.mode ?? query.mode,
 				tool_query: declaredTaxonomy.get(query.query)?.tool_query ?? query.tool_query,
-				candidates: poolCandidates(query, { index, rounds, seed: seed + indexOffset }).map((file) => ({
-					file,
-					excerpt: buildCandidateExcerpt(rounds.get(file) ?? {}),
-				})),
+				stratum: declaredTaxonomy.get(query.query)?.stratum ?? (query as GoldenQueryCandidate).stratum,
+				candidates: poolCandidates(query, { index, rounds, bm25: bm25Index, seed: seed + indexOffset }).map(
+					(file) => ({
+						file,
+						excerpt: buildCandidateExcerpt(rounds.get(file) ?? {}),
+					}),
+				),
 			};
 		}),
 	};
@@ -231,7 +357,19 @@ export async function runBuildGoldenPool(options: RunBuildGoldenPoolOptions = {}
 	fsImpl.mkdirSync(path.dirname(resolvedOutFile), { recursive: true });
 	fsImpl.writeFileSync(resolvedOutFile, `${JSON.stringify(pool, null, 2)}\n`);
 	fsImpl.mkdirSync(path.dirname(resolvedWorksheetFile), { recursive: true });
-	fsImpl.writeFileSync(resolvedWorksheetFile, renderWorksheet(pool));
+	fsImpl.writeFileSync(resolvedWorksheetFile, renderWorksheet(pool, strata, selectedStrata));
+	for (const entry of strata) {
+		const band = `${entry.target.min}–${entry.target.max}`;
+		out.log(
+			`Stratum ${entry.stratum}: target ${band}, actual ${entry.actual}${entry.shortfall ? " (shortfall — not padded)" : ""}`,
+		);
+	}
+	for (const entry of selectedStrata) {
+		const band = `${entry.target.min}–${entry.target.max}`;
+		out.log(
+			`Selected ${entry.stratum}: target ${band}, selected ${entry.selected}${entry.shortfall ? " (shortfall — not padded)" : ""}`,
+		);
+	}
 	out.log(`Golden pool written to ${resolvedOutFile}`);
 	out.log(`Golden worksheet written to ${resolvedWorksheetFile}`);
 	return 0;

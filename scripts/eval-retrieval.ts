@@ -12,9 +12,17 @@ import {
 	scoreBm25Query,
 } from "../lib/bm25-index.ts";
 import { countWordsInMessageContent, shouldDropEmbedding } from "../lib/context-messages.ts";
-import { gatherSessionFiles, readCorpusRounds } from "../lib/eval-corpus.ts";
-import { collectWeakLabelExpansionsFromSessionJsonl } from "../lib/eval-labels.ts";
-import { aggregateQueryMetrics, evaluateQueryMetrics, filterCandidatesAsOf, noiseRate } from "../lib/eval-metrics.ts";
+import { collectQueryWeakExpansions, readCorpusRounds } from "../lib/eval-corpus.ts";
+import {
+	aggregateQueryMetrics,
+	computeCorpusHash,
+	computeUncertainty,
+	evaluateQueryMetrics,
+	filterCandidatesAsOf,
+	noiseRate,
+	SMALL_N_FLOOR,
+	type UncertaintyBlock,
+} from "../lib/eval-metrics.ts";
 import { indexRoundFileFromPath } from "../lib/index-io.ts";
 import { discoverIndexShards, shardNames } from "../lib/index-shards.ts";
 import { type IndexEntry, loadIndexFromShards } from "../lib/index-storage.ts";
@@ -42,17 +50,6 @@ function parseArgValue(args: readonly string[], name: string): string | null {
 
 function sha256Json(value: unknown): string {
 	return crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex");
-}
-
-function collectWeakLabelsByQuery(sessionsDir: string, fsImpl: typeof fs = fs): Map<string, string[]> {
-	const combined = new Map<string, string[]>();
-	for (const sessionFile of gatherSessionFiles(sessionsDir, fsImpl)) {
-		const labels = collectWeakLabelExpansionsFromSessionJsonl(fsImpl.readFileSync(sessionFile, "utf-8"));
-		for (const [query, expansions] of labels) {
-			combined.set(query, [...(combined.get(query) ?? []), ...expansions]);
-		}
-	}
-	return combined;
 }
 
 function dedupe(values: readonly string[]): string[] {
@@ -84,12 +81,22 @@ export interface EvalRetrievalModeResult {
 	recall_at_5: number;
 	mrr: number;
 	per_query: EvalRetrievalPerQuery[];
+	/** Issue #165 SC-9: actual evaluated N + sample-SE spread with the correlation caveat and small-N flag. */
+	uncertainty: UncertaintyBlock;
 }
 
 export interface EvalRetrievalResult {
 	kind: "weak" | "golden";
 	config_hash: string;
 	corpus: string;
+	/**
+	 * Issue #165 SC-9: corpus identity this run was computed against (sha256 over
+	 * the corpus `rounds/` tree + chain-read-stats.json). Headline comparisons
+	 * across different corpus_hash values are invalid — different corpora.
+	 */
+	corpus_hash: string;
+	/** The labels artifact's recorded snapshot_hash when supplied by --golden; absent otherwise. */
+	labels_snapshot_hash?: string;
 	/** The shard files the corpus index was read from (issue #149). */
 	shards: string[];
 	counts: EvalRetrievalCounts;
@@ -147,7 +154,9 @@ export function evaluateRetrieval(options: {
 	fsImpl?: typeof fs;
 }): EvalRetrievalResult {
 	const fsImpl = options.fsImpl ?? fs;
-	const weakExpansions = options.goldenLabels ? null : collectWeakLabelsByQuery(options.sessionsDir, fsImpl);
+	// Issue #165 SC-5: weak labels come from session transcripts; a slim sampled
+	// snapshot has none, so the corpus-derived parentId labels carry the eval.
+	const weakExpansions = options.goldenLabels ? null : collectQueryWeakExpansions(options.sessionsDir, fsImpl);
 	const counts: EvalRetrievalCounts = {
 		total_rounds: options.rounds.size,
 		replayed: 0,
@@ -309,6 +318,11 @@ export function evaluateRetrieval(options: {
 
 	const aggregateMode = (mode: GoldenRetrievalMode): EvalRetrievalModeResult => {
 		const perQuery = perQueryByMode.get(mode) ?? [];
+		const uncertainty = computeUncertainty([
+			...perQuery
+				.map((query) => ({ labels: query.labels, ranked: query.top5.map((entry) => entry.file) }))
+				.map((query) => evaluateQueryMetrics(query)),
+		]);
 		const aggregates = options.goldenLabels
 			? (() => {
 					const queryCount = perQuery.length;
@@ -341,6 +355,7 @@ export function evaluateRetrieval(options: {
 			recall_at_5: aggregates.recallAt5,
 			mrr: aggregates.mrr,
 			per_query: perQuery,
+			uncertainty,
 		};
 	};
 	const similarity = aggregateMode("similarity");
@@ -353,6 +368,8 @@ export function evaluateRetrieval(options: {
 		kind: options.goldenLabels ? "golden" : "weak",
 		config_hash: options.configHash,
 		corpus: path.basename(options.corpusDir),
+		corpus_hash: computeCorpusHash(options.corpusDir, fsImpl),
+		...(options.goldenLabels?.snapshot_hash ? { labels_snapshot_hash: options.goldenLabels.snapshot_hash } : {}),
 		shards: shardNames(options.shards ?? []),
 		counts,
 		hit_at_5: similarity.hit_at_5,
@@ -481,6 +498,30 @@ export async function runEvalRetrieval(options: RunEvalRetrievalOptions = {}): P
 
 	for (const skipped of result.skipped_queries ?? []) {
 		err.error(`Skipping ${skipped.mode} query ${skipped.query}: ${skipped.reason}`);
+	}
+
+	// Issue #165 SC-9: surface uncertainty and identity on stderr so the report is
+	// interpretable without re-reading the JSON.
+	for (const [mode, modeResult] of Object.entries(result.by_mode ?? {})) {
+		const { uncertainty } = modeResult;
+		if (uncertainty.n === 0) {
+			err.error(`Mode ${mode}: N=0 — no queries evaluated; no metrics or uncertainty for this mode.`);
+			continue;
+		}
+		if (uncertainty.small_n) {
+			err.error(
+				`Mode ${mode}: N=${uncertainty.n} < ${SMALL_N_FLOOR} — small-N noise warning: no finite precision is reported (se fields are null); treat the point estimates as indicative only.`,
+			);
+			continue;
+		}
+		err.error(
+			`Mode ${mode}: N=${uncertainty.n}, se(hit@5)=${uncertainty.se_hit_at_5}, se(recall@5)=${uncertainty.se_recall_at_5}, se(mrr)=${uncertainty.se_mrr} — ${uncertainty.method}`,
+		);
+	}
+	if (result.labels_snapshot_hash && result.labels_snapshot_hash !== result.corpus_hash) {
+		err.error(
+			`WARNING: labels snapshot_hash ${result.labels_snapshot_hash} does not match the evaluated corpus_hash ${result.corpus_hash} — headline comparisons across this mismatch are invalid (the labels were ingested against a different corpus).`,
+		);
 	}
 
 	const rendered = `${JSON.stringify(result, null, 2)}\n`;

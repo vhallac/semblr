@@ -81,10 +81,13 @@ export type GoldenMode = "similarity" | "tool" | "text-match" | "hybrid";
 
 /**
  * Issue #164 SC-5: deterministic identity of the corpus snapshot an artifact
- * was computed against. Hashes every file under `<corpus>/rounds` (sorted
- * relative paths + content digests) plus `chain-read-stats.json` when present.
- * Sessions are excluded — they carry no retrieval inputs; changing any round,
- * index shard, or stats file changes the hash, nothing else does.
+ * was computed against. Hashes every round file under `<corpus>/rounds`
+ * (sorted relative paths + content digests) plus `chain-read-stats.json` when
+ * present. Sessions are excluded — they carry no retrieval inputs. R1.F4 /
+ * decision 029: derived index artifacts (`index*` — vector shards, BM25
+ * sidecars, tool-fulltext rows) are excluded too; they are rebuildable state
+ * and can change without changing what was evaluated. Changing any round file
+ * or the stats file changes the hash; nothing else does.
  */
 export function computeSnapshotHash(corpusDir: string, fsImpl: typeof fs = fs): string | null {
 	const roundsDir = path.join(corpusDir, "rounds");
@@ -96,7 +99,9 @@ export function computeSnapshotHash(corpusDir: string, fsImpl: typeof fs = fs): 
 			.sort((a, b) => a.name.localeCompare(b.name))) {
 			const full = path.join(dir, entry.name);
 			if (entry.isDirectory()) walk(full);
-			else if (entry.isFile()) files.push(path.relative(roundsDir, full));
+			else if (entry.isFile() && !entry.name.startsWith("index")) {
+				files.push(path.relative(roundsDir, full));
+			}
 		}
 	};
 	walk(roundsDir);
