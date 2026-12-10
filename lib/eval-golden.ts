@@ -346,7 +346,10 @@ export function collectReplayableGoldenUniverse(
 	rounds: ReadonlyMap<string, RoundData>,
 	queryInfo: ReadonlyMap<string, QuerySessionInfo>,
 	weakEntries: readonly WeakBaselineEntry[],
-	anchorOptions?: { earlierTexts: ReadonlyMap<string, string>; corpusFreqs: ReadonlyMap<string, number> },
+	anchorOptions?: {
+		earlierTextsByQuery: ReadonlyMap<string, ReadonlyMap<string, string>>;
+		corpusFreqs: ReadonlyMap<string, number>;
+	},
 ): Array<GoldenQueryCandidate & PoolQuery> {
 	const weakByQuery = new Map(weakEntries.map((entry) => [entry.query, entry]));
 	const candidates: Array<GoldenQueryCandidate & PoolQuery> = [];
@@ -380,17 +383,24 @@ export function collectReplayableGoldenUniverse(
 	// anchor in an earlier round earns hybrid-lexical; a tool-call query earns
 	// tool; text-match carries no corpus-side tag. The tag drives selection,
 	// not weak cosine alone.
-	const earlierTexts = anchorOptions?.earlierTexts;
+	// R1.F3: the anchor search set is per query — rounds strictly earlier than
+	// the candidate query only, matching the eval's filterCandidatesAsOf
+	// contract. A global earlier-text map would admit anchors that sit in rounds
+	// later than the query (unreachable under strict-earlier retrieval).
+	const earlierTextsByQuery = anchorOptions?.earlierTextsByQuery;
 	for (const candidate of candidates) {
 		if (candidate.toolCallCount) {
 			candidate.stratum = "tool";
-		} else if (
-			earlierTexts !== undefined &&
-			earlierTexts.size > 0 &&
-			hasWeakCosineForHybrid(candidate.firstHitRank) &&
-			findRareLexicalAnchor(candidate.prompt, earlierTexts, anchorOptions?.corpusFreqs ?? new Map())
-		) {
-			candidate.stratum = "hybrid-lexical";
+		} else {
+			const earlierTexts = earlierTextsByQuery?.get(candidate.query);
+			if (
+				earlierTexts !== undefined &&
+				earlierTexts.size > 0 &&
+				hasWeakCosineForHybrid(candidate.firstHitRank) &&
+				findRareLexicalAnchor(candidate.prompt, earlierTexts, anchorOptions?.corpusFreqs ?? new Map())
+			) {
+				candidate.stratum = "hybrid-lexical";
+			}
 		}
 		ranked.push(candidate);
 	}

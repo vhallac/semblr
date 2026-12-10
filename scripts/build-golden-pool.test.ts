@@ -1039,6 +1039,146 @@ describe("build-golden-pool script", () => {
 		expect(findRareLexicalAnchor(hybridQuery.userPrompt, earlierTexts, freqCounts)).not.toBeNull();
 	});
 
+	// R1.F3: the anchor presence check is per query — rounds strictly earlier
+	// than the candidate only. A global search set would admit anchors sitting
+	// in later rounds (unreachable under strict-earlier retrieval) or reject
+	// anchors in earlier baseline-query rounds (A-1: timestamp-only policy).
+	it("filters anchor presence per query: later-round anchors are rejected, earlier baseline-query anchors are admitted (R1.F3)", async () => {
+		const root = tmpDir();
+		const corpusDir = path.join(root, "snapshot-f3");
+		const roundsDir = path.join(corpusDir, "rounds");
+		const baselineFile = path.join(root, "baseline-weak.json");
+		const outFile = path.join(root, "docs", "eval", "golden-pool.local.json");
+		const worksheetFile = path.join(root, "docs", "eval", "golden-worksheet.local.md");
+		fs.mkdirSync(roundsDir, { recursive: true });
+
+	// Disjoint round vocabularies keep the BM25-derived corpusFreqs rare: the
+		// anchor token "Ztar" occurs in exactly 2 documents (the baseline query
+		// round and the control query), at or below the rarity cap
+		// (RARE_ANCHOR_MAX_DOC_FREQ = 3). The later carrier and the
+		// later-anchor-only candidate use distinct tokens so they do not push
+		// "ztar" over the cap.
+		const filler =
+			" with enough words to stay replayable through the corpus word floor and produce a stable pool build";
+		// Candidate query (t=20): the anchor token "Bravo" exists ONLY in a round
+		// at t=30 — later than the candidate. Under strict-earlier filtering the
+		// anchor is unreachable, so the query must NOT enter the hybrid-lexical
+		// stratum. The 'aaa' prefix keeps its content-hash file name
+		// lexicographically first so the count-2 selection includes it.
+		const laterAnchorOnly = {
+			userPrompt: `aaa please investigate the "Bravo" component after the deploy${filler}`,
+			responseSequence: "later anchor only response",
+			turnIndex: 1,
+			userTimestamp: 20,
+			promptEmbedding: [1, 0, 0, 0],
+		} satisfies RoundData;
+		// Baseline-query round at t=10 carrying the anchor token "Ztar". A-1:
+		// query rounds may carry the anchor when they are earlier than the
+		// candidate — the filter keys on timestamp order only.
+		const earlierBaselineQuery = {
+			userPrompt: `the "Ztar" configuration was discussed here earlier${filler}`,
+			responseSequence: "earlier baseline query response",
+			turnIndex: 0,
+			userTimestamp: 10,
+			promptEmbedding: [0, 1, 0, 0],
+		} satisfies RoundData;
+		// Anchor carrier at t=30 — strictly later than both queries; this is the
+		// only place "Bravo" appears, and it is later than laterAnchorOnly.
+		const laterCarrier = {
+			userPrompt: `the "Bravo" token appears in this later round${filler}`,
+			responseSequence: "later carrier response",
+			turnIndex: 2,
+			userTimestamp: 30,
+			promptEmbedding: [0, 0, 1, 0],
+		} satisfies RoundData;
+		// Control at t=40: weak cosine (null rank) plus the anchor in an EARLIER
+		// baseline-query round — the A-1 admission case.
+		const controlQuery = {
+			userPrompt: `what does the "Ztar" component handle${filler}`,
+			responseSequence: "control query response",
+			turnIndex: 3,
+			userTimestamp: 40,
+			promptEmbedding: [0, 0, 0, 1],
+		} satisfies RoundData;
+
+		const files: Record<string, string> = {};
+		const rounds = new Map<string, RoundData>();
+		for (const [name, round] of [
+			["earlierBaselineQuery", earlierBaselineQuery],
+			["laterAnchorOnly", laterAnchorOnly],
+			["laterCarrier", laterCarrier],
+			["controlQuery", controlQuery],
+		] as const) {
+			const file = createRoundFilePath(round.userPrompt, round.responseSequence);
+			files[name] = file;
+			rounds.set(file, round);
+			fs.writeFileSync(path.join(roundsDir, file), JSON.stringify(round, null, 2));
+		}
+		fs.writeFileSync(
+			path.join(roundsDir, "index.snapshot"),
+			[...rounds.entries()].map(([file, round]) => encodeVectorRow(round.promptEmbedding!, `${file}:prompt`)).join("\n") + "\n",
+		);
+
+		fs.writeFileSync(
+			baselineFile,
+			JSON.stringify({
+				per_query: [
+					{
+						query: files.laterAnchorOnly,
+						labels: [],
+						top5: [],
+						first_hit_rank: null,
+					},
+					{
+						query: files.controlQuery,
+						labels: [files.earlierBaselineQuery],
+						top5: [],
+						first_hit_rank: null,
+					},
+				],
+			}),
+		);
+
+		await expect(
+			runBuildGoldenPool({
+				args: [
+					"--corpus",
+					corpusDir,
+					"--baseline",
+					baselineFile,
+					"--out",
+					outFile,
+					"--worksheet",
+					worksheetFile,
+					"--count",
+					"3",
+			],
+			stdout: { log: () => {} },
+		}),
+		).resolves.toBe(0);
+
+		const pool = JSON.parse(fs.readFileSync(outFile, "utf-8")) as {
+			queries: Array<{ query: string; stratum?: string }>;
+		};
+		const stratumByQuery = new Map(pool.queries.map((entry) => [entry.query, entry.stratum]));
+		// Both baseline queries are selected (count=3 covers the 2-query
+		// universe — only baseline queries are replayable golden queries).
+		expect(pool.queries.map((entry) => entry.query).sort()).toEqual(
+			[files.laterAnchorOnly, files.controlQuery].sort(),
+		);
+		// Counter-case: the anchor exists only in a round LATER than the
+		// candidate — unreachable under strict-earlier filtering. The query
+		// must not enter hybrid-lexical (a global search set would admit it).
+		expect(stratumByQuery.get(files.laterAnchorOnly)).not.toBe("hybrid-lexical");
+		// A-1: the anchor lives in an EARLIER baseline-query round (t=10 < t=20).
+		// Timestamp-only policy: query rounds may carry the anchor — and it is
+		// the ONLY hybrid-lexical member, so the per-query filter kept the
+		// later-anchor counter-case out.
+		expect(pool.queries.filter((entry) => entry.stratum === "hybrid-lexical").map((entry) => entry.query)).toEqual(
+			[files.controlQuery],
+		);
+	});
+
 	// claim: golden-165-SC-8/8/honest-stratum-shortfall
 	// claim text: when fewer eligible queries exist than a stratum target, the stratum is not padded and its actual count and shortfall are reported
 	// scenario: SC-8 Honest stratum shortfall — the corpus cannot fill the stratum targets, so the report shows true N and shortfalls

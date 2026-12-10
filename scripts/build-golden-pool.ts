@@ -233,18 +233,33 @@ export async function runBuildGoldenPool(options: RunBuildGoldenPoolOptions = {}
 	}
 	const weakEntries = readWeakEntries(resolvedBaselineFile, fsImpl);
 	// Issue #165 SC-7: rare-anchor detection needs the strictly earlier-round
-	// texts (chronological order, query rounds excluded by timestamp) and the
-	// corpus term frequencies — both derivable from the round files and the
-	// BM25 artifact already loaded above.
-	const queryFileNames = new Set<string>();
-	for (const entry of weakEntries) queryFileNames.add(entry.query);
-	const candidateTexts = new Map<string, string>();
+	// texts and the corpus term frequencies — both derivable from the round
+	// files and the BM25 artifact already loaded above.
+	// R1.F3: the anchor search set is per candidate query — rounds with
+	// userTimestamp strictly earlier than the candidate only (matching the
+	// eval's filterCandidatesAsOf contract). A-1 baseline-query policy
+	// (findings.md): weak-baseline query rounds MAY carry the anchor when
+	// they are earlier than the candidate — the filter keys on timestamp
+	// order only, not on query membership. Source ordering is by timestamp
+	// ascending so the per-query maps preserve chronological order.
+	const anchorSourceTexts = new Map<string, string>();
 	for (const [file, round] of [...rounds].sort((a, b) => (a[1].userTimestamp ?? 0) - (b[1].userTimestamp ?? 0))) {
-		if (queryFileNames.has(file)) continue;
-		candidateTexts.set(
+		anchorSourceTexts.set(
 			file,
 			roundTextForBm25({ userPrompt: round.userPrompt, responseSequence: round.responseSequence }),
 		);
+	}
+	const earlierTextsByQuery = new Map<string, Map<string, string>>();
+	for (const [file, round] of rounds) {
+		if (typeof round.userTimestamp !== "number") continue;
+		const earlier = new Map<string, string>();
+		for (const [otherFile, text] of anchorSourceTexts) {
+			if (otherFile === file) continue;
+			const otherTimestamp = rounds.get(otherFile)?.userTimestamp;
+			if (typeof otherTimestamp !== "number" || otherTimestamp >= round.userTimestamp) continue;
+			earlier.set(otherFile, text);
+		}
+		earlierTextsByQuery.set(file, earlier);
 	}
 	const corpusFreqs = new Map<string, number>();
 	if (bm25Index) {
@@ -256,7 +271,7 @@ export async function runBuildGoldenPool(options: RunBuildGoldenPoolOptions = {}
 	}
 	const queryInfo = collectQueryInfo(resolvedSessionsDir, fsImpl);
 	const universe = collectReplayableGoldenUniverse(rounds, queryInfo, weakEntries, {
-		earlierTexts: candidateTexts,
+		earlierTextsByQuery,
 		corpusFreqs,
 	});
 	const universeByQuery = new Map(universe.map((query) => [query.query, query]));
