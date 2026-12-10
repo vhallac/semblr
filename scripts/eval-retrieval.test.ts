@@ -243,6 +243,7 @@ describe("eval-retrieval script", () => {
 						{ file: createRoundFilePath(noLabels.userPrompt, noLabels.responseSequence), score: 0.2 },
 					],
 					first_hit_rank: 1,
+					mode: "similarity",
 				},
 			],
 		});
@@ -370,6 +371,7 @@ describe("eval-retrieval script", () => {
 					{ file: primaryFile, score: 1.4 },
 				],
 				first_hit_rank: 2,
+				mode: "similarity",
 			},
 		]);
 	});
@@ -508,6 +510,7 @@ describe("eval-retrieval script", () => {
 			labels: [toolTargetFile],
 			top5: [{ file: toolTargetFile, score: 1 }],
 			first_hit_rank: 1,
+			mode: "tool",
 		});
 
 		await expect(
@@ -1110,6 +1113,7 @@ describe("eval-retrieval script", () => {
 				labels: [olderFile],
 				top5: [{ file: olderFile, score: 1 }],
 				first_hit_rank: 1,
+				mode: "similarity",
 			},
 		]);
 	});
@@ -1199,6 +1203,7 @@ describe("eval-retrieval script", () => {
 				labels: [olderFile],
 				top5: [{ file: olderFile, score: 1 }],
 				first_hit_rank: 1,
+				mode: "similarity",
 			},
 		]);
 	});

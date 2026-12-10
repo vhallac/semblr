@@ -3,6 +3,7 @@
 // scenario: SC-7 anchor kinds — the presence check must match every anchor kind issue #165 names (path, error string, quoted identifier, hostname), not only single all-lowercase words
 import { describe, expect, it } from "vitest";
 import {
+	collectReplayableGoldenUniverse,
 	findLexicalAnchors,
 	findRareLexicalAnchor,
 	type GoldenQueryCandidate,
@@ -12,7 +13,9 @@ import {
 	STRATUM_TARGETS,
 	selectGoldenQueries,
 	tokenize,
+	type WeakBaselineEntry,
 } from "./eval-golden.ts";
+import type { RoundData } from "./round-data.ts";
 
 function candidate(query: string, stratum?: GoldenQueryCandidate["stratum"]): GoldenQueryCandidate {
 	return {
@@ -60,6 +63,80 @@ function expectKind(
 	expect(found?.kind).toBe(kind);
 	expect(found?.round).toBe(round);
 }
+
+describe("collectReplayableGoldenUniverse — tool stratum earns its tag from the retrieval mode (fix/strata-tags Unit 1)", () => {
+	const filler = " with enough words to stay replayable through the corpus word floor and produce a stable pool build";
+
+	function corpusRound(prompt: string, timestamp: number, embedding: number[]): RoundData {
+		return {
+			userPrompt: `${prompt}${filler}`,
+			responseSequence: "round response",
+			turnIndex: 0,
+			userTimestamp: timestamp,
+			promptEmbedding: embedding,
+		} satisfies RoundData;
+	}
+
+	function weakEntry(query: string, mode: string | undefined): WeakBaselineEntry {
+		return {
+			query,
+			labels: [],
+			top5: [],
+			first_hit_rank: 1,
+			...(mode === undefined ? {} : { mode }),
+		};
+	}
+
+	it("a tool-call round retrieved under similarity mode is NOT tagged tool", () => {
+		// Anchor: mere toolCallCount > 0 must never force the tool tag; the tag
+		// comes from the baseline retrieval mode.
+		const queryFile = "q-toolcall.json";
+		const rounds = new Map<string, RoundData>([
+			[
+				queryFile,
+				{
+					...corpusRound("a query with tool calls retrieved under similarity mode", 20, [0, 1, 0, 0]),
+					toolCallCount: 1,
+					toolCallNames: ["get_round_details"],
+				} satisfies RoundData,
+			],
+		]);
+		const candidates = collectReplayableGoldenUniverse(rounds, new Map(), [weakEntry(queryFile, "similarity")]);
+		const tagged = candidates.find((candidate) => candidate.query === queryFile);
+		expect(tagged).toBeDefined();
+		expect(tagged?.stratum).not.toBe("tool");
+		// The tool signal is still carried on the candidate for downstream use.
+		expect(tagged?.toolCallCount).toBe(1);
+	});
+
+	it("a tool-mode baseline hit IS tagged tool", () => {
+		const queryFile = "q-toolmode.json";
+		const rounds = new Map<string, RoundData>([
+			[queryFile, corpusRound("a plain query the baseline hit under tool mode", 20, [0, 0, 1, 0])],
+		]);
+		const candidates = collectReplayableGoldenUniverse(rounds, new Map(), [weakEntry(queryFile, "tool")]);
+		const tagged = candidates.find((candidate) => candidate.query === queryFile);
+		expect(tagged?.stratum).toBe("tool");
+	});
+
+	it("absent baseline mode never earns the tool tag", () => {
+		// Committed weak baselines predate the mode field: absent mode means the
+		// baseline recorded no mode, not that the query was a tool hit.
+		const queryFile = "q-nomode.json";
+		const rounds = new Map<string, RoundData>([
+			[
+				queryFile,
+				{
+					...corpusRound("a query with tool calls and no recorded baseline mode", 20, [0, 1, 0, 0]),
+					toolCallCount: 1,
+				} satisfies RoundData,
+			],
+		]);
+		const candidates = collectReplayableGoldenUniverse(rounds, new Map(), [weakEntry(queryFile, undefined)]);
+		const tagged = candidates.find((candidate) => candidate.query === queryFile);
+		expect(tagged?.stratum).not.toBe("tool");
+	});
+});
 
 describe("findRareLexicalAnchor — anchor-kind presence (SC-7)", () => {
 	it("matches a file-path anchor via token runs when the path occurs in an earlier round", () => {

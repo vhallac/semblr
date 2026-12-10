@@ -13,6 +13,14 @@ export interface WeakBaselineEntry {
 	labels: string[];
 	top5: Array<{ file: string; score: number }>;
 	first_hit_rank: number | null;
+	/**
+	 * Retrieval mode the query was hit under in the baseline run, when the
+	 * report carries it (golden runs emit `by_mode`; weak runs do not). Drives
+	 * the tool stratum (fix/strata-tags Unit 1): a round is tagged `tool` only
+	 * when its baseline retrieval mode was `tool`. Absent means the baseline
+	 * recorded no mode — the causal tool-call fallback belongs to Unit 2.
+	 */
+	mode?: string;
 }
 
 export type QueryStratum = "similarity" | "hybrid-lexical" | "text-match" | "tool";
@@ -46,8 +54,10 @@ export interface GoldenQueryCandidate {
 	mode?: "similarity" | "tool" | "text-match" | "hybrid";
 	tool_query?: string;
 	firstHitRank?: number | null;
-	/** Tool-call count on the source round — drives the tool stratum (SC-7). */
+	/** Tool-call count on the source round — retained for the tool stratum; no longer forces the tag on its own (fix/strata-tags Unit 1). */
 	toolCallCount?: number;
+	/** Retrieval mode recorded for the query in the weak baseline; null when the baseline recorded none (fix/strata-tags Unit 1). */
+	retrievalMode?: string | null;
 	stratum?: QueryStratum;
 }
 
@@ -442,19 +452,25 @@ export function collectReplayableGoldenUniverse(
 			expandedRounds: info?.expandedRounds ?? [],
 			firstHitRank: weak.first_hit_rank ?? null,
 			toolCallCount: round.toolCallCount,
+			retrievalMode: weak.mode ?? null,
 		});
 	}
 	// Issue #165 SC-7: stratify deliberately — weak cosine plus a rare lexical
-	// anchor in an earlier round earns hybrid-lexical; a tool-call query earns
+	// anchor in an earlier round earns hybrid-lexical; a tool retrieval earns
 	// tool; text-match carries no corpus-side tag. The tag drives selection,
 	// not weak cosine alone.
+	// fix/strata-tags Unit 1: the tool stratum is earned by the baseline
+	// retrieval mode, not by tool-call presence. Mere `toolCallCount > 0` no
+	// longer forces the tag — only a query actually retrieved via the tool
+	// index (mode "tool" in the weak baseline) does. Absent mode stays
+	// non-tool; the causal tool-call fallback lands with Unit 2's classification.
 	// R1.F3: the anchor search set is per query — rounds strictly earlier than
 	// the candidate query only, matching the eval's filterCandidatesAsOf
 	// contract. A global earlier-text map would admit anchors that sit in rounds
 	// later than the query (unreachable under strict-earlier retrieval).
 	const earlierTextsByQuery = anchorOptions?.earlierTextsByQuery;
 	for (const candidate of candidates) {
-		if (candidate.toolCallCount) {
+		if (candidate.retrievalMode === "tool") {
 			candidate.stratum = "tool";
 		} else {
 			const earlierTexts = earlierTextsByQuery?.get(candidate.query);
