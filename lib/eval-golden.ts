@@ -118,9 +118,7 @@ export function findLexicalAnchors(prompt: string): Array<{ kind: LexicalAnchorK
 	if (filePathMatch) anchors.push({ kind: "file-path", token: filePathMatch[1].replace(/^[./~]+/, "") });
 	// R1.F2: the anchor carries the actual trigger word, not a synthetic 'error'
 	// token — the presence check looks for the word that actually fired.
-	const errorTriggerMatch = prompt.match(
-		/\b(error|exception|traceback|failed|failure|crash|panic|timeout)\b/i,
-	);
+	const errorTriggerMatch = prompt.match(/\b(error|exception|traceback|failed|failure|crash|panic|timeout)\b/i);
 	if (errorTriggerMatch) anchors.push({ kind: "error-string", token: errorTriggerMatch[1] });
 	const quotedMatch = prompt.match(QUOTED_IDENTIFIER_PATTERN);
 	if (quotedMatch) {
@@ -207,9 +205,7 @@ export interface StratumSelectionReport {
 	shortfall: boolean;
 }
 
-export function reportSelectedStrata(
-	chosen: readonly GoldenQueryCandidate[],
-): StratumSelectionReport[] {
+export function reportSelectedStrata(chosen: readonly GoldenQueryCandidate[]): StratumSelectionReport[] {
 	return (Object.keys(STRATUM_TARGETS) as QueryStratum[]).map((stratum) => {
 		const selected = chosen.filter((candidate) => (candidate.stratum ?? "similarity") === stratum).length;
 		return {

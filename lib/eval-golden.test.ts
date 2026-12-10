@@ -3,13 +3,13 @@
 // scenario: SC-7 anchor kinds — the presence check must match every anchor kind issue #165 names (path, error string, quoted identifier, hostname), not only single all-lowercase words
 import { describe, expect, it } from "vitest";
 import {
+	findLexicalAnchors,
+	findRareLexicalAnchor,
 	type GoldenQueryCandidate,
 	type LexicalAnchorKind,
 	RARE_ANCHOR_MAX_DOC_FREQ,
-	STRATUM_TARGETS,
-	findLexicalAnchors,
-	findRareLexicalAnchor,
 	reportSelectedStrata,
+	STRATUM_TARGETS,
 	selectGoldenQueries,
 	tokenize,
 } from "./eval-golden.ts";
@@ -53,10 +53,7 @@ describe("findRareLexicalAnchor — anchor-kind presence (SC-7)", () => {
 		const prompt = "what changed in lib/eval-golden.ts compared to yesterday";
 		expect(findLexicalAnchors(prompt).some((anchor) => anchor.kind === "file-path")).toBe(true);
 		const earlier = new Map([["r1.json", "the fix landed in lib/eval-golden.ts last night"]]);
-		expectKind(
-			findRareLexicalAnchor(prompt, earlier, corpusFreqsOver(earlier.values())),
-			"file-path",
-		);
+		expectKind(findRareLexicalAnchor(prompt, earlier, corpusFreqsOver(earlier.values())), "file-path");
 	});
 
 	it("rejects a file-path anchor whose directory differs even when the basename matches", () => {
@@ -65,9 +62,7 @@ describe("findRareLexicalAnchor — anchor-kind presence (SC-7)", () => {
 		// Earlier text contains `eval-golden.ts` but under a different directory:
 		// `lib` must be required too — substring matching would pass here.
 		const earlier = new Map([["r1.json", "see docs/eval-golden.ts for the old notes"]]);
-		expect(
-			findRareLexicalAnchor(prompt, earlier, corpusFreqsOver(earlier.values())),
-		).toBeNull();
+		expect(findRareLexicalAnchor(prompt, earlier, corpusFreqsOver(earlier.values()))).toBeNull();
 	});
 
 	it("matches a hostname anchor when the dotted hostname occurs in an earlier round", () => {
@@ -95,10 +90,7 @@ describe("findRareLexicalAnchor — anchor-kind presence (SC-7)", () => {
 		// camelCase-split text yields `eval` + `retrieval` — the merged lowercase
 		// form `evalretrieval` never appears, so the check must match token runs.
 		const earlier = new Map([["r1.json", "the Eval Retrieval helper lives in scripts/eval-retrieval.ts"]]);
-		expectKind(
-			findRareLexicalAnchor(prompt, earlier, corpusFreqsOver(earlier.values())),
-			"quoted-identifier",
-		);
+		expectKind(findRareLexicalAnchor(prompt, earlier, corpusFreqsOver(earlier.values())), "quoted-identifier");
 	});
 
 	it("matches an error-string anchor on the actual trigger word, not the synthetic 'error'", () => {
@@ -112,18 +104,14 @@ describe("findRareLexicalAnchor — anchor-kind presence (SC-7)", () => {
 		// The synthetic token must not be what gets matched: a prompt that says
 		// 'timeout' finds nothing when the earlier corpus carries no trigger word.
 		const noTrigger = new Map([["r1.json", "an error occurred but nothing else is known"]]);
-		expect(
-			findRareLexicalAnchor(prompt, noTrigger, corpusFreqsOver(noTrigger.values())),
-		).toBeNull();
+		expect(findRareLexicalAnchor(prompt, noTrigger, corpusFreqsOver(noTrigger.values()))).toBeNull();
 	});
 
 	it("still rejects an anchor absent from all earlier rounds", () => {
 		// claim: golden-165-SC-7/7/anchor-kind-presence/absent-anchor
 		const prompt = "the migration ran on db.example.com";
 		const earlier = new Map([["r1.json", "an unrelated response about tokens and budgets"]]);
-		expect(
-			findRareLexicalAnchor(prompt, earlier, corpusFreqsOver(earlier.values())),
-		).toBeNull();
+		expect(findRareLexicalAnchor(prompt, earlier, corpusFreqsOver(earlier.values()))).toBeNull();
 	});
 
 	it("keeps the single lowercase token behavior", () => {
@@ -162,7 +150,8 @@ describe("selectGoldenQueries — stratum-directed selection (R1.F5)", () => {
 		];
 		const chosen = selectGoldenQueries(candidates, { seed: 1, count: 50 });
 		const byStratum = new Map<string, number>();
-		for (const c of chosen) byStratum.set(c.stratum ?? "similarity", (byStratum.get(c.stratum ?? "similarity") ?? 0) + 1);
+		for (const c of chosen)
+			byStratum.set(c.stratum ?? "similarity", (byStratum.get(c.stratum ?? "similarity") ?? 0) + 1);
 		// Minimums first: hybrid 5 (band min 25, only 5 eligible), tool 3 (min 15), text-match 4 (min 0).
 		expect(byStratum.get("hybrid-lexical")).toBe(5);
 		expect(byStratum.get("tool")).toBe(3);

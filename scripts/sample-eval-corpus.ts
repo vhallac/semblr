@@ -8,7 +8,10 @@ import { discoverIndexShards } from "../lib/index-shards.ts";
 import type { RoundData, ToolCallDetail } from "../lib/round-data.ts";
 import { buildToolIndexRows, encodeToolIndexRow } from "../lib/search-tools.ts";
 
-const EXCLUDED_ROUND_FILE = /^index|chain-read-stats\.json$/;
+// R1.F9: grouped alternation — exclude any index* artifact (vector shards,
+// BM25 sidecars, tool-fulltext rows, legacy index.csv) and the chain-read
+// stats file. The ungrouped form relied on alternation precedence.
+const EXCLUDED_ROUND_FILE = /^(?:index|chain-read-stats\.json$)/;
 
 export interface CorpusExclusion {
 	roundId: string;
@@ -226,7 +229,9 @@ export function selectChains(
 		throw new Error("targetChains must be a positive integer");
 	}
 
-	const graph = loadCorpusGraph(roundsDir, fsImpl, "cannot resolve chain selection while integrity failures exist");
+	// R1.F8: selection tolerates exclusions (skipped, recorded by the caller)
+	// instead of throwing, so identity.exclusionReasons carries real reasons.
+	const { graph } = loadSelectionGraph(roundsDir, fsImpl);
 	const seedIds = [...graph.rounds.keys()].sort();
 	const rng = mulberry32(opts.seed);
 	const order: number[] = seedIds.map((_seedId, index) => index);
@@ -242,11 +247,9 @@ export function selectChains(
 		const closure = closureReport(seedId, graph, false);
 		if (closure.chainIds.some((chainId) => selected.has(chainId))) continue;
 
-		const existingChain = [...selected.values()].find((chain) => chain.chainIds.includes(seedId));
-		if (existingChain) {
-			existingChain.seedId = seedId;
-			continue;
-		}
+		// R1.F8: the old existingChain dedupe branch was unreachable on
+		// tree-shaped data — every overlap already hits the keyed-rootId check
+		// above — and scanned all selected chains per seed (O(n²)). Dropped.
 
 		selected.set(closure.rootId, {
 			seedId,
@@ -278,6 +281,35 @@ function loadCorpusGraph(roundsDir: string, fsImpl: typeof fs, integrityErrorPre
 		);
 	}
 	return { rounds, parents, children: childrenByParent(parents) };
+}
+
+/**
+ * R1.F8: the selection-side graph — excluded rounds (unreadable, invalid,
+ * missing-parent) are skipped instead of throwing, so selection completes
+ * and the exclusions can be recorded in the snapshot identity. Rounds whose
+ * parent was excluded are dropped too (their closure would be incomplete).
+ * Cycle handling stays out of scope (R1.F1 accepted).
+ */
+function loadSelectionGraph(
+	roundsDir: string,
+	fsImpl: typeof fs,
+): { graph: CorpusGraph; exclusions: CorpusExclusion[] } {
+	const { rounds, parents, exclusions } = readRoundFiles(roundsDir, fsImpl);
+	const excluded = new Set(exclusions.map((exclusion) => exclusion.roundId));
+	// Drop rounds whose parent was excluded (closure completeness).
+	for (const [roundId, parentId] of parents) {
+		if (parentId !== null && excluded.has(parentId)) {
+			excluded.add(roundId);
+		}
+	}
+	const keptRounds = new Map<string, RoundData>();
+	const keptParents = new Map<string, string | null>();
+	for (const [roundId, round] of rounds) {
+		if (excluded.has(roundId)) continue;
+		keptRounds.set(roundId, round);
+		keptParents.set(roundId, parents.get(roundId) ?? null);
+	}
+	return { graph: { rounds: keptRounds, parents: keptParents, children: childrenByParent(keptParents) }, exclusions };
 }
 
 function closureReport(rootId: string, graph: CorpusGraph, requireSeedInClosure = true): CorpusClosureReport {
@@ -364,8 +396,12 @@ export function exportSampledSnapshot(
 	opts: SampledSnapshotOptions,
 	fsImpl: typeof fs = fs,
 ): SampledSnapshotReport {
+	// R1.F8: exclusions are computed BEFORE selection (selection now tolerates
+	// them) so identity.exclusionReasons carries the real reasons (unreadable,
+	// invalid, missing-parent). Cycle detection stays out of scope (R1.F1
+	// accepted; cyclic data is not supported input).
+	const { exclusions } = loadSelectionGraph(roundsDir, fsImpl);
 	const selection = selectChains(roundsDir, { seed: opts.seed, targetChains: opts.targetChains }, fsImpl);
-	const integrity = inspectChainIntegrity(roundsDir, fsImpl);
 	const selectedFiles = new Set(selection.selectedChains.flatMap((chain) => chain.chainIds));
 	if (selectedFiles.size === 0) {
 		throw new Error("cannot export an empty corpus: no eligible complete chains were selected");
@@ -380,7 +416,7 @@ export function exportSampledSnapshot(
 		selectedRoundCount: selection.selectedRoundCount,
 		selectedChainIds: selection.selectedChains.map((chain) => chain.rootId),
 		defectComposition: defectCompositionOf(selection.selectedChains),
-		exclusionReasons: integrity.exclusions.reduce<Record<string, number>>((counts, exclusion) => {
+		exclusionReasons: exclusions.reduce<Record<string, number>>((counts, exclusion) => {
 			counts[exclusion.reason] = (counts[exclusion.reason] ?? 0) + 1;
 			return counts;
 		}, {}),

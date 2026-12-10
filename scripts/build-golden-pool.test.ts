@@ -1105,7 +1105,9 @@ describe("build-golden-pool script", () => {
 		});
 		fs.writeFileSync(
 			path.join(roundsDir, "index.snapshot"),
-			[...rounds.entries()].map(([file, round]) => encodeVectorRow(round.promptEmbedding!, `${file}:prompt`)).join("\n") + "\n",
+			`${[...rounds.entries()]
+				.map(([file, round]) => encodeVectorRow(round.promptEmbedding!, `${file}:prompt`))
+				.join("\n")}\n`,
 		);
 
 		fs.writeFileSync(
@@ -1131,9 +1133,9 @@ describe("build-golden-pool script", () => {
 					worksheetFile,
 					"--count",
 					"10",
-			],
-			stdout: { log: () => {} },
-		}),
+				],
+				stdout: { log: () => {} },
+			}),
 		).resolves.toBe(0);
 
 		const pool = JSON.parse(fs.readFileSync(outFile, "utf-8")) as {
@@ -1236,7 +1238,9 @@ describe("build-golden-pool script", () => {
 		}
 		fs.writeFileSync(
 			path.join(roundsDir, "index.snapshot"),
-			[...rounds.entries()].map(([file, round]) => encodeVectorRow(round.promptEmbedding!, `${file}:prompt`)).join("\n") + "\n",
+			`${[...rounds.entries()]
+				.map(([file, round]) => encodeVectorRow(round.promptEmbedding!, `${file}:prompt`))
+				.join("\n")}\n`,
 		);
 
 		fs.writeFileSync(
@@ -1272,9 +1276,9 @@ describe("build-golden-pool script", () => {
 					worksheetFile,
 					"--count",
 					"3",
-			],
-			stdout: { log: () => {} },
-		}),
+				],
+				stdout: { log: () => {} },
+			}),
 		).resolves.toBe(0);
 
 		const pool = JSON.parse(fs.readFileSync(outFile, "utf-8")) as {
@@ -1294,9 +1298,9 @@ describe("build-golden-pool script", () => {
 		// Timestamp-only policy: query rounds may carry the anchor — and it is
 		// the ONLY hybrid-lexical member, so the per-query filter kept the
 		// later-anchor counter-case out.
-		expect(pool.queries.filter((entry) => entry.stratum === "hybrid-lexical").map((entry) => entry.query)).toEqual(
-			[files.controlQuery],
-		);
+		expect(pool.queries.filter((entry) => entry.stratum === "hybrid-lexical").map((entry) => entry.query)).toEqual([
+			files.controlQuery,
+		]);
 	});
 
 	// claim: golden-165-SC-8/8/honest-stratum-shortfall

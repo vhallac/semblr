@@ -336,23 +336,23 @@ describe("sample-eval-corpus slim snapshot export", () => {
 		const foreignShardPath = path.join(roundsDir, "index.foreign-host");
 		fs.writeFileSync(
 			ownShardPath,
-			[
+			`${[
 				`${b64([0.1, 0.2])},chain-root.json:prompt`,
 				`${b64([0.3, 0.4])},chain-root.json:response`,
 				`${b64([0.5, 0.6])},chain-child.json:response`,
 				`${b64([0.7, 0.8])},unselected-b.json:prompt`,
 				`${b64([0.9, 0.1])},unselected-b.json:response`,
-			].join("\n") + `\n`,
+			].join("\n")}\n`,
 		);
 		fs.writeFileSync(
 			foreignShardPath,
-			[
+			`${[
 				`${b64([0.1, 0.2])},chain-terminal.json:prompt`,
 				`${b64([0.2, 0.3])},unselected-a.json:prompt`,
 				`${b64([0.4, 0.5])},other-root.json:prompt`,
 				`${b64([0.6, 0.7])},unselected-a-root.json:prompt`,
 				`${b64([0.8, 0.9])},unselected-b.json:response`,
-			].join("\n") + `\n`,
+			].join("\n")}\n`,
 		);
 		fs.writeFileSync(path.join(roundsDir, "index-tools.snapshot-host.fulltext.csv"), "");
 		return { roundsDir, indexPath: ownShardPath };
@@ -445,5 +445,27 @@ describe("sample-eval-corpus slim snapshot export", () => {
 		for (const [fileName, content] of sourceHashes) {
 			expect(fs.readFileSync(path.join(roundsDir, fileName), "utf-8")).toBe(content);
 		}
+	});
+
+	// R1.F8 falsifier input: a missing-parent round is recorded in
+	// identity.exclusionReasons instead of throwing at selection — exclusions
+	// are computed before selection so the reporting field is real.
+	it("records missing-parent exclusions in identity.exclusionReasons before selection (R1.F8)", () => {
+		const root = tmpDir();
+		const roundsDir = path.join(root, "source", "rounds");
+		fs.mkdirSync(roundsDir, { recursive: true });
+		chainRound(roundsDir, "root.json", null);
+		chainRound(roundsDir, "child.json", "root.json");
+		// A broken round whose parentId does not resolve: selection would throw
+		// on it, so the exclusion must be recorded before selection runs.
+		chainRound(roundsDir, "broken.json", "absent-parent.json");
+
+		const outDir = path.join(root, "snapshot-out");
+		exportSampledSnapshot(roundsDir, { seed: 1, targetChains: 5, outDir, hostId: "test-host" });
+
+		const identity = JSON.parse(fs.readFileSync(path.join(outDir, "corpus-identity.json"), "utf-8")) as {
+			exclusionReasons: Record<string, number>;
+		};
+		expect(identity.exclusionReasons["missing-parent"]).toBe(1);
 	});
 });
