@@ -5,15 +5,27 @@ import { afterEach, describe, expect, it } from "vitest";
 import { buildBm25Index, roundTextForBm25 } from "../lib/bm25-index.ts";
 import {
 	findRareLexicalAnchor,
+	type GoldenQueryCandidate,
 	hasWeakCosineForHybrid,
 	type PoolQuery,
 	poolCandidates,
+	selectGoldenQueries,
 	tokenize,
 } from "../lib/eval-golden.ts";
 import { createRoundFilePath } from "../lib/hash.ts";
 import type { IndexEntry } from "../lib/index-storage.ts";
 import type { RoundData } from "../lib/round-data.ts";
 import { collectQueryInfo, runBuildGoldenPool } from "./build-golden-pool.ts";
+
+function candidate(query: string, stratum?: GoldenQueryCandidate["stratum"]): GoldenQueryCandidate {
+	return {
+		query,
+		prompt: `prompt ${query}`,
+		difficulty: "hard",
+		semblrActive: true,
+		stratum,
+	};
+}
 
 function tmpDir(): string {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "semblr-build-golden-pool-test-"));
@@ -1443,6 +1455,36 @@ describe("build-golden-pool script", () => {
 		expect(pool.queries.filter((entry) => entry.stratum === "hybrid-lexical").map((entry) => entry.query)).toEqual([
 			files.controlQuery,
 		]);
+	});
+
+	// claim: golden-165-SC-7/7/stratum-directed-selection/extend-bounded-first
+	// claim text: freed selection capacity extends bounded strata toward their
+	//   band maxima before the unbounded text-match stratum absorbs the remainder.
+	// scenario: R2.F2 — freed selection capacity extends the bounded strata
+	// (hybrid-lexical, tool, similarity) toward their band maxima before the
+	// unbounded text-match stratum takes the remainder.
+	describe("selectGoldenQueries extend order (R2.F2)", () => {
+		it("extends bounded strata before the text-match remainder", () => {
+			// Review probe fixture (R2.F2): pools similarity=500, hybrid-lexical=30,
+			// tool=20, text-match=400 with count=300. Min-fill sums 120 (hybrid 25,
+			// tool 15, text-match 0, similarity 80); similarity extends +40 to its
+			// band max (120); text-match takes the remaining 130.
+			const candidates: GoldenQueryCandidate[] = [
+				...Array.from({ length: 500 }, (_, i) => candidate(`sim-${i}`, "similarity")),
+				...Array.from({ length: 30 }, (_, i) => candidate(`hyb-${i}`, "hybrid-lexical")),
+				...Array.from({ length: 20 }, (_, i) => candidate(`tool-${i}`, "tool")),
+				...Array.from({ length: 400 }, (_, i) => candidate(`text-${i}`, "text-match")),
+			];
+			const chosen = selectGoldenQueries(candidates, { seed: 1, count: 300 });
+			const byStratum = new Map<string, number>();
+			for (const c of chosen)
+				byStratum.set(c.stratum ?? "similarity", (byStratum.get(c.stratum ?? "similarity") ?? 0) + 1);
+			expect(byStratum.get("hybrid-lexical")).toBe(30);
+			expect(byStratum.get("tool")).toBe(20);
+			expect(byStratum.get("similarity")).toBe(120);
+			expect(byStratum.get("text-match")).toBe(130);
+			expect(chosen).toHaveLength(300);
+		});
 	});
 
 	// claim: golden-165-SC-8/8/honest-stratum-shortfall

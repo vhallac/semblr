@@ -152,12 +152,17 @@ export function selectGoldenQueries(
 	});
 	const count = Math.min(opts.count, eligible.length);
 	// R1.F5: stratum-directed selection — fill each stratum up to its SC-7 band
-	// (min first, then extend toward max), difficulty mix as within-stratum
-	// tiebreak. Strata that cannot fill their minimum ship smaller (never
-	// padded); capacity freed by a shortfall flows to the next stratum, so a
-	// large --count still fills the bands. The chosen set is capped at --count;
-	// when the bands sum above it, the largest stratum (similarity) yields.
+	// minimum first, then extend the bounded strata toward their maxima before
+	// the unbounded text-match stratum absorbs the remainder (R2.F2), difficulty
+	// mix as within-stratum tiebreak. Strata that cannot fill their minimum ship
+	// smaller (never padded); capacity freed by a shortfall flows to the next
+	// stratum, so a large --count still fills the bands. The chosen set is
+	// capped at --count; when the bands sum above it, the largest stratum
+	// (similarity) yields.
 	const stratumOrder: QueryStratum[] = ["hybrid-lexical", "tool", "text-match", "similarity"];
+	// Extend pass (R2.F2): bounded strata reach their band maxima before the
+	// unbounded text-match stratum takes the remainder.
+	const extendOrder: QueryStratum[] = ["hybrid-lexical", "tool", "similarity", "text-match"];
 	const byStratum = new Map<QueryStratum, GoldenQueryCandidate[]>();
 	for (const stratum of stratumOrder) byStratum.set(stratum, []);
 	for (const candidate of eligible) {
@@ -173,8 +178,9 @@ export function selectGoldenQueries(
 		chosen.push(...pool.slice(0, fill));
 		remaining -= fill;
 	}
-	// Extend each stratum toward its band max with what remains.
-	for (const stratum of stratumOrder) {
+	// Extend each stratum toward its band max with what remains (R2.F2: bounded
+	// strata first, text-match last).
+	for (const stratum of extendOrder) {
 		if (remaining <= 0) break;
 		const pool = byStratum.get(stratum)!;
 		const target = STRATUM_TARGETS[stratum];
