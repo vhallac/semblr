@@ -15,8 +15,10 @@ import {
 	type GoldenQueryCandidate,
 	poolCandidates,
 	type QueryStratum,
+	reportSelectedStrata,
 	reportStrata,
 	type StratumReport,
+	type StratumSelectionReport,
 	selectGoldenQueries,
 	type WeakBaselineEntry,
 } from "../lib/eval-golden.ts";
@@ -116,7 +118,23 @@ export function renderStratumSummary(strata: readonly StratumReport[]): string {
 	return rows.join("\n");
 }
 
-function renderWorksheet(pool: GoldenPoolFile, strata: readonly StratumReport[]): string {
+/**
+ * R1.F5: render the selected-strata summary — target bands against the counts
+ * the delivered worksheet actually composes, with honest shortfall flags.
+ */
+export function renderSelectedStratumSummary(reports: readonly StratumSelectionReport[]): string {
+	const rows = reports.map((entry) => {
+		const band = `${formatRange(entry.target)} target, ${entry.selected} selected`;
+		return entry.shortfall ? `${entry.stratum}: ${band} (shortfall — not padded)` : `${entry.stratum}: ${band}`;
+	});
+	return rows.join("\n");
+}
+
+function renderWorksheet(
+	pool: GoldenPoolFile,
+	strata: readonly StratumReport[],
+	selectedStrata?: readonly StratumSelectionReport[],
+): string {
 	const sections = pool.queries.map((query, index) => {
 		const candidates = query.candidates
 			.map((candidate) => `- [ ] ${candidate.file}\n      excerpt: ${candidate.excerpt}`)
@@ -127,7 +145,10 @@ function renderWorksheet(pool: GoldenPoolFile, strata: readonly StratumReport[])
 		return `## ${index + 1}. ${query.query}\n\nPrompt:\n\n> ${query.prompt.replace(/\n/g, "\n> ")}\n\nDifficulty: ${query.difficulty}\n\nStratum: ${query.stratum ?? "similarity"}\n\n${modeInfo}Mark all true labels from the pool below by changing [ ] to [x]. Mark one selected round as (primary) on its checkbox line, for example: - [x] candidate.json (primary)\n\n${candidates}`;
 	});
 
-	return `# Golden worksheet\n\nSource pool: ${pool.source_pool}\nCorpus: ${pool.corpus}\n\nStratum summary:\n\n${renderStratumSummary(strata)}\n\n${sections.join("\n\n")}${sections.length ? "\n" : ""}`;
+	const selectedSection = selectedStrata
+		? `\n\nSelected strata summary:\n\n${renderSelectedStratumSummary(selectedStrata)}`
+		: "";
+	return `# Golden worksheet\n\nSource pool: ${pool.source_pool}\nCorpus: ${pool.corpus}\n\nStratum summary:\n\n${renderStratumSummary(strata)}${selectedSection}\n\n${sections.join("\n\n")}${sections.length ? "\n" : ""}`;
 }
 
 export interface GoldenPoolCandidate {
@@ -153,6 +174,8 @@ export interface GoldenPoolFile {
 	source_pool: string;
 	/** Issue #165 SC-8: per-stratum target bands, actual counts and shortfalls. */
 	strata?: StratumReport[];
+	/** R1.F5: per-stratum target bands against the selected (delivered) counts. */
+	selected_strata?: StratumSelectionReport[];
 	queries: GoldenPoolQuery[];
 }
 
@@ -300,12 +323,16 @@ export async function runBuildGoldenPool(options: RunBuildGoldenPoolOptions = {}
 	// and shortfall over the whole replayable universe — honest strata ship
 	// smaller than their target rather than padded.
 	const strata = reportStrata(universe);
+	// R1.F5: the honest report of what the delivered worksheet composes —
+	// selected counts per stratum against the SC-7 target bands.
+	const selectedStrata = reportSelectedStrata(chosen);
 	const pool: GoldenPoolFile = {
 		kind: "golden-pool",
 		version: 1,
 		corpus: path.basename(resolvedCorpusDir),
 		source_pool: resolvedOutFile,
 		strata,
+		selected_strata: selectedStrata,
 		queries: chosen.map((candidate, indexOffset) => {
 			const query = universeByQuery.get(candidate.query);
 			if (!query) throw new Error(`Selected golden query missing from replayable universe: ${candidate.query}`);
@@ -329,11 +356,17 @@ export async function runBuildGoldenPool(options: RunBuildGoldenPoolOptions = {}
 	fsImpl.mkdirSync(path.dirname(resolvedOutFile), { recursive: true });
 	fsImpl.writeFileSync(resolvedOutFile, `${JSON.stringify(pool, null, 2)}\n`);
 	fsImpl.mkdirSync(path.dirname(resolvedWorksheetFile), { recursive: true });
-	fsImpl.writeFileSync(resolvedWorksheetFile, renderWorksheet(pool, strata));
+	fsImpl.writeFileSync(resolvedWorksheetFile, renderWorksheet(pool, strata, selectedStrata));
 	for (const entry of strata) {
 		const band = `${entry.target.min}–${entry.target.max}`;
 		out.log(
 			`Stratum ${entry.stratum}: target ${band}, actual ${entry.actual}${entry.shortfall ? " (shortfall — not padded)" : ""}`,
+		);
+	}
+	for (const entry of selectedStrata) {
+		const band = `${entry.target.min}–${entry.target.max}`;
+		out.log(
+			`Selected ${entry.stratum}: target ${band}, selected ${entry.selected}${entry.shortfall ? " (shortfall — not padded)" : ""}`,
 		);
 	}
 	out.log(`Golden pool written to ${resolvedOutFile}`);

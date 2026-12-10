@@ -153,15 +153,72 @@ export function selectGoldenQueries(
 		return diff !== 0 ? diff : a.query.localeCompare(b.query);
 	});
 	const count = Math.min(opts.count, eligible.length);
-	const hardTarget = Math.round(count * 0.7);
-	const hardPool = eligible.filter((candidate) => candidate.difficulty !== "control");
-	const controlPool = eligible.filter((candidate) => candidate.difficulty === "control");
-	const chosen = [
-		...hardPool.slice(0, Math.min(hardTarget, hardPool.length)),
-		...controlPool.slice(0, Math.min(count - Math.min(hardTarget, hardPool.length), controlPool.length)),
-	];
-	const remainder = eligible.filter((candidate) => !chosen.includes(candidate)).slice(0, count - chosen.length);
-	return shuffleSeeded([...chosen, ...remainder], opts.seed + 1);
+	// R1.F5: stratum-directed selection — fill each stratum up to its SC-7 band
+	// (min first, then extend toward max), difficulty mix as within-stratum
+	// tiebreak. Strata that cannot fill their minimum ship smaller (never
+	// padded); capacity freed by a shortfall flows to the next stratum, so a
+	// large --count still fills the bands. The chosen set is capped at --count;
+	// when the bands sum above it, the largest stratum (similarity) yields.
+	const stratumOrder: QueryStratum[] = ["hybrid-lexical", "tool", "text-match", "similarity"];
+	const byStratum = new Map<QueryStratum, GoldenQueryCandidate[]>();
+	for (const stratum of stratumOrder) byStratum.set(stratum, []);
+	for (const candidate of eligible) {
+		byStratum.get(candidate.stratum ?? "similarity")!.push(candidate);
+	}
+	const chosen: GoldenQueryCandidate[] = [];
+	let remaining = count;
+	for (const stratum of stratumOrder) {
+		if (remaining <= 0) break;
+		const pool = byStratum.get(stratum)!;
+		const target = STRATUM_TARGETS[stratum];
+		const fill = Math.min(remaining, pool.length, target.min);
+		chosen.push(...pool.slice(0, fill));
+		remaining -= fill;
+	}
+	// Extend each stratum toward its band max with what remains.
+	for (const stratum of stratumOrder) {
+		if (remaining <= 0) break;
+		const pool = byStratum.get(stratum)!;
+		const target = STRATUM_TARGETS[stratum];
+		const already = chosen.filter((candidate) => (candidate.stratum ?? "similarity") === stratum).length;
+		const extend = Math.min(remaining, pool.length - already, target.max - already);
+		if (extend > 0) chosen.push(...pool.slice(already, already + extend));
+		remaining -= extend;
+	}
+	// Overflow: the largest stratum yields when the bands sum above --count.
+	if (remaining > 0) {
+		const chosenSet = new Set(chosen);
+		const overflow = eligible.filter((candidate) => !chosenSet.has(candidate));
+		chosen.push(...overflow.slice(0, remaining));
+	}
+	return shuffleSeeded(chosen, opts.seed + 1);
+}
+
+/**
+ * R1.F5: per-stratum selected counts against the SC-7 target bands — the
+ * honest report of what the delivered worksheet actually composes. A stratum
+ * below its band minimum is flagged (never padded).
+ */
+export interface StratumSelectionReport {
+	stratum: QueryStratum;
+	target: { min: number; max: number };
+	selected: number;
+	/** True when selected < target.min: the stratum ships smaller, never padded. */
+	shortfall: boolean;
+}
+
+export function reportSelectedStrata(
+	chosen: readonly GoldenQueryCandidate[],
+): StratumSelectionReport[] {
+	return (Object.keys(STRATUM_TARGETS) as QueryStratum[]).map((stratum) => {
+		const selected = chosen.filter((candidate) => (candidate.stratum ?? "similarity") === stratum).length;
+		return {
+			stratum,
+			target: STRATUM_TARGETS[stratum],
+			selected,
+			shortfall: selected < STRATUM_TARGETS[stratum].min,
+		};
+	});
 }
 
 export function splitToken(raw: string): string[] {
@@ -400,6 +457,12 @@ export function collectReplayableGoldenUniverse(
 				findRareLexicalAnchor(candidate.prompt, earlierTexts, anchorOptions?.corpusFreqs ?? new Map())
 			) {
 				candidate.stratum = "hybrid-lexical";
+			} else {
+				// R1.F5: text-match carries no corpus-side tag — every candidate
+				// that is not tool or hybrid-lexical is tagged text-match so the
+				// stratum is never silently empty (the remainder band ships all
+				// eligible queries, no padding).
+				candidate.stratum = "text-match";
 			}
 		}
 		ranked.push(candidate);

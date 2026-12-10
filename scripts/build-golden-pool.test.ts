@@ -1039,6 +1039,126 @@ describe("build-golden-pool script", () => {
 		expect(findRareLexicalAnchor(hybridQuery.userPrompt, earlierTexts, freqCounts)).not.toBeNull();
 	});
 
+	// claim: golden-165-SC-7/7/stratum-directed-selection
+	// claim text: pool selection is stratum-directed — each stratum fills up to its SC-7 band, text-match candidates are tagged, and the selected counts are reported against the bands
+	// scenario: SC-7 stratum-directed selection end-to-end — the default build composes the worksheet per stratum and reports selected vs target
+	it("composes the worksheet per stratum and reports selected vs target (R1.F5)", async () => {
+		const root = tmpDir();
+		const corpusDir = path.join(root, "snapshot-f5");
+		const roundsDir = path.join(corpusDir, "rounds");
+		const baselineFile = path.join(root, "baseline-weak.json");
+		const outFile = path.join(root, "docs", "eval", "golden-pool.local.json");
+		const worksheetFile = path.join(root, "docs", "eval", "golden-worksheet.local.md");
+		fs.mkdirSync(roundsDir, { recursive: true });
+
+		const filler =
+			" with enough words to stay replayable through the corpus word floor and produce a stable pool build";
+		// Three plain similarity queries (no anchors, no tool calls) — the
+		// text-match remainder.
+		const similarityPrompts = [
+			`aaa plain similarity query one about retrieval behaviour${filler}`,
+			`bbb plain similarity query two about retrieval behaviour${filler}`,
+			`ccc plain similarity query three about retrieval behaviour${filler}`,
+		];
+		// One hybrid-lexical query: weak cosine + rare anchor in an earlier round.
+		const hybridQuery = {
+			userPrompt: `ddd please investigate the "Quux" component after the deploy${filler}`,
+			responseSequence: "hybrid query response",
+			turnIndex: 3,
+			userTimestamp: 30,
+			promptEmbedding: [0, 0, 0, 1],
+		} satisfies RoundData;
+		// Earlier anchor carrier for the hybrid query.
+		const anchorCarrier = {
+			userPrompt: `the "Quux" configuration was discussed here earlier${filler}`,
+			responseSequence: "anchor carrier response",
+			turnIndex: 0,
+			userTimestamp: 10,
+			promptEmbedding: [1, 0, 0, 0],
+		} satisfies RoundData;
+
+		const files: Record<string, string> = {};
+		const rounds = new Map<string, RoundData>();
+		for (const [name, round] of [
+			["anchorCarrier", anchorCarrier],
+			["hybridQuery", hybridQuery],
+		] as const) {
+			const file = createRoundFilePath(round.userPrompt, round.responseSequence);
+			files[name] = file;
+			rounds.set(file, round);
+			fs.writeFileSync(path.join(roundsDir, file), JSON.stringify(round, null, 2));
+		}
+		// The three similarity queries as plain rounds (no anchors).
+		const similarityFiles = similarityPrompts.map((prompt, index) => {
+			const round = {
+				userPrompt: prompt,
+				responseSequence: `similarity response ${index}`,
+				turnIndex: 10 + index,
+				userTimestamp: 40 + index,
+				promptEmbedding: [1, 1, 0, 0],
+			} satisfies RoundData;
+			const file = createRoundFilePath(round.userPrompt, round.responseSequence);
+			files[`similarity${index}`] = file;
+			rounds.set(file, round);
+			fs.writeFileSync(path.join(roundsDir, file), JSON.stringify(round, null, 2));
+			return file;
+		});
+		fs.writeFileSync(
+			path.join(roundsDir, "index.snapshot"),
+			[...rounds.entries()].map(([file, round]) => encodeVectorRow(round.promptEmbedding!, `${file}:prompt`)).join("\n") + "\n",
+		);
+
+		fs.writeFileSync(
+			baselineFile,
+			JSON.stringify({
+				per_query: [
+					...similarityFiles.map((file) => ({ query: file, labels: [], top5: [], first_hit_rank: null })),
+					{ query: files.hybridQuery, labels: [files.anchorCarrier], top5: [], first_hit_rank: null },
+				],
+			}),
+		);
+
+		await expect(
+			runBuildGoldenPool({
+				args: [
+					"--corpus",
+					corpusDir,
+					"--baseline",
+					baselineFile,
+					"--out",
+					outFile,
+					"--worksheet",
+					worksheetFile,
+					"--count",
+					"10",
+			],
+			stdout: { log: () => {} },
+		}),
+		).resolves.toBe(0);
+
+		const pool = JSON.parse(fs.readFileSync(outFile, "utf-8")) as {
+			queries: Array<{ query: string; stratum?: string }>;
+			selected_strata?: Array<{ stratum: string; selected: number; shortfall: boolean }>;
+		};
+		// Text-match stratum is non-empty when candidates exist: the three plain
+		// similarity queries are tagged text-match, not left untagged.
+		const textMatch = pool.queries.filter((entry) => entry.stratum === "text-match");
+		expect(textMatch).toHaveLength(3);
+		// The hybrid query earns hybrid-lexical.
+		expect(pool.queries.filter((entry) => entry.stratum === "hybrid-lexical")).toHaveLength(1);
+		// selected_strata reports selected vs target with honest shortfall flags.
+		expect(pool.selected_strata).toBeDefined();
+		const byStratum = new Map(pool.selected_strata!.map((entry) => [entry.stratum, entry]));
+		expect(byStratum.get("text-match")!.selected).toBe(3);
+		expect(byStratum.get("hybrid-lexical")!.selected).toBe(1);
+		expect(byStratum.get("hybrid-lexical")!.shortfall).toBe(true); // 1 < band min 25
+		expect(byStratum.get("tool")!.selected).toBe(0);
+		// The worksheet carries the selected-strata summary.
+		const worksheet = fs.readFileSync(worksheetFile, "utf-8");
+		expect(worksheet).toContain("Selected strata summary:");
+		expect(worksheet).toMatch(/hybrid-lexical: 25–40 target, 1 selected \(shortfall — not padded\)/);
+	});
+
 	// R1.F3: the anchor presence check is per query — rounds strictly earlier
 	// than the candidate only. A global search set would admit anchors sitting
 	// in later rounds (unreachable under strict-earlier retrieval) or reject
@@ -1052,7 +1172,7 @@ describe("build-golden-pool script", () => {
 		const worksheetFile = path.join(root, "docs", "eval", "golden-worksheet.local.md");
 		fs.mkdirSync(roundsDir, { recursive: true });
 
-	// Disjoint round vocabularies keep the BM25-derived corpusFreqs rare: the
+		// Disjoint round vocabularies keep the BM25-derived corpusFreqs rare: the
 		// anchor token "Ztar" occurs in exactly 2 documents (the baseline query
 		// round and the control query), at or below the rarity cap
 		// (RARE_ANCHOR_MAX_DOC_FREQ = 3). The later carrier and the

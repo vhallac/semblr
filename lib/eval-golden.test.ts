@@ -3,12 +3,26 @@
 // scenario: SC-7 anchor kinds — the presence check must match every anchor kind issue #165 names (path, error string, quoted identifier, hostname), not only single all-lowercase words
 import { describe, expect, it } from "vitest";
 import {
+	type GoldenQueryCandidate,
 	type LexicalAnchorKind,
 	RARE_ANCHOR_MAX_DOC_FREQ,
+	STRATUM_TARGETS,
 	findLexicalAnchors,
 	findRareLexicalAnchor,
+	reportSelectedStrata,
+	selectGoldenQueries,
 	tokenize,
 } from "./eval-golden.ts";
+
+function candidate(query: string, stratum?: GoldenQueryCandidate["stratum"]): GoldenQueryCandidate {
+	return {
+		query,
+		prompt: `prompt ${query}`,
+		difficulty: "hard",
+		semblrActive: true,
+		stratum,
+	};
+}
 
 // Corpus frequencies are built from BM25 term keys (see build-golden-pool's
 // corpusFreqs); an empty map exercises the no-artifact contract, so the
@@ -131,5 +145,72 @@ describe("findRareLexicalAnchor — anchor-kind presence (SC-7)", () => {
 		const earlier = new Map([["r1.json", "we pointed the client at db.example.com for the test run"]]);
 		const freqs = new Map([["db", RARE_ANCHOR_MAX_DOC_FREQ + 1]]);
 		expect(findRareLexicalAnchor(prompt, earlier, freqs)).toBeNull();
+	});
+});
+
+// claim: golden-165-SC-7/7/stratum-directed-selection
+// claim text: pool selection is stratum-directed — each stratum fills up to its SC-7 band, text-match candidates are tagged, and the selected counts are reported against the bands
+// scenario: SC-7 stratum-directed selection — composition follows the bands, not just difficulty
+describe("selectGoldenQueries — stratum-directed selection (R1.F5)", () => {
+	it("fills strata up to their band minimums before extending", () => {
+		// claim: golden-165-SC-7/7/stratum-directed-selection/fill-min-first
+		const candidates: GoldenQueryCandidate[] = [
+			...Array.from({ length: 30 }, (_, i) => candidate(`sim-${i}`, "similarity")),
+			...Array.from({ length: 5 }, (_, i) => candidate(`hyb-${i}`, "hybrid-lexical")),
+			...Array.from({ length: 3 }, (_, i) => candidate(`tool-${i}`, "tool")),
+			...Array.from({ length: 4 }, (_, i) => candidate(`text-${i}`, "text-match")),
+		];
+		const chosen = selectGoldenQueries(candidates, { seed: 1, count: 50 });
+		const byStratum = new Map<string, number>();
+		for (const c of chosen) byStratum.set(c.stratum ?? "similarity", (byStratum.get(c.stratum ?? "similarity") ?? 0) + 1);
+		// Minimums first: hybrid 5 (band min 25, only 5 eligible), tool 3 (min 15), text-match 4 (min 0).
+		expect(byStratum.get("hybrid-lexical")).toBe(5);
+		expect(byStratum.get("tool")).toBe(3);
+		expect(byStratum.get("text-match")).toBe(4);
+		// Similarity extends toward its band max (120) with the freed capacity;
+		// text-match is unbounded (no max to extend toward), so the freed 38 is
+		// not absorbed by it.
+		expect(byStratum.get("similarity")).toBe(30);
+		expect(chosen).toHaveLength(42);
+	});
+
+	it("does not pad a stratum below its minimum", () => {
+		// claim: golden-165-SC-7/7/stratum-directed-selection/no-padding
+		const candidates: GoldenQueryCandidate[] = [
+			...Array.from({ length: 40 }, (_, i) => candidate(`sim-${i}`, "similarity")),
+			...Array.from({ length: 2 }, (_, i) => candidate(`hyb-${i}`, "hybrid-lexical")),
+		];
+		const chosen = selectGoldenQueries(candidates, { seed: 1, count: 60 });
+		const hyb = chosen.filter((c) => c.stratum === "hybrid-lexical");
+		expect(hyb).toHaveLength(2); // ships 2, never padded to 25
+		const reports = reportSelectedStrata(chosen);
+		const hybReport = reports.find((r) => r.stratum === "hybrid-lexical")!;
+		expect(hybReport.selected).toBe(2);
+		expect(hybReport.shortfall).toBe(true);
+	});
+
+	it("caps the chosen set at --count and lets similarity yield on overflow", () => {
+		// claim: golden-165-SC-7/7/stratum-directed-selection/count-cap
+		const candidates: GoldenQueryCandidate[] = [
+			...Array.from({ length: 200 }, (_, i) => candidate(`sim-${i}`, "similarity")),
+			...Array.from({ length: 30 }, (_, i) => candidate(`hyb-${i}`, "hybrid-lexical")),
+		];
+		const chosen = selectGoldenQueries(candidates, { seed: 1, count: 10 });
+		expect(chosen).toHaveLength(10);
+	});
+
+	it("tags every non-tool non-hybrid candidate as text-match in the universe (tagging lives in collectReplayableGoldenUniverse)", () => {
+		// claim: golden-165-SC-7/7/stratum-directed-selection/text-match-tag
+		// The tagging contract is verified end-to-end in build-golden-pool.test.ts;
+		// here we pin the selection-side default: untagged candidates fall into
+		// the similarity stratum bucket.
+		const candidates = [candidate("a"), candidate("b", "text-match")];
+		const chosen = selectGoldenQueries(candidates, { seed: 1, count: 10 });
+		expect(chosen).toHaveLength(2);
+		const reports = reportSelectedStrata(chosen);
+		const sim = reports.find((r) => r.stratum === "similarity")!;
+		const text = reports.find((r) => r.stratum === "text-match")!;
+		expect(sim.selected).toBe(1);
+		expect(text.selected).toBe(1);
 	});
 });
