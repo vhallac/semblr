@@ -116,9 +116,12 @@ export function findLexicalAnchors(prompt: string): Array<{ kind: LexicalAnchorK
 	const anchors: Array<{ kind: LexicalAnchorKind; token: string }> = [];
 	const filePathMatch = prompt.match(/(?:^|\s)([./~]?[-\w]+\/[-\w./]+|[-\w]+\.[A-Za-z0-9]{1,10})(?:\s|$)/);
 	if (filePathMatch) anchors.push({ kind: "file-path", token: filePathMatch[1].replace(/^[./~]+/, "") });
-	if (/\b(?:error|exception|traceback|failed|failure|crash|panic|timeout)\b/i.test(prompt)) {
-		anchors.push({ kind: "error-string", token: "error" });
-	}
+	// R1.F2: the anchor carries the actual trigger word, not a synthetic 'error'
+	// token — the presence check looks for the word that actually fired.
+	const errorTriggerMatch = prompt.match(
+		/\b(error|exception|traceback|failed|failure|crash|panic|timeout)\b/i,
+	);
+	if (errorTriggerMatch) anchors.push({ kind: "error-string", token: errorTriggerMatch[1] });
 	const quotedMatch = prompt.match(QUOTED_IDENTIFIER_PATTERN);
 	if (quotedMatch) {
 		anchors.push({ kind: "quoted-identifier", token: quotedMatch[0].slice(1, -1).split(/[./]/)[0] });
@@ -279,6 +282,11 @@ export function poolCandidates(query: PoolQuery, opts: PoolOptions): string[] {
  * earlier-round texts (chronological order, query round excluded) as
  * `earlierTexts`; with no lexical artifact the presence check is skipped
  * (absence of evidence is not a veto), the rarity check still applies.
+ *
+ * R1.F2: presence matches normalized token runs — every token of the anchor
+ * must occur in the earlier text. A raw Set membership test can never match
+ * anchors containing '/', '.' or '-' (tokenize splits on them), nor
+ * mixed-case identifiers (camelCase-split text never yields the merged word).
  */
 export function findRareLexicalAnchor(
 	prompt: string,
@@ -286,12 +294,23 @@ export function findRareLexicalAnchor(
 	corpusFreqs: ReadonlyMap<string, number>,
 ): { kind: LexicalAnchorKind; token: string; round: string } | null {
 	for (const anchor of findLexicalAnchors(prompt)) {
-		const token = anchor.token.toLowerCase();
-		const freq = corpusFreqs.get(token);
-		if (freq !== undefined && freq > RARE_ANCHOR_MAX_DOC_FREQ) continue;
+		const anchorTerms = tokenize(anchor.token);
+		if (anchorTerms.length === 0) continue;
+		// Rarity cap over the normalized anchor terms — corpus term frequencies
+		// are BM25 term keys, which are likewise normalized tokens.
+		let rare = true;
+		for (const term of anchorTerms) {
+			const freq = corpusFreqs.get(term);
+			if (freq !== undefined && freq > RARE_ANCHOR_MAX_DOC_FREQ) {
+				rare = false;
+				break;
+			}
+		}
+		if (!rare) continue;
 		if (corpusFreqs.size === 0) return { ...anchor, round: "" };
 		for (const [round, text] of earlierTexts) {
-			if (new Set(tokenize(text)).has(token)) return { ...anchor, round };
+			const textTerms = new Set(tokenize(text));
+			if (anchorTerms.every((term) => textTerms.has(term))) return { ...anchor, round };
 		}
 	}
 	return null;
