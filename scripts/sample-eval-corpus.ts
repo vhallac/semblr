@@ -462,18 +462,26 @@ export function exportSampledSnapshot(
 	const shards = discoverIndexShards(roundsDir, fsImpl);
 	const filteredVectorRows: string[] = [];
 	for (const shardPath of shards) {
-		const lines = fsImpl.existsSync(shardPath)
-			? fsImpl
-					.readFileSync(shardPath, "utf-8")
-					.split("\n")
-					.filter((line) => line.trim().length > 0)
-			: [];
-		for (const line of lines) {
-			const firstComma = line.indexOf(",");
-			if (firstComma === -1) continue;
-			const roundFile = path.basename(indexRoundFileFromPath(line.slice(firstComma + 1).split(",")[0] ?? ""));
-			if (!selectedFiles.has(roundFile)) continue;
-			filteredVectorRows.push(line);
+		if (!fsImpl.existsSync(shardPath)) continue;
+		// Read as Buffer to avoid Node's ~512MB string limit on readFileSync
+		// with encoding. Process line by line: each line is small.
+		const buf = fsImpl.readFileSync(shardPath);
+		let start = 0;
+		const NL = "\n".charCodeAt(0);
+		while (start < buf.length) {
+			const end = buf.indexOf(NL, start);
+			const line = (end === -1 ? buf.subarray(start) : buf.subarray(start, end)).toString("utf-8");
+			if (line.trim().length > 0) {
+				const firstComma = line.indexOf(",");
+				if (firstComma !== -1) {
+					const roundFile = path.basename(indexRoundFileFromPath(line.slice(firstComma + 1).split(",")[0] ?? ""));
+					if (selectedFiles.has(roundFile)) {
+						filteredVectorRows.push(line);
+					}
+				}
+			}
+			if (end === -1) break;
+			start = end + 1;
 		}
 	}
 	const vectorRowCount = filteredVectorRows.length;

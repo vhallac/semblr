@@ -132,7 +132,7 @@ build-baseline-weak corpus out="docs/eval/baseline-weak.local.json":
 # Usage: just build-golden-pool /path/to/unpacked-snapshot
 #        just build-golden-pool /path/to/unpacked-snapshot /tmp/golden-pool.local.json
 build-golden-pool corpus out="docs/eval/golden-pool.local.json" worksheet="docs/eval/golden-worksheet.local.md":
-    npx tsx scripts/build-golden-pool.ts --corpus {{corpus}} --sessions {{corpus}}/sessions --out {{out}} --worksheet {{worksheet}}
+    npx tsx scripts/build-golden-pool.ts --corpus {{corpus}} --sessions {{corpus}}/sessions --out {{out}} --worksheet {{worksheet}} --count 300
 
 # Ingest maintainer worksheet selections into the local golden labels artifact (frozen tier default)
 # Usage: just ingest-golden-labels
