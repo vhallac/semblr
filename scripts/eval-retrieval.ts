@@ -74,6 +74,11 @@ export interface EvalRetrievalPerQuery {
 	labels: string[];
 	top5: Array<{ file: string; score: number }>;
 	first_hit_rank: number | null;
+	/**
+	 * Retrieval mode this query was evaluated under (fix/strata-tags Unit 1).
+	 * Consumers (build-golden-pool) read it to tag the golden tool stratum.
+	 */
+	mode: GoldenRetrievalMode;
 }
 
 export interface EvalRetrievalModeResult {
@@ -312,6 +317,7 @@ export function evaluateRetrieval(options: {
 			labels,
 			top5: rankedScores.map((entry) => ({ file: entry.fileName, score: entry.bestScore })),
 			first_hit_rank: metrics.firstHitRank,
+			mode,
 		});
 		perQueryByMode.set(mode, perQuery);
 	}
@@ -359,6 +365,14 @@ export function evaluateRetrieval(options: {
 		};
 	};
 	const similarity = aggregateMode("similarity");
+	// fix/strata-tags Unit 1: emit the retrieval mode on every weak-baseline
+	// per_query entry too, so build-golden-pool can tag the golden tool stratum
+	// from the mode the query was hit under. Weak runs replay similarity only,
+	// so every entry carries "similarity".
+	const weakPerQuery: EvalRetrievalPerQuery[] = similarity.per_query.map((entry) => ({
+		...entry,
+		mode: "similarity",
+	}));
 	const modes = options.goldenLabels
 		? ([
 				...new Set(activeRoundEntries.map(([roundFile]) => goldenByQuery.get(roundFile)?.mode ?? "similarity")),
@@ -376,7 +390,7 @@ export function evaluateRetrieval(options: {
 		recall_at_5: similarity.recall_at_5,
 		mrr: similarity.mrr,
 		noise_rate: noiseRate(loadStatsFile(options.statsPath)),
-		per_query: similarity.per_query,
+		per_query: weakPerQuery,
 		...(options.goldenLabels
 			? { by_mode: Object.fromEntries(modes.map((mode) => [mode, aggregateMode(mode)])) }
 			: {}),

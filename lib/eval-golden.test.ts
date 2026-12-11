@@ -3,6 +3,7 @@
 // scenario: SC-7 anchor kinds — the presence check must match every anchor kind issue #165 names (path, error string, quoted identifier, hostname), not only single all-lowercase words
 import { describe, expect, it } from "vitest";
 import {
+	collectReplayableGoldenUniverse,
 	findLexicalAnchors,
 	findRareLexicalAnchor,
 	type GoldenQueryCandidate,
@@ -12,7 +13,9 @@ import {
 	STRATUM_TARGETS,
 	selectGoldenQueries,
 	tokenize,
+	type WeakBaselineEntry,
 } from "./eval-golden.ts";
+import type { RoundData } from "./round-data.ts";
 
 function candidate(query: string, stratum?: GoldenQueryCandidate["stratum"]): GoldenQueryCandidate {
 	return {
@@ -60,6 +63,235 @@ function expectKind(
 	expect(found?.kind).toBe(kind);
 	expect(found?.round).toBe(round);
 }
+
+describe("collectReplayableGoldenUniverse — tool stratum earns its tag from the retrieval mode (fix/strata-tags Unit 1)", () => {
+	const filler = " with enough words to stay replayable through the corpus word floor and produce a stable pool build";
+
+	function corpusRound(prompt: string, timestamp: number, embedding: number[]): RoundData {
+		return {
+			userPrompt: `${prompt}${filler}`,
+			responseSequence: "round response",
+			turnIndex: 0,
+			userTimestamp: timestamp,
+			promptEmbedding: embedding,
+		} satisfies RoundData;
+	}
+
+	function weakEntry(query: string, mode: string | undefined): WeakBaselineEntry {
+		return {
+			query,
+			labels: [],
+			top5: [],
+			first_hit_rank: 1,
+			...(mode === undefined ? {} : { mode }),
+		};
+	}
+
+	it("a tool-call round retrieved under similarity mode is NOT tagged tool", () => {
+		// Anchor: mere toolCallCount > 0 must never force the tool tag; the tag
+		// comes from the baseline retrieval mode.
+		const queryFile = "q-toolcall.json";
+		const rounds = new Map<string, RoundData>([
+			[
+				queryFile,
+				{
+					...corpusRound("a query with tool calls retrieved under similarity mode", 20, [0, 1, 0, 0]),
+					toolCallCount: 1,
+					toolCallNames: ["get_round_details"],
+					toolCalls: [
+						{
+							index: 0,
+							name: "get_round_details",
+							arguments: JSON.stringify({ round: "r1.json" }),
+							result_summary: "",
+						},
+					],
+				} satisfies RoundData,
+			],
+		]);
+		const candidates = collectReplayableGoldenUniverse(rounds, new Map(), [weakEntry(queryFile, "similarity")]);
+		const tagged = candidates.find((candidate) => candidate.query === queryFile);
+		expect(tagged).toBeDefined();
+		expect(tagged?.stratum).not.toBe("tool");
+		// A recorded non-tool mode settles the question: the causal-tool
+		// fallback applies only when the baseline recorded no mode at all.
+		expect(tagged?.stratum).toBe("similarity");
+		// The tool signal is still carried on the candidate for downstream use.
+		expect(tagged?.toolCallCount).toBe(1);
+	});
+
+	it("a tool-mode baseline hit IS tagged tool", () => {
+		const queryFile = "q-toolmode.json";
+		const rounds = new Map<string, RoundData>([
+			[queryFile, corpusRound("a plain query the baseline hit under tool mode", 20, [0, 0, 1, 0])],
+		]);
+		const candidates = collectReplayableGoldenUniverse(rounds, new Map(), [weakEntry(queryFile, "tool")]);
+		const tagged = candidates.find((candidate) => candidate.query === queryFile);
+		expect(tagged?.stratum).toBe("tool");
+	});
+
+	it("absent baseline mode never earns the tool tag", () => {
+		// Committed weak baselines predate the mode field: absent mode means the
+		// baseline recorded no mode, not that the query was a tool hit — and a
+		// bare tool-call count with no tool-call detail carries no causal signal
+		// either, so the tag must not be earned.
+		const queryFile = "q-nomode.json";
+		const rounds = new Map<string, RoundData>([
+			[
+				queryFile,
+				{
+					...corpusRound("a query with tool calls and no recorded baseline mode", 20, [0, 1, 0, 0]),
+					toolCallCount: 1,
+				} satisfies RoundData,
+			],
+		]);
+		const candidates = collectReplayableGoldenUniverse(rounds, new Map(), [weakEntry(queryFile, undefined)]);
+		const tagged = candidates.find((candidate) => candidate.query === queryFile);
+		expect(tagged?.stratum).not.toBe("tool");
+		expect(tagged?.stratum).toBe("similarity");
+	});
+});
+
+// claim: fix-strata-tags/7/three-way-stratum-classification
+// claim text: similarity = no causal tool signal AND no rare lexical anchor; text-match is reserved for BM25-anchorable queries (anchor without the hybrid conditions); hybrid-lexical keeps weak cosine plus a rare earlier anchor
+// scenario: fix/strata-tags Unit 2 — the three-way classification table, one fixture per rule
+
+describe("collectReplayableGoldenUniverse — three-way stratum classification (fix/strata-tags Unit 2)", () => {
+	const filler = " with enough words to stay replayable through the corpus word floor and produce a stable pool build";
+
+	function corpusRound(prompt: string, timestamp: number, embedding: number[]): RoundData {
+		return {
+			userPrompt: `${prompt}${filler}`,
+			responseSequence: "round response",
+			turnIndex: 0,
+			userTimestamp: timestamp,
+			promptEmbedding: embedding,
+		} satisfies RoundData;
+	}
+
+	function weakEntry(query: string, mode: string | undefined, firstHitRank: number | null): WeakBaselineEntry {
+		return {
+			query,
+			labels: [],
+			top5: [],
+			first_hit_rank: firstHitRank,
+			...(mode === undefined ? {} : { mode }),
+		};
+	}
+
+	// Anchor round: carries the rare quoted identifier earlier than every
+	// candidate query.
+	const anchorFile = "q-anchor.json";
+	const anchorRound: RoundData = corpusRound('the "Zephyr" protocol was discussed here', 10, [1, 0, 0, 0]);
+
+	function run(
+		queryFile: string,
+		prompt: string,
+		firstHitRank: number | null,
+		mode: string | undefined,
+		toolCalls?: RoundData["toolCalls"],
+	): string | undefined {
+		const rounds = new Map<string, RoundData>([
+			[anchorFile, anchorRound],
+			[
+				queryFile,
+				{
+					...corpusRound(prompt, 20, [0, 1, 0, 0]),
+					...(toolCalls ? { toolCallCount: toolCalls.length, toolCalls } : {}),
+				} satisfies RoundData,
+			],
+		]);
+		const earlier = new Map([[anchorFile, `${anchorRound.userPrompt}\n${anchorRound.responseSequence}`]]);
+		const candidates = collectReplayableGoldenUniverse(
+			rounds,
+			new Map(),
+			[weakEntry(queryFile, mode, firstHitRank)],
+			{
+				earlierTextsByQuery: new Map([[queryFile, earlier]]),
+				corpusDocTerms: corpusDocTermsOver([`${anchorRound.userPrompt}\n${anchorRound.responseSequence}`]),
+			},
+		);
+		return candidates.find((candidate) => candidate.query === queryFile)?.stratum;
+	}
+
+	it("similarity: no tool signal and no lexical anchor at all", () => {
+		// claim: fix-strata-tags/7/three-way-stratum-classification/similarity
+		expect(run("q-plain.json", "what is the release pipeline status", null, "similarity")).toBe("similarity");
+		// No recorded mode and no tool calls: nothing earns any other stratum.
+		expect(run("q-plain2.json", "what is the release pipeline status", null, undefined)).toBe("similarity");
+	});
+
+	it("text-match: a rare anchor without the hybrid conditions", () => {
+		// claim: fix-strata-tags/7/three-way-stratum-classification/text-match
+		// Rare anchor present but strong cosine (first_hit_rank 1) — the
+		// hybrid weak-cosine gate refuses the stratum, the anchor still makes
+		// the query BM25-anchorable.
+		expect(run("q-strong.json", 'what does the "Zephyr" protocol do', 1, "similarity")).toBe("text-match");
+		// Anchor-carrying prompt whose anchor has no earlier occurrence — still
+		// BM25-anchorable (the lexical channel scores the prompt's tokens over
+		// the corpus, earlier-round occurrence is not required).
+		expect(run("q-unseen.json", 'what does the "Yarrow" directive control', null, "similarity")).toBe("text-match");
+		// An ordinary word is not a lexical anchor — no anchor, similarity.
+		expect(run("q-plainword.json", "what happened to the deployment", null, "similarity")).toBe("similarity");
+	});
+
+	it("hybrid-lexical: weak cosine plus a rare earlier anchor", () => {
+		// claim: fix-strata-tags/7/three-way-stratum-classification/hybrid-lexical
+		expect(run("q-hybrid.json", 'please check the "Zephyr" failure', null, "similarity")).toBe("hybrid-lexical");
+	});
+
+	it("tool: the causal-tool fallback fires only with no recorded mode", () => {
+		// claim: fix-strata-tags/7/three-way-stratum-classification/tool-fallback
+		// The causal check matches the prompt's RARE lexical anchors against the
+		// tool-call text — prompt content words never earn the tag on their own
+		// (they are near-universal in agent tool-call text).
+		const related: RoundData["toolCalls"] = [
+			{
+				index: 0,
+				name: "read",
+				arguments: JSON.stringify({ path: "lib/eval-golden.ts" }),
+				result_summary: "",
+			},
+		];
+		// No recorded baseline mode + a tool call referencing the prompt's
+		// anchor ⇒ tool.
+		expect(run("q-causal.json", "what changed in lib/eval-golden.ts", null, undefined, related)).toBe("tool");
+		// A call mentioning only prompt content words (no anchor) ⇒ not tool.
+		const contentOnly: RoundData["toolCalls"] = [
+			{
+				index: 0,
+				name: "search_interactions",
+				arguments: JSON.stringify({ query: "release pipeline" }),
+				result_summary: "",
+			},
+		];
+		expect(run("q-content.json", "what is the release pipeline status", null, undefined, contentOnly)).toBe(
+			"similarity",
+		);
+		// The anchor-carrying call under a recorded non-tool mode: the recorded
+		// mode governs — the causal fallback applies only with no recorded mode.
+		// The prompt is anchorable (its anchor has no earlier occurrence), so
+		// the lexical classification lands text-match.
+		expect(run("q-causal-mode.json", "what changed in lib/eval-golden.ts", null, "similarity", related)).toBe(
+			"text-match",
+		);
+		// No recorded mode + tool calls referencing no query anchor ⇒ not tool;
+		// the query falls through to the lexical classification (its anchor is
+		// absent from the earlier corpus, so it stays anchorable but not
+		// hybrid-eligible).
+		const unrelated: RoundData["toolCalls"] = [
+			{
+				index: 0,
+				name: "read",
+				arguments: JSON.stringify({ path: "lib/round-data.ts" }),
+				result_summary: "",
+			},
+		];
+		expect(run("q-unrelated.json", "what changed in lib/eval-golden.ts", null, undefined, unrelated)).toBe(
+			"text-match",
+		);
+	});
+});
 
 describe("findRareLexicalAnchor — anchor-kind presence (SC-7)", () => {
 	it("matches a file-path anchor via token runs when the path occurs in an earlier round", () => {

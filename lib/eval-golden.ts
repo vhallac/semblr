@@ -3,7 +3,7 @@ import { countWordsInMessageContent, shouldDropEmbedding } from "./context-messa
 import { filterCandidatesAsOf } from "./eval-metrics.ts";
 import { indexRoundFileFromPath } from "./index-io.ts";
 import type { IndexEntry } from "./index-storage.ts";
-import type { RoundData } from "./round-data.ts";
+import type { RoundData, ToolCallDetail } from "./round-data.ts";
 import { collectSearchRoundScores } from "./search-interactions.ts";
 
 export type GoldenDifficulty = "miss" | "hard" | "control";
@@ -13,6 +13,15 @@ export interface WeakBaselineEntry {
 	labels: string[];
 	top5: Array<{ file: string; score: number }>;
 	first_hit_rank: number | null;
+	/**
+	 * Retrieval mode the query was hit under in the baseline run, when the
+	 * report carries it (golden runs emit `by_mode`; weak runs emit
+	 * `mode: "similarity"` since fix/strata-tags Unit 1). Drives the tool
+	 * stratum (fix/strata-tags Unit 1): a round is tagged `tool` only when its
+	 * baseline retrieval mode was `tool`. Absent means the baseline recorded no
+	 * mode — the causal tool-call fallback applies (fix/strata-tags Unit 2).
+	 */
+	mode?: string;
 }
 
 export type QueryStratum = "similarity" | "hybrid-lexical" | "text-match" | "tool";
@@ -46,8 +55,16 @@ export interface GoldenQueryCandidate {
 	mode?: "similarity" | "tool" | "text-match" | "hybrid";
 	tool_query?: string;
 	firstHitRank?: number | null;
-	/** Tool-call count on the source round — drives the tool stratum (SC-7). */
+	/** Tool-call count on the source round — retained for the tool stratum; no longer forces the tag on its own (fix/strata-tags Unit 1). */
 	toolCallCount?: number;
+	/**
+	 * The source round's tool calls — the causal-tool fallback signal for the
+	 * tool stratum (fix/strata-tags Unit 2): with no recorded baseline mode, a
+	 * call whose indexed text references a query term earns the tag.
+	 */
+	toolCalls?: ToolCallDetail[];
+	/** Retrieval mode recorded for the query in the weak baseline; null when the baseline recorded none (fix/strata-tags Unit 1). */
+	retrievalMode?: string | null;
 	stratum?: QueryStratum;
 }
 
@@ -442,35 +459,80 @@ export function collectReplayableGoldenUniverse(
 			expandedRounds: info?.expandedRounds ?? [],
 			firstHitRank: weak.first_hit_rank ?? null,
 			toolCallCount: round.toolCallCount,
+			toolCalls: round.toolCalls,
+			retrievalMode: weak.mode ?? null,
 		});
 	}
 	// Issue #165 SC-7: stratify deliberately — weak cosine plus a rare lexical
-	// anchor in an earlier round earns hybrid-lexical; a tool-call query earns
-	// tool; text-match carries no corpus-side tag. The tag drives selection,
+	// anchor in an earlier round earns hybrid-lexical; a tool retrieval earns
+	// tool; BM25-anchorable queries without the hybrid conditions earn
+	// text-match; plain queries earn similarity. The tag drives selection,
 	// not weak cosine alone.
+	// fix/strata-tags Unit 1: the tool stratum is earned by the baseline
+	// retrieval mode, not by tool-call presence. Mere `toolCallCount > 0` no
+	// longer forces the tag — a query retrieved via the tool index (mode
+	// "tool" in the weak baseline) does, and with no recorded mode a tool call
+	// causally related to the prompt still earns the tag (Unit 2 fallback).
+	// fix/strata-tags Unit 2: the text-match stratum is reserved for
+	// BM25-anchorable queries — an anchor-carrying prompt without the hybrid
+	// conditions — and `similarity` is a real stratum again: no causal tool
+	// signal and no lexical anchor at all.
 	// R1.F3: the anchor search set is per query — rounds strictly earlier than
 	// the candidate query only, matching the eval's filterCandidatesAsOf
 	// contract. A global earlier-text map would admit anchors that sit in rounds
 	// later than the query (unreachable under strict-earlier retrieval).
 	const earlierTextsByQuery = anchorOptions?.earlierTextsByQuery;
 	for (const candidate of candidates) {
-		if (candidate.toolCallCount) {
+		// fix/strata-tags Unit 2: causal-tool fallback — with no recorded
+		// baseline mode, a tool call plausibly causally related to the prompt
+		// still earns the tool tag. "Causally related" mirrors the replayable
+		// tool contract: the tool index scores a declared tool query against
+		// the round's indexed tool-call text (buildSearchableText). The check is
+		// a whole-word match of the prompt's RARE lexical anchors against the
+		// call text: only a call that mentions a prompt anchor is causally
+		// related. Prompt content words are excluded — they are near-universal
+		// in agent tool-call text (file paths, config keys) and matching on
+		// them re-inflates the stratum Unit 1 deflated.
+		if (candidate.retrievalMode === "tool") {
 			candidate.stratum = "tool";
-		} else {
+		} else if (candidate.retrievalMode === null && candidate.toolCalls && candidate.toolCalls.length > 0) {
+			const callTexts = candidate.toolCalls.map((call) =>
+				`${call.name} ${call.arguments} ${call.result_summary}`.toLowerCase(),
+			);
+			const anchorTerms = findLexicalAnchors(candidate.prompt)
+				.map((anchor) => tokenize(anchor.token))
+				.filter((terms) => terms.length > 0);
+			const causallyRelated = callTexts.some((callText) => {
+				for (const terms of anchorTerms) {
+					if (terms.every((term) => new RegExp(`\\b${term}\\b`).test(callText))) return true;
+				}
+				return false;
+			});
+			// No causal tool signal: fall through to the lexical classification
+			// below — a tool call unrelated to the prompt does not block the
+			// query from earning its truthful stratum.
+			if (causallyRelated) candidate.stratum = "tool";
+		}
+		if (candidate.stratum === undefined) {
 			const earlierTexts = earlierTextsByQuery?.get(candidate.query);
-			if (
-				earlierTexts !== undefined &&
-				earlierTexts.size > 0 &&
-				hasWeakCosineForHybrid(candidate.firstHitRank) &&
-				findRareLexicalAnchor(candidate.prompt, earlierTexts, anchorOptions?.corpusDocTerms ?? new Map())
-			) {
+			const earlierTextsAvailable = earlierTexts !== undefined && earlierTexts.size > 0;
+			// The anchor is computed once and drives both classifications:
+			// rare anchor + weak cosine ⇒ hybrid-lexical; anchor without the
+			// hybrid conditions ⇒ text-match; no anchor ⇒ similarity.
+			const rareAnchor =
+				earlierTextsAvailable &&
+				findRareLexicalAnchor(candidate.prompt, earlierTexts!, anchorOptions?.corpusDocTerms ?? new Map());
+			if (earlierTextsAvailable && hasWeakCosineForHybrid(candidate.firstHitRank) && rareAnchor) {
 				candidate.stratum = "hybrid-lexical";
 			} else {
-				// R1.F5: text-match carries no corpus-side tag — every candidate
-				// that is not tool or hybrid-lexical is tagged text-match so the
-				// stratum is never silently empty (the remainder band ships all
-				// eligible queries, no padding).
-				candidate.stratum = "text-match";
+				// fix/strata-tags Unit 2: text-match is reserved for
+				// BM25-anchorable prompts — an anchor-carrying prompt without the
+				// hybrid conditions (strong cosine, or no earlier-round
+				// occurrence — both still replay under BM25). A prompt with no
+				// lexical anchor at all is not anchorable and lands in the real
+				// similarity stratum.
+				const anchorable = Boolean(rareAnchor) || findLexicalAnchors(candidate.prompt).length > 0;
+				candidate.stratum = anchorable ? "text-match" : "similarity";
 			}
 		}
 		ranked.push(candidate);

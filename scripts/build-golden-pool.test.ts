@@ -889,6 +889,133 @@ describe("build-golden-pool script", () => {
 		}
 	});
 
+	// claim: fix-strata-tags/7/tool-stratum-earned-by-retrieval-mode
+	// claim text: a round is tagged tool only when the baseline retrieval mode was tool; tool-call presence alone never forces the tag
+	// scenario: fix/strata-tags Unit 1 — tool-call rounds retrieved under similarity mode must NOT be tagged tool, and a tool-mode baseline hit must be
+	it("tags tool only for a tool-mode baseline hit, never for mere tool-call presence (fix/strata-tags Unit 1)", async () => {
+		const root = tmpDir();
+		const corpusDir = path.join(root, "snapshot-tool-stratum");
+		const roundsDir = path.join(corpusDir, "rounds");
+		const baselineFile = path.join(root, "baseline-weak.json");
+		const outFile = path.join(root, "docs", "eval", "golden-pool.local.json");
+		const worksheetFile = path.join(root, "docs", "eval", "golden-worksheet.local.md");
+		fs.mkdirSync(roundsDir, { recursive: true });
+
+		const filler =
+			" with enough words to stay replayable through the corpus word floor and produce a stable pool build";
+		// Older corpus round both queries replay against.
+		const older = {
+			userPrompt: `the older context round carries the retrieval target${filler}`,
+			responseSequence: "older response",
+			turnIndex: 0,
+			userTimestamp: 10,
+			promptEmbedding: [1, 0, 0, 0],
+		} satisfies RoundData;
+		// Tool-call round retrieved under similarity mode in the baseline: mere
+		// tool-call presence must NOT earn the tool stratum.
+		const toolCallQuery = {
+			userPrompt: `a query that made tool calls but was retrieved under similarity mode${filler}`,
+			responseSequence: "tool call query response",
+			turnIndex: 1,
+			userTimestamp: 20,
+			promptEmbedding: [0, 1, 0, 0],
+			toolCallCount: 1,
+			toolCallNames: ["get_round_details"],
+			toolCalls: [
+				{
+					index: 0,
+					name: "get_round_details",
+					arguments: JSON.stringify({ round: "older.json" }),
+					result_summary: "",
+				},
+			],
+		} satisfies RoundData;
+		// Plain query the baseline hit under tool mode: this one earns the tag.
+		const toolModeQuery = {
+			userPrompt: `a plain query the baseline hit under tool retrieval mode${filler}`,
+			responseSequence: "tool mode query response",
+			turnIndex: 2,
+			userTimestamp: 30,
+			promptEmbedding: [0, 0, 1, 0],
+		} satisfies RoundData;
+
+		const files: Record<string, string> = {};
+		const rounds = new Map<string, RoundData>();
+		for (const [name, round] of [
+			["older", older],
+			["toolCallQuery", toolCallQuery],
+			["toolModeQuery", toolModeQuery],
+		] as const) {
+			const file = createRoundFilePath(
+				round.userPrompt,
+				round.responseSequence,
+				"toolCalls" in round ? round.toolCalls : undefined,
+			);
+			files[name] = file;
+			rounds.set(file, round);
+			fs.writeFileSync(path.join(roundsDir, file), JSON.stringify(round, null, 2));
+		}
+		fs.writeFileSync(
+			path.join(roundsDir, "index.snapshot"),
+			[...rounds.entries()]
+				.map(([file, round]) => encodeVectorRow(round.promptEmbedding!, `${file}:prompt`))
+				.join("\n") + "\n",
+		);
+		fs.writeFileSync(
+			baselineFile,
+			JSON.stringify({
+				per_query: [
+					{
+						query: files.toolCallQuery,
+						labels: [files.older],
+						top5: [{ file: files.older, score: 1 }],
+						first_hit_rank: 1,
+						mode: "similarity",
+					},
+					{
+						query: files.toolModeQuery,
+						labels: [files.older],
+						top5: [{ file: files.older, score: 1 }],
+						first_hit_rank: 1,
+						mode: "tool",
+					},
+				],
+			}),
+		);
+
+		await expect(
+			runBuildGoldenPool({
+				args: [
+					"--corpus",
+					corpusDir,
+					"--baseline",
+					baselineFile,
+					"--out",
+					outFile,
+					"--worksheet",
+					worksheetFile,
+					"--count",
+					"10",
+				],
+				stdout: { log: () => {} },
+			}),
+		).resolves.toBe(0);
+
+		const pool = JSON.parse(fs.readFileSync(outFile, "utf-8")) as {
+			queries: Array<{ query: string; stratum?: string }>;
+			strata: Array<{ stratum: string; actual: number }>;
+		};
+		const stratumByQuery = new Map(pool.queries.map((entry) => [entry.query, entry.stratum]));
+		// Tool-call presence alone never forces the tag: similarity-mode retrieval
+		// leaves the round non-tool (Unit 2 owns where it lands).
+		expect(stratumByQuery.get(files.toolCallQuery)).not.toBe("tool");
+		// A tool-mode baseline hit earns the tool stratum.
+		expect(stratumByQuery.get(files.toolModeQuery)).toBe("tool");
+		// The honest stratum report reflects the tool-mode hit only.
+		const toolStratum = pool.strata.find((entry) => entry.stratum === "tool")!;
+		expect(toolStratum.actual).toBe(1);
+	});
+
 	// claim: golden-165-SC-7/7/deliberate-hybrid-eligibility
 	// claim text: hybrid-lexical queries require cosine first_hit_rank null or greater than five AND a rare lexical anchor present in an earlier round; the query-type tags drive selection, not weak cosine alone
 	// scenario: SC-7 Deliberate hybrid eligibility — the anchor must occur in an earlier round, and weak cosine alone never earns the stratum
@@ -1052,6 +1179,163 @@ describe("build-golden-pool script", () => {
 		expect(findRareLexicalAnchor(hybridQuery.userPrompt, anchorlessTexts, anchorlessDocTerms)).toBeNull();
 		// With the earlier occurrence present, the anchor is found.
 		expect(findRareLexicalAnchor(hybridQuery.userPrompt, earlierTexts, docTerms)).not.toBeNull();
+	});
+
+	// claim: fix-strata-tags/7/three-way-stratum-classification-end-to-end
+	// claim text: similarity = no causal tool signal AND no rare lexical anchor; text-match is reserved for BM25-anchorable queries (anchor without the hybrid conditions); the classification survives the real builder pipeline
+	// scenario: fix/strata-tags Unit 2 — the three-way classification through the real builder (BM25 rebuild → per-query earlier texts → stratify)
+	it("classifies similarity vs text-match vs hybrid end-to-end through the builder (fix/strata-tags Unit 2)", async () => {
+		const root = tmpDir();
+		const corpusDir = path.join(root, "snapshot-unit2");
+		const roundsDir = path.join(corpusDir, "rounds");
+		const baselineFile = path.join(root, "baseline-weak.json");
+		const outFile = path.join(root, "docs", "eval", "golden-pool.local.json");
+		const worksheetFile = path.join(root, "docs", "eval", "golden-worksheet.local.md");
+		fs.mkdirSync(roundsDir, { recursive: true });
+
+		const filler =
+			" with enough words to stay replayable through the corpus word floor and produce a stable pool build";
+		// Anchor round: carries the rare quoted identifier, earlier than the
+		// anchor query.
+		const anchorRound = {
+			userPrompt: `the "Zephyr" protocol was discussed here earlier${filler}`,
+			responseSequence: "anchor round response",
+			turnIndex: 0,
+			userTimestamp: 10,
+			promptEmbedding: [1, 0, 0, 0],
+		} satisfies RoundData;
+		// Anchor query: carries the anchor but strong cosine (first_hit_rank 1) —
+		// the hybrid weak-cosine gate refuses, the anchor keeps it anchorable.
+		const anchorQuery = {
+			userPrompt: `what does the "Zephyr" protocol do today${filler}`,
+			responseSequence: "anchor query response",
+			turnIndex: 1,
+			userTimestamp: 20,
+			promptEmbedding: [0, 1, 0, 0],
+		} satisfies RoundData;
+		// Plain query: no anchor, no tool calls — the real similarity stratum.
+		const plainQuery = {
+			userPrompt: `what is the release pipeline status today${filler}`,
+			responseSequence: "plain query response",
+			turnIndex: 2,
+			userTimestamp: 30,
+			promptEmbedding: [0, 0, 1, 0],
+		} satisfies RoundData;
+		// Causal-tool query: no recorded baseline mode and a tool call whose
+		// indexed text references the prompt's anchor.
+		const causalQuery = {
+			userPrompt: `what happened to the "Yarrow" directive during the deploy${filler}`,
+			responseSequence: "causal tool query response",
+			turnIndex: 3,
+			userTimestamp: 40,
+			promptEmbedding: [0, 0, 0, 1],
+			toolCallCount: 1,
+			toolCalls: [
+				{
+					index: 0,
+					name: "read",
+					arguments: JSON.stringify({ path: "notes/yarrow-directive.md" }),
+					result_summary: "",
+				},
+			],
+		} satisfies RoundData;
+		// Unrelated-tool query: no recorded mode, tool calls referencing no
+		// query anchor — not tool; the prompt carries no anchor either, so it
+		// lands in the similarity stratum.
+		const unrelatedQuery = {
+			userPrompt: `what is the release pipeline status after the upgrade${filler}`,
+			responseSequence: "unrelated tool query response",
+			turnIndex: 4,
+			userTimestamp: 50,
+			promptEmbedding: [1, 1, 0, 0],
+			toolCallCount: 1,
+			toolCalls: [
+				{
+					index: 0,
+					name: "read",
+					arguments: JSON.stringify({ path: "lib/eval-golden.ts" }),
+					result_summary: "",
+				},
+			],
+		} satisfies RoundData;
+
+		const files: Record<string, string> = {};
+		const rounds = new Map<string, RoundData>();
+		for (const [name, round] of [
+			["anchorRound", anchorRound],
+			["anchorQuery", anchorQuery],
+			["plainQuery", plainQuery],
+			["causalQuery", causalQuery],
+			["unrelatedQuery", unrelatedQuery],
+		] as const) {
+			const file = createRoundFilePath(
+				round.userPrompt,
+				round.responseSequence,
+				"toolCalls" in round ? round.toolCalls : undefined,
+			);
+			files[name] = file;
+			rounds.set(file, round);
+			fs.writeFileSync(path.join(roundsDir, file), JSON.stringify(round, null, 2));
+		}
+		fs.writeFileSync(
+			path.join(roundsDir, "index.snapshot"),
+			`${[...rounds.entries()]
+				.map(([file, round]) => encodeVectorRow(round.promptEmbedding!, `${file}:prompt`))
+				.join("\n")}\n`,
+		);
+		// No entry carries a recorded mode: the causal-tool fallback and the
+		// lexical classification both key on the absent-mode contract.
+		fs.writeFileSync(
+			baselineFile,
+			JSON.stringify({
+				per_query: [
+					{ query: files.anchorQuery, labels: [files.anchorRound], top5: [], first_hit_rank: 1 },
+					{ query: files.plainQuery, labels: [], top5: [], first_hit_rank: null },
+					{ query: files.causalQuery, labels: [], top5: [], first_hit_rank: null },
+					{ query: files.unrelatedQuery, labels: [], top5: [], first_hit_rank: null },
+				],
+			}),
+		);
+
+		await expect(
+			runBuildGoldenPool({
+				args: [
+					"--corpus",
+					corpusDir,
+					"--baseline",
+					baselineFile,
+					"--out",
+					outFile,
+					"--worksheet",
+					worksheetFile,
+					"--count",
+					"10",
+				],
+				stdout: { log: () => {} },
+			}),
+		).resolves.toBe(0);
+
+		const pool = JSON.parse(fs.readFileSync(outFile, "utf-8")) as {
+			queries: Array<{ query: string; stratum?: string }>;
+			strata: Array<{ stratum: string; actual: number }>;
+		};
+		const stratumByQuery = new Map(pool.queries.map((entry) => [entry.query, entry.stratum]));
+		// Anchor without the hybrid conditions ⇒ text-match (BM25-anchorable).
+		expect(stratumByQuery.get(files.anchorQuery)).toBe("text-match");
+		// No anchor, no tool signal ⇒ the real similarity stratum.
+		expect(stratumByQuery.get(files.plainQuery)).toBe("similarity");
+		// Causal-tool fallback with no recorded mode: the tool call references
+		// the prompt's anchor (whole-word match on the anchor token) ⇒ tool.
+		expect(stratumByQuery.get(files.causalQuery)).toBe("tool");
+		// Tool calls unrelated to the prompt ⇒ not tool; no anchor ⇒ similarity.
+		expect(stratumByQuery.get(files.unrelatedQuery)).toBe("similarity");
+		// The honest stratum report reflects the one causal tool hit only.
+		const toolStratum = pool.strata.find((entry) => entry.stratum === "tool")!;
+		expect(toolStratum.actual).toBe(1);
+		// The similarity band now fills with plain queries — the stratum is no
+		// longer a reporting default that nothing can reach.
+		const similarityStratum = pool.strata.find((entry) => entry.stratum === "similarity")!;
+		expect(similarityStratum.actual).toBe(2);
 	});
 
 	// claim: golden-165-SC-7/7/anchor-kind-presence/rarity-cap
@@ -1296,16 +1580,17 @@ describe("build-golden-pool script", () => {
 			queries: Array<{ query: string; stratum?: string }>;
 			selected_strata?: Array<{ stratum: string; selected: number; shortfall: boolean }>;
 		};
-		// Text-match stratum is non-empty when candidates exist: the three plain
-		// similarity queries are tagged text-match, not left untagged.
-		const textMatch = pool.queries.filter((entry) => entry.stratum === "text-match");
-		expect(textMatch).toHaveLength(3);
+		// fix/strata-tags Unit 2: the three plain queries carry no lexical
+		// anchor at all — they are not BM25-anchorable and land in the real
+		// similarity stratum, not the text-match remainder.
+		const similarityQueries = pool.queries.filter((entry) => entry.stratum === "similarity");
+		expect(similarityQueries).toHaveLength(3);
 		// The hybrid query earns hybrid-lexical.
 		expect(pool.queries.filter((entry) => entry.stratum === "hybrid-lexical")).toHaveLength(1);
 		// selected_strata reports selected vs target with honest shortfall flags.
 		expect(pool.selected_strata).toBeDefined();
 		const byStratum = new Map(pool.selected_strata!.map((entry) => [entry.stratum, entry]));
-		expect(byStratum.get("text-match")!.selected).toBe(3);
+		expect(byStratum.get("similarity")!.selected).toBe(3);
 		expect(byStratum.get("hybrid-lexical")!.selected).toBe(1);
 		expect(byStratum.get("hybrid-lexical")!.shortfall).toBe(true); // 1 < band min 25
 		expect(byStratum.get("tool")!.selected).toBe(0);
