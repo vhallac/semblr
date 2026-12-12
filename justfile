@@ -142,6 +142,12 @@ build-golden-pool corpus out="docs/eval/golden-pool.local.json" worksheet="docs/
 ingest-golden-labels pool="docs/eval/golden-pool.local.json" worksheet="docs/eval/golden-worksheet.local.md" out="docs/eval/golden-labels.local.json":
     npx tsx scripts/ingest-golden-labels.ts --pool {{pool}} --worksheet {{worksheet}} --out {{out}}
 
+# Pre-fill the golden worksheet by judging pool candidates against the round
+# data with an LLM (issue #173); the judge report records each verdict's reason
+# Usage: just label-golden-pool /path/to/unpacked-snapshot
+label-golden-pool corpus pool="docs/eval/golden-pool.local.json" out="docs/eval/golden-worksheet.local.md" report="docs/eval/golden-judge-report.local.json":
+    npx tsx scripts/label-golden-pool.ts --corpus {{corpus}} --pool {{pool}} --out {{out}} --report {{report}}
+
 # ─── Expanded local tier (issue #165) ─────────────────────────────────────────
 # Separate local paths for the expanded worksheet workflow: a sampled-corpus
 # eval (from scripts/sample-eval-corpus.ts), pool, worksheet, labels and
@@ -168,6 +174,12 @@ ingest-labels-expanded corpus="" pool="docs/eval/golden-pool.expanded.local.json
     args=(--pool "{{pool}}" --worksheet "{{worksheet}}" --out "{{out}}")
     if [ -n "{{corpus}}" ]; then args+=(--corpus "{{corpus}}"); fi
     npx tsx scripts/ingest-golden-labels.ts "${args[@]}"
+
+# Pre-fill the expanded worksheet by judging pool candidates against the round
+# data with an LLM (issue #173)
+# Usage: just label-pool-expanded /path/to/sampled-corpus
+label-pool-expanded corpus pool="docs/eval/golden-pool.expanded.local.json" out="docs/eval/golden-worksheet.expanded.local.md" report="docs/eval/golden-judge-report.expanded.local.json":
+    npx tsx scripts/label-golden-pool.ts --corpus {{corpus}} --pool {{pool}} --out {{out}} --report {{report}}
 
 # Evaluate the expanded labels across all declared modes
 # Usage: just eval-expanded /path/to/sampled-corpus

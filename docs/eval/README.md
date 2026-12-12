@@ -50,8 +50,15 @@ Pass `--count` directly to `scripts/build-golden-pool.ts` to select more queries
 
 Stratum tagging: a round is tagged `tool` when the baseline retrieval mode was `tool`, or — when the baseline recorded no mode — when its tool calls are causally related to the prompt (a call whose indexed text mentions one of the prompt's rare lexical anchors, matched as whole words; mere tool-call presence, or a call mentioning only prompt content words, never forces the tag). Weak cosine plus a rare lexical anchor in an earlier round earns `hybrid-lexical`. `text-match` is reserved for BM25-anchorable queries — an anchor-carrying prompt without the hybrid conditions — so that stratum stays meaningful without being silently padded. `similarity` is a real stratum: no causal tool signal and no lexical anchor at all. Because the bounded bands (hybrid-lexical 25–40, tool 15–25, similarity 80–120) sum above 30, a frozen-tier `--count` of 30 fills only the bounded strata; text-match — selected last — ships 0 at the default count. To cover every stratum, pass a `--count` large enough (e.g. 300 for the expanded tier).
 
-Then edit `docs/eval/golden-worksheet.local.md`, marking true labels by changing `- [ ] candidate.json` to `- [x] candidate.json`.
-Each candidate now includes a short excerpt under the hash, and you may mark one selected candidate as primary by adding `(primary)` on its checkbox line.
+The worksheet can be pre-filled by an LLM relevance judge that reads the actual round data (the candidate's full prompt and response, not the 250-char excerpt):
+
+```sh
+just label-golden-pool ~/.pi/agent/semblr/snapshots/<snapshot-dir>
+```
+
+The judge runs one model call per query (`deepseek/deepseek-v4.1-flash` with high reasoning by default; override with `--model`/`--reasoning` directly on `scripts/label-golden-pool.ts`), marks each candidate it judges a true retrieval label with `[x]`, and writes every verdict's reason to `docs/eval/golden-judge-report.local.json`. It judges weak-label candidates (`parentId` / expansion) on the same retrieval-usefulness bar rather than auto-accepting them. A candidate that fails to parse as a verdict is treated as not relevant. A query whose judge call keeps failing is recorded with a `judge error:` reason and the run exits non-zero after writing the artifacts — no labels are silently manufactured. Re-run the same command with `--merge <report>` added to reuse every successfully judged query and re-judge only the failures (a reused query must still have an identical candidate set, so a changed pool never carries a stale label across).
+
+Then **spot-check** `docs/eval/golden-worksheet.local.md` and adjust the marks: change `- [ ] candidate.json` to `- [x] candidate.json` (or back). Each candidate includes a short excerpt under the hash, and you may mark one selected candidate as primary by adding `(primary)` on its checkbox line. The primary convention is **substance-first**: mark the round whose content the query depends on, not merely its thread parent/origin or trigger.
 Finally ingest the local worksheet into local labels:
 
 ```sh
@@ -93,7 +100,7 @@ The expanded tier runs the same scripts against a slim sampled corpus (built wit
 - `docs/eval/baseline-expanded.local.json`
 - `docs/eval/golden-eval.expanded.local.json` (plus per-mode variants)
 
-Workflow, in order — the labeling step is a human checkpoint and cannot be automated:
+Workflow, in order — the labeling step is a judge pass followed by a maintainer spot-check:
 
 ```sh
 # 1. Sample a slim corpus from the live rounds directory (writes a NEW snapshot dir).
@@ -109,9 +116,15 @@ just build-baseline-expanded ~/.pi/agent/semblr/snapshots/<sampled-corpus>
 #    npx tsx scripts/build-golden-pool.ts --corpus <sampled> --count 300.
 just build-pool-expanded ~/.pi/agent/semblr/snapshots/<sampled-corpus>
 
-# 4. HUMAN CHECKPOINT: mark true labels in docs/eval/golden-worksheet.expanded.local.md
-#    (change [ ] to [x], optionally add (primary)). No judgments are ever manufactured
-#    automatically; the workflow stops here until a maintainer has labeled.
+# 4. JUDGE: pre-fill the worksheet from the actual round data. The judge marks
+#    true retrieval labels with [x] and records a reason per candidate in
+#    docs/eval/golden-judge-report.expanded.local.json; weak-label candidates
+#    pass through the same judge. No judgment is manufactured on error (the run
+#    aborts instead).
+just label-pool-expanded ~/.pi/agent/semblr/snapshots/<sampled-corpus>
+
+# 4b. SPOT-CHECK: review the pre-filled worksheet and adjust marks as needed
+#     (optionally add (primary) to one candidate per query).
 
 # 5. Ingest the labeled worksheet; pass the sampled corpus to record its snapshot hash.
 just ingest-labels-expanded ~/.pi/agent/semblr/snapshots/<sampled-corpus>

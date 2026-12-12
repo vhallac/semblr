@@ -51,12 +51,20 @@ describe("expanded local tier recipes (issue #165 SC-10)", () => {
 		expect(recipeHeader("ingest-labels-expanded")).toContain('out="docs/eval/golden-labels.expanded.local.json"');
 		expect(recipeHeader("eval-expanded")).toContain('golden="docs/eval/golden-labels.expanded.local.json"');
 		expect(recipeHeader("build-baseline-expanded")).toContain('out="docs/eval/baseline-expanded.local.json"');
+		// The judge pre-fills the expanded worksheet and its report stays in the
+		// expanded tier (issue #173).
+		expect(recipeHeader("label-pool-expanded")).toContain('pool="docs/eval/golden-pool.expanded.local.json"');
+		expect(recipeHeader("label-pool-expanded")).toContain('out="docs/eval/golden-worksheet.expanded.local.md"');
+		expect(recipeHeader("label-pool-expanded")).toContain(
+			'report="docs/eval/golden-judge-report.expanded.local.json"',
+		);
 	});
 
 	it("never points an expanded recipe at a frozen-tier artifact", () => {
 		const recipes = [
 			"build-pool-expanded",
 			"ingest-labels-expanded",
+			"label-pool-expanded",
 			"eval-expanded",
 			"eval-expanded-similarity",
 			"eval-expanded-tool",
