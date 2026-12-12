@@ -4,6 +4,7 @@ One indexed line per decision. Newest at the top.
 
 ## Golden evaluation
 
+- 031 — LLM judge for golden-label round selection — accepted
 - 030 — Rare-anchor matching: token-run presence, trigger-word tokens, timestamp-only earlier filter — proposed (rarity measurement amended by PR #171 review round 2: phrase-level doc frequency)
 - 029 — Corpus identity: snapshot hash on every eval run — accepted
 - 028 — Golden uncertainty method: descriptive SE with a small-N floor — accepted
