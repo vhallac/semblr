@@ -130,14 +130,18 @@ export function renderSelectedStratumSummary(reports: readonly StratumSelectionR
 	return rows.join("\n");
 }
 
-function renderWorksheet(
+export function renderWorksheet(
 	pool: GoldenPoolFile,
 	strata: readonly StratumReport[],
 	selectedStrata?: readonly StratumSelectionReport[],
+	isChecked?: (query: string, file: string) => boolean,
 ): string {
 	const sections = pool.queries.map((query, index) => {
 		const candidates = query.candidates
-			.map((candidate) => `- [ ] ${candidate.file}\n      excerpt: ${candidate.excerpt}`)
+			.map((candidate) => {
+				const mark = isChecked?.(query.query, candidate.file) ? "x" : " ";
+				return `- [${mark}] ${candidate.file}\n      excerpt: ${candidate.excerpt}`;
+			})
 			.join("\n");
 		const modeInfo = query.mode
 			? `Mode: ${query.mode}${query.tool_query ? ` (tool_query: ${query.tool_query})` : ""}\n\n`
