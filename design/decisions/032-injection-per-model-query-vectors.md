@@ -1,4 +1,4 @@
-# 027 — Injection scores each row in its own model's vector space
+# 032 — Injection scores each row in its own model's vector space
 
 **Status:** proposed
 
