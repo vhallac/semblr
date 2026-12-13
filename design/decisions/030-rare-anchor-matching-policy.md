@@ -1,6 +1,6 @@
 # 030 — Rare-anchor matching: token-run presence, trigger-word tokens, timestamp-only earlier filter
 
-**Status:** proposed (rarity measurement amended by PR #171 review round 2, R2.F1 — phrase-level doc frequency)
+**Status:** accepted (rarity measurement amended by PR #171 review round 2, R2.F1 — phrase-level doc frequency)
 
 ## Context
 Issue #165 SC-7 admits a query to the deliberate hybrid-lexical stratum when it

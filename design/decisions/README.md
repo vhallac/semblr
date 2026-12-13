@@ -5,14 +5,14 @@ One indexed line per decision. Newest at the top.
 ## Golden evaluation
 
 - 031 — LLM judge for golden-label round selection — accepted
-- 030 — Rare-anchor matching: token-run presence, trigger-word tokens, timestamp-only earlier filter — proposed (rarity measurement amended by PR #171 review round 2: phrase-level doc frequency)
+- 030 — Rare-anchor matching: token-run presence, trigger-word tokens, timestamp-only earlier filter — accepted (rarity measurement amended by PR #171 review round 2: phrase-level doc frequency)
 - 029 — Corpus identity: snapshot hash on every eval run — accepted
 - 028 — Golden uncertainty method: descriptive SE with a small-N floor — accepted
 - 027 — Expanded golden tier: slim sampled corpus and separate local recipes — accepted
 
 ## Multi-host index layout
 
-- 026 — Per-host keyword indexes: BM25 and tool-index shards — proposed
+- 026 — Per-host keyword indexes: BM25 and tool-index shards — accepted
 - 025 — Foreign shards are read-only; shared round files are kept and reported — accepted
 - 024 — Legacy index adoption by rename and shard discovery exclusions — accepted
 - 023 — Per-host index shards: own-shard writes, merged reads — accepted
@@ -32,7 +32,7 @@ One indexed line per decision. Newest at the top.
 
 ## Performance and correctness invariants
 
-- 027 — Injection scores each row in its own model's vector space — proposed
+- 032 — Injection scores each row in its own model's vector space — accepted
 - 015 — Atomic file writes: tmp+rename — accepted
 - 014 — Hoist-once artifact loading — accepted
 - 013 — Context budget charging: charged == injected — accepted

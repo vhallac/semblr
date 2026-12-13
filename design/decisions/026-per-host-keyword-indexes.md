@@ -1,6 +1,6 @@
 # 026 — Per-host keyword indexes: BM25 and tool-index shards
 
-**Status:** proposed
+**Status:** accepted
 
 ## Context
 Decisions 023–025 made the vector index a set of per-host shards with own-shard writes and merged reads. Two derived keyword artifacts remained single shared files: the BM25 index (`index.bm25.json`) and the tool index (`index-tools.fulltext.csv`). Multiple hosts sharing a rounds directory overwrote each other's keyword artifacts, and a per-host BM25 prune (the duplicate-resolution path) would clobber a foreign host's rows. Issue #152.

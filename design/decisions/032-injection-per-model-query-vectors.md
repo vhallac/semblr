@@ -1,6 +1,6 @@
 # 032 — Injection scores each row in its own model's vector space
 
-**Status:** proposed
+**Status:** accepted
 
 ## Context
 Decision 023's merged read surface returns rows from several embedding models, but the context-injection path scored the whole merged index with a single configured-model query vector: foreign-model rows were scored against a vector from a different space, and rows whose vector dimension did not match the query vector were scored as NaN (cosine similarity reads undefined lanes), contaminating the whole ranking. Issue #153. The `search_interactions` tool path already had the correct semantics — group the index by model, score each group with its own query vector, skip models whose query embedding failed (`prepareMultiModelQueryVectors` / `collectMultiModelSearchRoundScores`).
