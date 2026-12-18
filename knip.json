@@ -1,7 +1,7 @@
 {
 	"entry": ["src/semblr.ts", "scripts/*.ts"],
 	"project": ["src/**/*.ts", "scripts/**/*.ts", "*.ts"],
-	"ignoreDependencies": ["tsx"],
+	"ignoreDependencies": ["tsx", "sqlite-vec"],
 	"ignoreBinaries": ["biome"],
 	"vitest": {
 		"config": ["vitest.config.ts"]
