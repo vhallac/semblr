@@ -22,9 +22,13 @@
   "license": "ISC",
   "description": "",
   "pi": {
-    "extensions": ["./index.ts"]
+    "extensions": [
+      "./index.ts"
+    ]
   },
-  "dependencies": {},
+  "dependencies": {
+    "sqlite-vec": "^0.1.9"
+  },
   "peerDependencies": {
     "@sinclair/typebox": "*"
   },
