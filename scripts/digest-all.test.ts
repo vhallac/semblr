@@ -1,12 +1,17 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { LEGACY_BM25_FILENAME, loadBm25Index, ownBm25IndexPath } from "../lib/bm25-index.ts";
 import { computeContentHash } from "../lib/hash.ts";
-import { encodeVectorIndexLine, loadVectorIndex, readIndexLines } from "../lib/index-io.ts";
-import { ownShardPath } from "../lib/index-shards.ts";
-import { appendLineWithLock } from "../lib/index-storage.ts";
+import { ownSqliteArtifactPath } from "../lib/index-sqlite.ts";
+import {
+	appendIndexRowsToSqlite,
+	countIndexSqliteRows,
+	readIndexSqliteRows,
+	rewriteOwnIndexSqlite,
+} from "../lib/index-sqlite-write.ts";
 import { hashEmbeddingInput } from "../lib/round-capture.ts";
 import { loadToolIndex, ownToolIndexPath } from "../lib/search-tools.ts";
 import { SEMBLR_CONFIG_DEFAULTS } from "../lib/semblr-config.ts";
@@ -95,6 +100,28 @@ function spyFs(): {
 
 function line(value: unknown): string {
 	return JSON.stringify(value);
+}
+
+/**
+ * Count whole-index SQL operations while `fn` runs — the SQLite form of the
+ * fs-level open/rename counters these fixtures used (#139/#142): a full-row
+ * SELECT is one whole-index load, a `DELETE FROM index_rows` is one
+ * wholesale rewrite.
+ */
+async function withIndexSqlCount<T>(
+	fn: () => Promise<T>,
+): Promise<{ result: T; indexReads: number; indexWrites: number }> {
+	const prepare = vi.spyOn(DatabaseSync.prototype, "prepare");
+	const result = await fn();
+	const sqls = prepare.mock.calls.map(([sql]) => String(sql));
+	prepare.mockRestore();
+	return {
+		result,
+		indexReads: sqls.filter((sql) => sql.includes("SELECT file_path, model, vector, embedding_input_hash")).length,
+		// The wholesale rewrite prepares its upsert exactly once per rewrite
+		// (the DELETE runs through exec, which the prepare spy cannot see).
+		indexWrites: sqls.filter((sql) => sql.includes("ON CONFLICT")).length,
+	};
 }
 
 /**
@@ -224,15 +251,14 @@ describe("digest-all script", () => {
 		const roundsDir = path.join(root, "rounds");
 		fs.mkdirSync(sessionDir, { recursive: true });
 		fs.mkdirSync(roundsDir, { recursive: true });
-		const indexPath = ownShardPath(roundsDir);
-		const liveLine = `${encodeVectorIndexLine([9], "live.json:prompt")}\n`;
+		const indexPath = ownSqliteArtifactPath(roundsDir);
 		let appended = false;
 		const fetchImpl = vi.fn(async () => {
 			if (!appended) {
 				appended = true;
-				// This runtime append lands after digest-all's initial own-shard
-				// read but before the final locked merge and publish.
-				appendLineWithLock(indexPath, roundsDir, liveLine);
+				// This runtime append lands after digest-all's initial own-artifact
+				// read but before the final rewrite's baseline merge.
+				appendIndexRowsToSqlite(roundsDir, [{ filePath: "live.json:prompt", vector: [9] }]);
 			}
 			return new Response(JSON.stringify({ data: [{ embedding: [1, 0] }] }), { status: 200 });
 		}) as typeof fetch;
@@ -254,8 +280,7 @@ describe("digest-all script", () => {
 		).resolves.toBe(0);
 
 		expect(appended).toBe(true);
-		expect(readIndexLines(indexPath)).toContain(liveLine.trim());
-		expect(loadVectorIndex(indexPath).some((entry) => entry.filePath === "live.json:prompt")).toBe(true);
+		expect(readIndexSqliteRows(indexPath).some((entry) => entry.filePath === "live.json:prompt")).toBe(true);
 	});
 
 	it("processes multiple sessions, embeds prompts and responses, and writes round files", async () => {
@@ -268,7 +293,7 @@ describe("digest-all script", () => {
 		fs.mkdirSync(s2Dir, { recursive: true });
 
 		const roundsDir = path.join(root, "rounds");
-		const indexPath = ownShardPath(roundsDir);
+		const indexPath = ownSqliteArtifactPath(roundsDir);
 		const logs = logger();
 		const requests: unknown[] = [];
 
@@ -311,7 +336,7 @@ describe("digest-all script", () => {
 		expect(fs.existsSync(path.join(roundsDir, roundFile2))).toBe(true);
 
 		// Verify index
-		const index = loadVectorIndex(indexPath);
+		const index = readIndexSqliteRows(indexPath);
 		expect(index).toHaveLength(4); // 2 prompts + 2 responses
 
 		// Prompt text is noise-cleaned (full cleaned text, no slice); the response
@@ -366,7 +391,7 @@ describe("digest-all script", () => {
 		const sDir = path.join(sessionsDir, "--test");
 		fs.mkdirSync(sDir, { recursive: true });
 		const roundsDir = path.join(root, "rounds");
-		const indexPath = ownShardPath(roundsDir);
+		const indexPath = ownSqliteArtifactPath(roundsDir);
 		const userPrompt = "What is the capital of France?";
 		const responseSequence = "The capital of France is Paris.";
 
@@ -425,7 +450,7 @@ describe("digest-all script", () => {
 		fs.mkdirSync(sDir, { recursive: true });
 		const roundsDir = path.join(root, "rounds");
 		fs.mkdirSync(roundsDir, { recursive: true });
-		const indexPath = ownShardPath(roundsDir);
+		const indexPath = ownSqliteArtifactPath(roundsDir);
 		const userPrompt = "What is a legacy indexed prompt?";
 		const responseSequence = "It is an old two-column index row.";
 		const roundFile = `${computeContentHash(userPrompt, responseSequence, [])}.json`;
@@ -435,10 +460,10 @@ describe("digest-all script", () => {
 			path.join(roundsDir, roundFile),
 			JSON.stringify({ userPrompt, responseSequence, toolCalls: [] }),
 		);
-		fs.writeFileSync(
-			indexPath,
-			`${encodeVectorIndexLine([1], `${roundFile}:prompt`)}\n${encodeVectorIndexLine([2], `${roundFile}:response`)}\n`,
-		);
+		appendIndexRowsToSqlite(roundsDir, [
+			{ filePath: `${roundFile}:prompt`, vector: [1] },
+			{ filePath: `${roundFile}:response`, vector: [2] },
+		]);
 
 		const logs = logger();
 		const fetchImpl = vi.fn(async () => new Response("should not be called")) as typeof fetch;
@@ -458,9 +483,9 @@ describe("digest-all script", () => {
 		// Legacy rows count as current-model, so the round is healed from its
 		// `:response` row (no API call) and its rows are untouched.
 		expect(fetchImpl).not.toHaveBeenCalled();
-		expect(readIndexLines(indexPath)).toEqual([
-			encodeVectorIndexLine([1], `${roundFile}:prompt`),
-			encodeVectorIndexLine([2], `${roundFile}:response`),
+		expect(readIndexSqliteRows(indexPath)).toEqual([
+			{ filePath: `${roundFile}:prompt`, vector: [1] },
+			{ filePath: `${roundFile}:response`, vector: [2] },
 		]);
 		expect(logs.stdout.join("\n")).toContain("📊 Model-mismatched rounds to re-index: 0");
 	});
@@ -472,11 +497,11 @@ describe("digest-all script", () => {
 		fs.mkdirSync(sDir, { recursive: true });
 		const roundsDir = path.join(root, "rounds");
 		fs.mkdirSync(roundsDir, { recursive: true });
-		const indexPath = ownShardPath(roundsDir);
+		const indexPath = ownSqliteArtifactPath(roundsDir);
 		const userPrompt = "What should be re-indexed?";
 		const responseSequence = "Rounds embedded with an old model should be refreshed.";
 		const roundFile = `${computeContentHash(userPrompt, responseSequence, [])}.json`;
-		const unrelated = encodeVectorIndexLine([9], "unrelated.json:prompt", "old-model");
+		const unrelated = { filePath: "unrelated.json:prompt", vector: [9], model: "old-model" };
 		const requests: unknown[] = [];
 
 		writeSession(path.join(sDir, "session.jsonl"), [{ userPrompt, responseSequence }]);
@@ -484,14 +509,11 @@ describe("digest-all script", () => {
 			path.join(roundsDir, roundFile),
 			JSON.stringify({ userPrompt, responseSequence, toolCalls: [] }),
 		);
-		fs.writeFileSync(
-			indexPath,
-			`${[
-				encodeVectorIndexLine([1], `${roundFile}:prompt`, "old-model"),
-				encodeVectorIndexLine([2], `${roundFile}:response`, "old-model"),
-				unrelated,
-			].join("\n")}\n`,
-		);
+		appendIndexRowsToSqlite(roundsDir, [
+			{ filePath: `${roundFile}:prompt`, vector: [1], model: "old-model" },
+			{ filePath: `${roundFile}:response`, vector: [2], model: "old-model" },
+			unrelated,
+		]);
 
 		await expect(
 			runDigestAll({
@@ -521,7 +543,7 @@ describe("digest-all script", () => {
 			model: "openai/text-embedding-3-small",
 			input: `${userPrompt}\n\n${responseSequence}`,
 		});
-		expect(loadVectorIndex(indexPath)).toEqual([
+		expect(readIndexSqliteRows(indexPath)).toEqual([
 			{ vector: [9], filePath: "unrelated.json:prompt", model: "old-model" },
 			{
 				vector: [0.6, 0.8],
@@ -540,7 +562,7 @@ describe("digest-all script", () => {
 		fs.mkdirSync(sDir, { recursive: true });
 		const roundsDir = path.join(root, "rounds");
 		fs.mkdirSync(roundsDir, { recursive: true });
-		const indexPath = ownShardPath(roundsDir);
+		const indexPath = ownSqliteArtifactPath(roundsDir);
 		const userPrompt = "What is the checkpoint state right now?";
 		const responseSequence = "Checkpoint saved with the mid-task state.";
 		const summary = {
@@ -561,14 +583,11 @@ describe("digest-all script", () => {
 		writeSessionWithCheckpoint(path.join(sDir, "session.jsonl"), userPrompt, responseSequence, summary);
 		// Old-model rows for prompt+response+summary: the reindex must reproduce all
 		// three from the session, not just prompt+response.
-		fs.writeFileSync(
-			indexPath,
-			`${[
-				encodeVectorIndexLine([1], `${roundFile}:prompt`, "old-model"),
-				encodeVectorIndexLine([2], `${roundFile}:response`, "old-model"),
-				encodeVectorIndexLine([3], `${roundFile}:summary`, "old-model"),
-			].join("\n")}\n`,
-		);
+		appendIndexRowsToSqlite(roundsDir, [
+			{ filePath: `${roundFile}:prompt`, vector: [1], model: "old-model" },
+			{ filePath: `${roundFile}:response`, vector: [2], model: "old-model" },
+			{ filePath: `${roundFile}:summary`, vector: [3], model: "old-model" },
+		]);
 
 		const requests: unknown[] = [];
 		await expect(
@@ -591,7 +610,7 @@ describe("digest-all script", () => {
 		).resolves.toBe(0);
 
 		// The summary row is present and carries the derived checkpoint text.
-		const rows = loadVectorIndex(indexPath);
+		const rows = readIndexSqliteRows(indexPath);
 		expect(rows.map((e) => e.filePath)).toEqual([
 			`${roundFile}:prompt`,
 			`${roundFile}:response`,
@@ -610,19 +629,16 @@ describe("digest-all script", () => {
 		fs.mkdirSync(sDir, { recursive: true });
 		const roundsDir = path.join(root, "rounds");
 		fs.mkdirSync(roundsDir, { recursive: true });
-		const indexPath = ownShardPath(roundsDir);
+		const indexPath = ownSqliteArtifactPath(roundsDir);
 		const userPrompt = "No checkpoint here, just a plain round?";
 		const responseSequence = "A plain answer without any checkpoint call.";
 		const roundFile = `${computeContentHash(userPrompt, responseSequence, [])}.json`;
 
 		writeSession(path.join(sDir, "session.jsonl"), [{ userPrompt, responseSequence }]);
-		fs.writeFileSync(
-			indexPath,
-			`${[
-				encodeVectorIndexLine([1], `${roundFile}:prompt`, "old-model"),
-				encodeVectorIndexLine([2], `${roundFile}:response`, "old-model"),
-			].join("\n")}\n`,
-		);
+		appendIndexRowsToSqlite(roundsDir, [
+			{ filePath: `${roundFile}:prompt`, vector: [1], model: "old-model" },
+			{ filePath: `${roundFile}:response`, vector: [2], model: "old-model" },
+		]);
 
 		await expect(
 			runDigestAll({
@@ -639,7 +655,7 @@ describe("digest-all script", () => {
 			}),
 		).resolves.toBe(0);
 
-		const rows = loadVectorIndex(indexPath);
+		const rows = readIndexSqliteRows(indexPath);
 		expect(rows.map((e) => e.filePath)).toEqual([`${roundFile}:prompt`, `${roundFile}:response`]);
 	});
 
@@ -650,7 +666,7 @@ describe("digest-all script", () => {
 		fs.mkdirSync(sDir, { recursive: true });
 		const roundsDir = path.join(root, "rounds");
 		fs.mkdirSync(roundsDir, { recursive: true });
-		const indexPath = ownShardPath(roundsDir);
+		const indexPath = ownSqliteArtifactPath(roundsDir);
 		const userPrompt = "Does the reindex silently drop my orphan row?";
 		const responseSequence = "It must be reported and preserved.";
 		const roundFile = `${computeContentHash(userPrompt, responseSequence, [])}.json`;
@@ -658,14 +674,11 @@ describe("digest-all script", () => {
 		writeSession(path.join(sDir, "session.jsonl"), [{ userPrompt, responseSequence }]);
 		// A `:round` row exists on disk with no source to reproduce it from (the
 		// round file carries no such field and there is no checkpoint call).
-		fs.writeFileSync(
-			indexPath,
-			`${[
-				encodeVectorIndexLine([1], `${roundFile}:prompt`, "old-model"),
-				encodeVectorIndexLine([2], `${roundFile}:response`, "old-model"),
-				encodeVectorIndexLine([7, 7], `${roundFile}:round`, "old-model"),
-			].join("\n")}\n`,
-		);
+		appendIndexRowsToSqlite(roundsDir, [
+			{ filePath: `${roundFile}:prompt`, vector: [1], model: "old-model" },
+			{ filePath: `${roundFile}:response`, vector: [2], model: "old-model" },
+			{ filePath: `${roundFile}:round`, vector: [7, 7], model: "old-model" },
+		]);
 
 		const logs = logger();
 		const requests: unknown[] = [];
@@ -688,7 +701,7 @@ describe("digest-all script", () => {
 			}),
 		).resolves.toBe(0);
 
-		const rows = loadVectorIndex(indexPath);
+		const rows = readIndexSqliteRows(indexPath);
 		// prompt+response are replaced with current-model rows; the orphan `:round`
 		// row survives.
 		expect(rows.map((e) => e.filePath)).toEqual([
@@ -721,7 +734,7 @@ describe("digest-all script", () => {
 		).resolves.toBe(0);
 		expect(requests.length).toBe(firstRunCalls);
 		expect(secondLogs.stderr.join("\n")).not.toContain("Model-mismatched rounds to re-index: 1");
-		const rowsAfterSecondRun = loadVectorIndex(indexPath);
+		const rowsAfterSecondRun = readIndexSqliteRows(indexPath);
 		expect(rowsAfterSecondRun.map((e) => e.filePath)).toEqual(rows.map((e) => e.filePath));
 		for (const row of rowsAfterSecondRun.filter((e) => !e.filePath.endsWith(":round"))) {
 			expect(row.model).toBe(DEBUG_EMBEDDING_MODEL);
@@ -739,13 +752,13 @@ describe("digest-all script", () => {
 		fs.mkdirSync(sDir, { recursive: true });
 		const roundsDir = path.join(root, "rounds");
 		fs.mkdirSync(roundsDir, { recursive: true });
-		const indexPath = ownShardPath(roundsDir);
+		const indexPath = ownSqliteArtifactPath(roundsDir);
 		const userPrompt = "Does a stale reproducible row still converge?";
 		const responseSequence = "It must be re-embedded under the current model.";
 		const roundFile = `${computeContentHash(userPrompt, responseSequence, [])}.json`;
 
 		writeSession(path.join(sDir, "session.jsonl"), [{ userPrompt, responseSequence }]);
-		fs.writeFileSync(indexPath, `${[encodeVectorIndexLine([1], `${roundFile}:prompt`, "old-model")].join("\n")}\n`);
+		appendIndexRowsToSqlite(roundsDir, [{ filePath: `${roundFile}:prompt`, vector: [1], model: "old-model" }]);
 
 		const logs = logger();
 		const requests: unknown[] = [];
@@ -767,7 +780,7 @@ describe("digest-all script", () => {
 			}),
 		).resolves.toBe(0);
 
-		const rows = loadVectorIndex(indexPath);
+		const rows = readIndexSqliteRows(indexPath);
 		expect(rows.find((e) => e.filePath === `${roundFile}:prompt`)?.model).toBe(DEBUG_EMBEDDING_MODEL);
 		for (const row of rows) {
 			expect(row.model).toBe(DEBUG_EMBEDDING_MODEL);
@@ -785,13 +798,13 @@ describe("digest-all script", () => {
 		fs.mkdirSync(sDir, { recursive: true });
 		const roundsDir = path.join(root, "rounds");
 		fs.mkdirSync(roundsDir, { recursive: true });
-		const indexPath = ownShardPath(roundsDir);
+		const indexPath = ownSqliteArtifactPath(roundsDir);
 		const userPrompt = "Only a legacy combined row exists for this round, with plenty of words to keep the prompt.";
 		const responseSequence = "It must gain current-model rows and then stop being reindexed.";
 		const roundFile = `${computeContentHash(userPrompt, responseSequence, [])}.json`;
 
 		writeSession(path.join(sDir, "session.jsonl"), [{ userPrompt, responseSequence }]);
-		fs.writeFileSync(indexPath, `${[encodeVectorIndexLine([7, 7], `${roundFile}:round`, "old-model")].join("\n")}\n`);
+		appendIndexRowsToSqlite(roundsDir, [{ filePath: `${roundFile}:round`, vector: [7, 7], model: "old-model" }]);
 
 		const logs = logger();
 		const requests: unknown[] = [];
@@ -814,7 +827,7 @@ describe("digest-all script", () => {
 			}),
 		).resolves.toBe(0);
 
-		const rows = loadVectorIndex(indexPath);
+		const rows = readIndexSqliteRows(indexPath);
 		expect(rows.map((e) => e.filePath).sort()).toEqual(
 			[`${roundFile}:prompt`, `${roundFile}:response`, `${roundFile}:round`].sort(),
 		);
@@ -852,7 +865,7 @@ describe("digest-all script", () => {
 			const sessionsDir = tmpDir(); // sweep-only
 			const roundsDir = path.join(root, "rounds");
 			fs.mkdirSync(roundsDir, { recursive: true });
-			const indexPath = ownShardPath(roundsDir);
+			const indexPath = ownSqliteArtifactPath(roundsDir);
 			const userPrompt = "What was recovered?"; // 3 words — under the threshold
 			const responseSequence = "Short prompts never carry prompt-side embeddings on the live path.";
 			const roundFile = `${computeContentHash(userPrompt, responseSequence, [])}.json`;
@@ -860,13 +873,10 @@ describe("digest-all script", () => {
 				path.join(roundsDir, roundFile),
 				JSON.stringify({ userPrompt, responseSequence, toolCalls: [] }),
 			);
-			fs.writeFileSync(
-				indexPath,
-				`${[
-					encodeVectorIndexLine([1], `${roundFile}:prompt`, "old-model"),
-					encodeVectorIndexLine([2], `${roundFile}:response`, "old-model"),
-				].join("\n")}\n`,
-			);
+			appendIndexRowsToSqlite(roundsDir, [
+				{ filePath: `${roundFile}:prompt`, vector: [1], model: "old-model" },
+				{ filePath: `${roundFile}:response`, vector: [2], model: "old-model" },
+			]);
 
 			const requests: unknown[] = [];
 			const logs = logger();
@@ -882,7 +892,7 @@ describe("digest-all script", () => {
 				}),
 			).resolves.toBe(0);
 
-			const rows = loadVectorIndex(indexPath);
+			const rows = readIndexSqliteRows(indexPath);
 			// The stale `:response` is replaced; the unreproducible `:prompt` orphan is
 			// preserved with its own model (never re-stamped — cross-model cosine).
 			expect(rows.find((e) => e.filePath === `${roundFile}:response`)?.model).toBe(DEBUG_EMBEDDING_MODEL);
@@ -921,20 +931,17 @@ describe("digest-all script", () => {
 		fs.mkdirSync(sDir, { recursive: true });
 		const roundsDir = path.join(root, "rounds");
 		fs.mkdirSync(roundsDir, { recursive: true });
-		const indexPath = ownShardPath(roundsDir);
+		const indexPath = ownSqliteArtifactPath(roundsDir);
 		const userPrompt = "A round with current retrieval rows and a stale summary row, long enough to keep the prompt.";
 		const responseSequence = "The summary staleness must not force a reindex.";
 		const roundFile = `${computeContentHash(userPrompt, responseSequence, [])}.json`;
 
 		writeSession(path.join(sDir, "session.jsonl"), [{ userPrompt, responseSequence }]);
-		fs.writeFileSync(
-			indexPath,
-			`${[
-				encodeVectorIndexLine([1], `${roundFile}:prompt`, DEBUG_EMBEDDING_MODEL),
-				encodeVectorIndexLine([2], `${roundFile}:response`, DEBUG_EMBEDDING_MODEL),
-				encodeVectorIndexLine([3], `${roundFile}:summary`, "old-model"),
-			].join("\n")}\n`,
-		);
+		appendIndexRowsToSqlite(roundsDir, [
+			{ filePath: `${roundFile}:prompt`, vector: [1], model: DEBUG_EMBEDDING_MODEL },
+			{ filePath: `${roundFile}:response`, vector: [2], model: DEBUG_EMBEDDING_MODEL },
+			{ filePath: `${roundFile}:summary`, vector: [3], model: "old-model" },
+		]);
 
 		const logs = logger();
 		const requests: unknown[] = [];
@@ -952,7 +959,7 @@ describe("digest-all script", () => {
 
 		expect(requests.length).toBe(0);
 		expect(logs.stderr.join("\n")).not.toContain("Model-mismatched rounds to re-index: 1");
-		const rows = loadVectorIndex(indexPath);
+		const rows = readIndexSqliteRows(indexPath);
 		expect(rows.find((e) => e.filePath === `${roundFile}:summary`)?.model).toBe("old-model");
 	});
 
@@ -970,7 +977,7 @@ describe("digest-all script", () => {
 		fs.mkdirSync(sDir, { recursive: true });
 		const roundsDir = path.join(root, "rounds");
 		fs.mkdirSync(roundsDir, { recursive: true });
-		const indexPath = ownShardPath(roundsDir);
+		const indexPath = ownSqliteArtifactPath(roundsDir);
 		const userPrompt =
 			"A checkpoint round whose prompt is long enough to survive the short-prompt drop under the default threshold.";
 		const responseSequence = "Its summary row is stale but must not force a reindex.";
@@ -984,14 +991,11 @@ describe("digest-all script", () => {
 				summary: { currentTask: "t", progressMade: [], currentState: [], nextSteps: [], keyFindings: [] },
 			}),
 		);
-		fs.writeFileSync(
-			indexPath,
-			`${[
-				encodeVectorIndexLine([1], `${roundFile}:prompt`, DEBUG_EMBEDDING_MODEL),
-				encodeVectorIndexLine([2], `${roundFile}:response`, DEBUG_EMBEDDING_MODEL),
-				encodeVectorIndexLine([3], `${roundFile}:summary`, "old-model"),
-			].join("\n")}\n`,
-		);
+		appendIndexRowsToSqlite(roundsDir, [
+			{ filePath: `${roundFile}:prompt`, vector: [1], model: DEBUG_EMBEDDING_MODEL },
+			{ filePath: `${roundFile}:response`, vector: [2], model: DEBUG_EMBEDDING_MODEL },
+			{ filePath: `${roundFile}:summary`, vector: [3], model: "old-model" },
+		]);
 
 		const logs = logger();
 		const requests: unknown[] = [];
@@ -1009,7 +1013,7 @@ describe("digest-all script", () => {
 
 		expect(requests.length).toBe(0);
 		expect(logs.stderr.join("\n")).not.toContain("Model-mismatched rounds to re-index: 1");
-		const rows = loadVectorIndex(indexPath);
+		const rows = readIndexSqliteRows(indexPath);
 		expect(rows.find((e) => e.filePath === `${roundFile}:summary`)?.model).toBe("old-model");
 	});
 
@@ -1020,7 +1024,7 @@ describe("digest-all script", () => {
 		fs.mkdirSync(sDir, { recursive: true });
 		const roundsDir = path.join(root, "rounds");
 		fs.mkdirSync(roundsDir, { recursive: true });
-		const indexPath = ownShardPath(roundsDir);
+		const indexPath = ownSqliteArtifactPath(roundsDir);
 
 		const userPrompt = "What is the same prompt?";
 		const responseSequence = "The same prompt always returns the same answer.";
@@ -1032,7 +1036,7 @@ describe("digest-all script", () => {
 			path.join(roundsDir, "legacy.json"),
 			JSON.stringify({ userPrompt, responseSequence, toolCalls: [] }),
 		);
-		fs.writeFileSync(indexPath, `${encodeVectorIndexLine([1], "legacy.json:prompt")}\n`);
+		appendIndexRowsToSqlite(roundsDir, [{ filePath: "legacy.json:prompt", vector: [1] }]);
 
 		const logs = logger();
 		const fetchImpl = vi.fn(async () => new Response("should not be called")) as typeof fetch;
@@ -1052,7 +1056,7 @@ describe("digest-all script", () => {
 		const roundFile = `${computeContentHash(userPrompt, responseSequence, [])}.json`;
 		expect(fs.existsSync(path.join(roundsDir, "legacy.json"))).toBe(false);
 		expect(fs.existsSync(path.join(roundsDir, roundFile))).toBe(true);
-		expect(readIndexLines(indexPath)).toEqual([encodeVectorIndexLine([1], `${roundFile}:prompt`)]);
+		expect(readIndexSqliteRows(indexPath)).toEqual([{ filePath: `${roundFile}:prompt`, vector: [1] }]);
 		expect(logs.stderr.join("\n")).toContain(`Migrated stale: legacy.json → ${roundFile}`);
 		expect(logs.stdout.join("\n")).toContain("1 rounds embedded, 0 errors");
 		expect(fetchImpl).not.toHaveBeenCalled();
@@ -1066,7 +1070,7 @@ describe("digest-all script", () => {
 		fs.mkdirSync(s1Dir, { recursive: true });
 		fs.mkdirSync(s2Dir, { recursive: true });
 		const roundsDir = path.join(root, "rounds");
-		const indexPath = ownShardPath(roundsDir);
+		const indexPath = ownSqliteArtifactPath(roundsDir);
 
 		const userPrompt1 = "What is a good prompt?";
 		const resp1 = "A good prompt is clear and specific.";
@@ -1116,7 +1120,7 @@ describe("digest-all script", () => {
 		const sDir = path.join(sessionsDir, "--test");
 		fs.mkdirSync(sDir, { recursive: true });
 		const roundsDir = path.join(root, "rounds");
-		const indexPath = ownShardPath(roundsDir);
+		const indexPath = ownSqliteArtifactPath(roundsDir);
 		const requests: unknown[] = [];
 
 		const longPrompt = `${"A".repeat(10000)}`;
@@ -1159,7 +1163,7 @@ describe("digest-all script", () => {
 		const sDir = path.join(sessionsDir, "--test");
 		fs.mkdirSync(sDir, { recursive: true });
 		const roundsDir = path.join(root, "rounds");
-		const indexPath = ownShardPath(roundsDir);
+		const indexPath = ownSqliteArtifactPath(roundsDir);
 		const requests: unknown[] = [];
 
 		writeSession(path.join(sDir, "session.jsonl"), [
@@ -1209,7 +1213,7 @@ describe("digest-all script", () => {
 		]);
 
 		const roundsDir = path.join(root, "rounds");
-		const indexPath = ownShardPath(roundsDir);
+		const indexPath = ownSqliteArtifactPath(roundsDir);
 		const logs = logger();
 		const requests: unknown[] = [];
 
@@ -1244,7 +1248,7 @@ describe("digest-all script", () => {
 		const root = tmpDir();
 		const _sessionsDir = tmpDir();
 		const roundsDir = path.join(root, "rounds");
-		const indexPath = ownShardPath(roundsDir);
+		const indexPath = ownSqliteArtifactPath(roundsDir);
 
 		const oldKey = process.env.OPENROUTER_API_KEY;
 		const oldFetch = globalThis.fetch;
@@ -1281,7 +1285,7 @@ describe("digest-all script", () => {
 		const sessionsDir = tmpDir(); // no session files at all
 		const roundsDir = path.join(root, "rounds");
 		fs.mkdirSync(roundsDir, { recursive: true });
-		const indexPath = ownShardPath(roundsDir);
+		const indexPath = ownSqliteArtifactPath(roundsDir);
 		const requests: unknown[] = [];
 
 		const userPrompt = "What was recovered after the crash?";
@@ -1314,7 +1318,7 @@ describe("digest-all script", () => {
 
 		// Prompt + response rows embedded; the combined embed call carries no row.
 		expect(requests).toHaveLength(3);
-		expect(loadVectorIndex(indexPath)).toHaveLength(2);
+		expect(readIndexSqliteRows(indexPath)).toHaveLength(2);
 		const written = JSON.parse(fs.readFileSync(path.join(roundsDir, roundFile), "utf-8"));
 		expect(written.recovered).toBe(true);
 		// F2: redriven rounds now carry promptEmbedding — the raw combined vector
@@ -1329,7 +1333,7 @@ describe("digest-all script", () => {
 		const sessionsDir = tmpDir();
 		const roundsDir = path.join(root, "rounds");
 		fs.mkdirSync(roundsDir, { recursive: true });
-		const indexPath = ownShardPath(roundsDir);
+		const indexPath = ownSqliteArtifactPath(roundsDir);
 
 		const userPrompt = "What is swept exactly once?";
 		const responseSequence = "The sweep must not duplicate index rows on re-run.";
@@ -1353,8 +1357,8 @@ describe("digest-all script", () => {
 				stdout: logger().out,
 			}),
 		).resolves.toBe(0);
-		const linesAfterFirst = readIndexLines(indexPath);
-		expect(linesAfterFirst).toHaveLength(2);
+		const rowsAfterFirst = readIndexSqliteRows(indexPath);
+		expect(rowsAfterFirst).toHaveLength(2);
 
 		const secondFetch = vi.fn(async () => new Response("should not be called")) as typeof fetch;
 		const logs = logger();
@@ -1371,7 +1375,7 @@ describe("digest-all script", () => {
 		).resolves.toBe(0);
 
 		expect(secondFetch).not.toHaveBeenCalled();
-		expect(readIndexLines(indexPath)).toEqual(linesAfterFirst);
+		expect(readIndexSqliteRows(indexPath)).toEqual(rowsAfterFirst);
 		expect(logs.stdout.join("\n")).toContain("0 swept from rounds dir");
 	});
 
@@ -1380,7 +1384,7 @@ describe("digest-all script", () => {
 		const sessionsDir = tmpDir();
 		const roundsDir = path.join(root, "rounds");
 		fs.mkdirSync(roundsDir, { recursive: true });
-		const indexPath = ownShardPath(roundsDir);
+		const indexPath = ownSqliteArtifactPath(roundsDir);
 
 		const userPrompt = "A recovered round whose rows survived but whose marker did not.";
 		const responseSequence = "The startup pending counter must agree with what just index can do.";
@@ -1390,14 +1394,11 @@ describe("digest-all script", () => {
 			path.join(roundsDir, roundFile),
 			JSON.stringify({ userPrompt, responseSequence, toolCalls: [], recovered: true }),
 		);
-		fs.writeFileSync(
-			indexPath,
-			`${[
-				encodeVectorIndexLine([0.25, 0.5], `${roundFile}:prompt`, "openai/text-embedding-3-small"),
-				encodeVectorIndexLine([0.75, 0.125], `${roundFile}:response`, "openai/text-embedding-3-small"),
-			].join("\n")}\n`,
-		);
-		const linesBefore = readIndexLines(indexPath);
+		appendIndexRowsToSqlite(roundsDir, [
+			{ filePath: `${roundFile}:prompt`, vector: [0.25, 0.5], model: "openai/text-embedding-3-small" },
+			{ filePath: `${roundFile}:response`, vector: [0.75, 0.125], model: "openai/text-embedding-3-small" },
+		]);
+		const rowsBefore = readIndexSqliteRows(indexPath);
 
 		const fetchImpl = vi.fn(async () => new Response("should not be called")) as typeof fetch;
 		const logs = logger();
@@ -1416,7 +1417,7 @@ describe("digest-all script", () => {
 		// No embed call — healing reuses the existing :response row vector.
 		expect(fetchImpl).not.toHaveBeenCalled();
 		// Index rows are untouched.
-		expect(readIndexLines(indexPath)).toEqual(linesBefore);
+		expect(readIndexSqliteRows(indexPath)).toEqual(rowsBefore);
 		const written = JSON.parse(fs.readFileSync(path.join(roundsDir, roundFile), "utf-8"));
 		expect(written.promptEmbedding).toEqual([0.75, 0.125]);
 		expect(written.recovered).toBe(true);
@@ -1428,7 +1429,7 @@ describe("digest-all script", () => {
 		const sessionsDir = tmpDir();
 		const roundsDir = path.join(root, "rounds");
 		fs.mkdirSync(roundsDir, { recursive: true });
-		const indexPath = ownShardPath(roundsDir);
+		const indexPath = ownSqliteArtifactPath(roundsDir);
 
 		const userPrompt = "A round with a prompt row but no response row.";
 		const responseSequence = "Re-embedded because no truthful vector was available to heal from.";
@@ -1437,10 +1438,9 @@ describe("digest-all script", () => {
 			path.join(roundsDir, roundFile),
 			JSON.stringify({ userPrompt, responseSequence, toolCalls: [], recovered: true }),
 		);
-		fs.writeFileSync(
-			indexPath,
-			`${encodeVectorIndexLine([0.25, 0.5], `${roundFile}:prompt`, "openai/text-embedding-3-small")}\n`,
-		);
+		appendIndexRowsToSqlite(roundsDir, [
+			{ filePath: `${roundFile}:prompt`, vector: [0.25, 0.5], model: "openai/text-embedding-3-small" },
+		]);
 
 		// F1 (issue #140, D1/D2): rows are the retrieval truth, so a round with
 		// current-model rows but no :response row to heal from is a retrieval gap
@@ -1468,7 +1468,7 @@ describe("digest-all script", () => {
 		).resolves.toBe(0);
 
 		expect(fetchImpl).toHaveBeenCalledTimes(3);
-		const rows = loadVectorIndex(indexPath);
+		const rows = readIndexSqliteRows(indexPath);
 		expect(rows.map((e) => e.filePath).sort()).toEqual([`${roundFile}:prompt`, `${roundFile}:response`].sort());
 		const written = JSON.parse(fs.readFileSync(path.join(roundsDir, roundFile), "utf-8"));
 		expect(written.promptEmbedding).toBeDefined();
@@ -1496,7 +1496,7 @@ describe("digest-all script", () => {
 		const sessionsDir = tmpDir();
 		const roundsDir = path.join(root, "rounds");
 		fs.mkdirSync(roundsDir, { recursive: true });
-		const indexPath = ownShardPath(roundsDir);
+		const indexPath = ownSqliteArtifactPath(roundsDir);
 
 		fs.writeFileSync(path.join(roundsDir, "corrupt.json"), "{not json");
 		fs.writeFileSync(path.join(roundsDir, "no-prompt.json"), JSON.stringify({ responseSequence: "orphan" }));
@@ -1516,7 +1516,7 @@ describe("digest-all script", () => {
 		).resolves.toBe(0);
 
 		expect(fetchImpl).not.toHaveBeenCalled();
-		expect(loadVectorIndex(indexPath)).toHaveLength(0);
+		expect(readIndexSqliteRows(indexPath)).toHaveLength(0);
 		expect(logs.stderr.join("\n")).toContain("Skipping unreadable round file: corrupt.json");
 		expect(logs.stderr.join("\n")).toContain("Skipping invalid round file: no-prompt.json");
 		expect(logs.stdout.join("\n")).toContain("0 swept from rounds dir");
@@ -1532,7 +1532,7 @@ describe("digest-all script", () => {
 		const sessionsDir = tmpDir();
 		const roundsDir = path.join(root, "rounds");
 		fs.mkdirSync(roundsDir, { recursive: true });
-		const indexPath = ownShardPath(roundsDir);
+		const indexPath = ownSqliteArtifactPath(roundsDir);
 
 		// One round the sweep cannot resolve, one it can.
 		fs.writeFileSync(path.join(roundsDir, "broken.json"), "{not json");
@@ -1571,7 +1571,7 @@ describe("digest-all script", () => {
 		expect(logs.stdout.join("\n")).toContain("1 non-convergent round");
 		expect(logs.stdout.join("\n")).toContain("• broken.json");
 		expect(
-			loadVectorIndex(indexPath)
+			readIndexSqliteRows(indexPath)
 				.map((e) => e.filePath)
 				.sort(),
 		).toEqual([`${roundFile}:prompt`, `${roundFile}:response`].sort());
@@ -1602,7 +1602,7 @@ describe("digest-all script", () => {
 		const sessionsDir = tmpDir();
 		const roundsDir = path.join(root, "rounds");
 		fs.mkdirSync(roundsDir, { recursive: true });
-		const indexPath = ownShardPath(roundsDir);
+		const indexPath = ownSqliteArtifactPath(roundsDir);
 		const requests: unknown[] = [];
 
 		// F5 shape: parseable JSON whose missing fields would throw inside
@@ -1640,7 +1640,7 @@ describe("digest-all script", () => {
 		// The well-formed round is embedded (prompt + response rows, 3 embed calls
 		// including the combined vector); the bad file is named on stderr.
 		expect(requests).toHaveLength(3);
-		expect(loadVectorIndex(indexPath)).toHaveLength(2);
+		expect(readIndexSqliteRows(indexPath)).toHaveLength(2);
 		expect(logs.stderr.join("\n")).toContain("Skipping invalid round file: incomplete.json");
 		expect(logs.stdout.join("\n")).toContain("1 swept from rounds dir");
 		expect(logs.stdout.join("\n")).toContain("1 rounds embedded, 0 errors");
@@ -1651,7 +1651,7 @@ describe("digest-all script", () => {
 		const sessionsDir = tmpDir();
 		const roundsDir = path.join(root, "rounds");
 		fs.mkdirSync(roundsDir, { recursive: true });
-		const indexPath = ownShardPath(roundsDir);
+		const indexPath = ownSqliteArtifactPath(roundsDir);
 		const requests: unknown[] = [];
 
 		// F3 shape: Array.isArray passes, but a null element throws in
@@ -1690,7 +1690,7 @@ describe("digest-all script", () => {
 		).resolves.toBe(0); // a fatal abort would reject instead of resolving 0
 
 		expect(requests).toHaveLength(3);
-		expect(loadVectorIndex(indexPath)).toHaveLength(2);
+		expect(readIndexSqliteRows(indexPath)).toHaveLength(2);
 		expect(logs.stderr.join("\n")).toContain("Skipping invalid round file: null-tool.json");
 		expect(logs.stdout.join("\n")).toContain("1 swept from rounds dir");
 		expect(logs.stdout.join("\n")).toContain("1 rounds embedded, 0 errors");
@@ -1701,7 +1701,7 @@ describe("digest-all script", () => {
 		const sessionsDir = tmpDir();
 		const roundsDir = path.join(root, "rounds");
 		fs.mkdirSync(roundsDir, { recursive: true });
-		const indexPath = ownShardPath(roundsDir);
+		const indexPath = ownSqliteArtifactPath(roundsDir);
 
 		// Recovered round (no session JSONL) forces the sweep -> processRound path,
 		// which performs both writes under test: the round file, then the
@@ -1763,18 +1763,18 @@ describe("digest-all script", () => {
 		const sessionsDir = tmpDir(); // no session files: force the rounds-dir sweep
 		const roundsDir = path.join(root, "rounds");
 		fs.mkdirSync(roundsDir, { recursive: true });
-		const indexPath = ownShardPath(roundsDir);
+		const indexPath = ownSqliteArtifactPath(roundsDir);
 
-		// Seed an existing own shard so the run genuinely reads it (a missing file
-		// read would also count, but a populated index exercises the dedup path).
-		fs.writeFileSync(
-			indexPath,
-			`${encodeVectorIndexLine(
-				[0.1, 0.2],
-				"00000000000000000000000000000000.json:prompt",
-				"openai/text-embedding-3-small",
-			)}\n`,
-		);
+		// Seed an existing own artifact so the run genuinely reads it (a missing
+		// artifact read would also count, but a populated index exercises the
+		// dedup path).
+		appendIndexRowsToSqlite(roundsDir, [
+			{
+				filePath: "00000000000000000000000000000000.json:prompt",
+				vector: [0.1, 0.2],
+				model: "openai/text-embedding-3-small",
+			},
+		]);
 		// Seed a valid bm25 sidecar so the run's single load actually reads it
 		// (loadBm25Index skips a missing file without a read).
 		fs.writeFileSync(
@@ -1814,8 +1814,8 @@ describe("digest-all script", () => {
 			vectors.push([i + 1, 0], [0, i + 1], [i + 1, i + 1]);
 		}
 
-		const { fsImpl, opens, writes, reads } = spyFs();
-		await expect(
+		const { fsImpl, writes, reads } = spyFs();
+		const sql = await withIndexSqlCount(() =>
 			runDigestAll({
 				sessionsDir,
 				roundsDir,
@@ -1826,15 +1826,16 @@ describe("digest-all script", () => {
 				stdout: logger().out,
 				stderr: logger().err,
 			}),
-		).resolves.toBe(0);
+		);
+		expect(sql.result).toBe(0);
 
 		return {
 			// The flush stages to a tmp file and renames (decision 015): count the
 			// staged write of the bm25 artifact.
 			bm25Writes: writes.filter((w) => w.startsWith(`${ownBm25IndexPath(roundsDir, os.hostname())}.tmp.`)).length,
-			// One full-index load = one openSync; readSync fires per chunk, so it
-			// is not a load counter.
-			indexReads: opens.filter((r) => r === indexPath).length,
+			// One full-index load = one full-row SELECT on the store (the SQLite
+			// form of the fs-level open counter).
+			indexReads: sql.indexReads,
 			bm25Reads: reads.filter((r) => r === ownBm25IndexPath(roundsDir, os.hostname())).length,
 			toolIndexReads: reads.filter((r) => r === ownToolIndexPath(roundsDir, os.hostname())).length,
 		};
@@ -1848,7 +1849,7 @@ describe("digest-all script", () => {
 		const sessionsDir = tmpDir(); // no session files: force the rounds-dir sweep
 		const roundsDir = path.join(root, "rounds");
 		fs.mkdirSync(roundsDir, { recursive: true });
-		const indexPath = ownShardPath(roundsDir);
+		const indexPath = ownSqliteArtifactPath(roundsDir);
 
 		// A round only present in the legacy BM25 artifact — its round file is
 		// gone from disk (e.g. swept/migrated elsewhere), so the sweep must not
@@ -1931,13 +1932,13 @@ describe("digest-all script", () => {
 		const sessionsDir = tmpDir(); // no session files: force the rounds-dir sweep
 		const roundsDir = path.join(root, "rounds");
 		fs.mkdirSync(roundsDir, { recursive: true });
-		const indexPath = ownShardPath(roundsDir);
+		const indexPath = ownSqliteArtifactPath(roundsDir);
 
 		const oldModel = "old-model";
-		const seedRows: string[] = [
+		const seedRows: Array<{ filePath: string; vector: number[]; model: string }> = [
 			// Orphan: points at a round file that never exists. Must survive the
 			// reindex with its original vector AND its original model (F1 guard).
-			encodeVectorIndexLine([7, 7], "unrelated.json:prompt", oldModel),
+			{ filePath: "unrelated.json:prompt", vector: [7, 7], model: oldModel },
 		];
 		const vectors: number[][] = [];
 		for (let i = 0; i < roundCount; i++) {
@@ -1949,17 +1950,17 @@ describe("digest-all script", () => {
 				JSON.stringify({ userPrompt, responseSequence, toolCalls: [], recovered: true }),
 			);
 			seedRows.push(
-				encodeVectorIndexLine([i, 0], `${roundFile}:prompt`, oldModel),
-				encodeVectorIndexLine([0, i], `${roundFile}:response`, oldModel),
+				{ filePath: `${roundFile}:prompt`, vector: [i, 0], model: oldModel },
+				{ filePath: `${roundFile}:response`, vector: [0, i], model: oldModel },
 			);
 			// prompt, response, combined — one embedding fetch each per round.
 			vectors.push([i + 1, 0], [0, i + 1], [i + 1, i + 1]);
 		}
-		fs.writeFileSync(indexPath, `${seedRows.join("\n")}\n`);
+		appendIndexRowsToSqlite(roundsDir, seedRows);
 
 		const requests: unknown[] = [];
-		const { fsImpl, opens, renames } = spyFs();
-		await expect(
+		const { fsImpl } = spyFs();
+		const first = await withIndexSqlCount(() =>
 			runDigestAll({
 				sessionsDir,
 				roundsDir,
@@ -1970,14 +1971,16 @@ describe("digest-all script", () => {
 				stdout: logger().out,
 				stderr: logger().err,
 			}),
-		).resolves.toBe(0);
-		const indexBytes = fs.readFileSync(indexPath, "utf-8");
+		);
+		expect(first.result).toBe(0);
+		const indexBytes = JSON.stringify(readIndexSqliteRows(indexPath));
 
 		// Second run: everything is current-model, so nothing re-embeds and the
-		// batch must not dirty the index — bytes stay exactly as run 1 left them.
+		// batch must not dirty the index — the rows stay exactly as run 1 left
+		// them (the run skips the flush entirely).
 		const secondRequests: unknown[] = [];
 		const second = spyFs();
-		await expect(
+		const secondSql = await withIndexSqlCount(() =>
 			runDigestAll({
 				sessionsDir,
 				roundsDir,
@@ -1988,20 +1991,21 @@ describe("digest-all script", () => {
 				stdout: logger().out,
 				stderr: logger().err,
 			}),
-		).resolves.toBe(0);
+		);
+		expect(secondSql.result).toBe(0);
 
 		return {
 			indexPath,
-			// One full-index load = one openSync; readSync fires per chunk, so it
-			// is not a load counter.
-			indexReads: opens.filter((r) => r === indexPath).length,
-			indexWrites: renames.filter(([, to]) => to === indexPath).length,
+			// One full-index load = one full-row SELECT on the store; the flush's
+			// baseline re-read is the second.
+			indexReads: first.indexReads,
+			indexWrites: first.indexWrites,
 			embeddingCalls: requests.length,
 			indexBytes,
 			secondRun: {
 				embeddingCalls: secondRequests.length,
-				indexWrites: second.renames.filter(([, to]) => to === indexPath).length,
-				indexBytes: fs.readFileSync(indexPath, "utf-8"),
+				indexWrites: secondSql.indexWrites,
+				indexBytes: JSON.stringify(readIndexSqliteRows(indexPath)),
 			},
 		};
 	}
@@ -2011,13 +2015,12 @@ describe("digest-all script", () => {
 		const medium = await runModelChangeFixture(4);
 		const large = await runModelChangeFixture(8);
 
-		// O(1) evidence: full-index opens stay constant in N — one for the
-		// initial in-memory load (issue #139) and one for the final locked
-		// re-read that merges rows appended during the sweep (decision 005).
-		// The trailing summary count comes from the in-memory rows, so it costs
-		// no extra full-index read (per-chunk readSync granularity is why opens,
-		// not reads, count). The single full-index write is the one tmp+rename
-		// flush.
+		// O(1) evidence: whole-index loads stay constant in N — one for the
+		// initial in-memory load (issue #139) and one for the final rewrite's
+		// baseline re-read that merges rows appended during the sweep (decision
+		// 005). The trailing summary count comes from the in-memory rows, so it
+		// costs no extra full-index read. The single whole-index write is the one
+		// wholesale rewrite.
 		expect(small.indexReads).toBe(2);
 		expect(medium.indexReads).toBe(2);
 		expect(large.indexReads).toBe(2);
@@ -2029,13 +2032,13 @@ describe("digest-all script", () => {
 		// I/O got cheaper, not the work.
 		expect(large.embeddingCalls).toBe(24);
 
-		// The orphan row survives the flush with its original vector AND its
+		// The orphan row survives the rewrite with its original vector AND its
 		// original (stale) model — a re-stamp would be a cross-model relabel (F1).
-		const orphan = loadVectorIndex(large.indexPath).find((e) => e.filePath === "unrelated.json:prompt");
+		const orphan = readIndexSqliteRows(large.indexPath).find((e) => e.filePath === "unrelated.json:prompt");
 		expect(orphan).toEqual({ vector: [7, 7], filePath: "unrelated.json:prompt", model: "old-model" });
 
 		// Second run converges: zero embedding calls, no index rewrite, and the
-		// on-disk rows are byte-identical to what run 1 produced.
+		// stored rows are identical to what run 1 produced.
 		expect(large.secondRun.embeddingCalls).toBe(0);
 		expect(large.secondRun.indexWrites).toBe(0);
 		expect(large.secondRun.indexBytes).toBe(large.indexBytes);
@@ -2049,7 +2052,7 @@ describe("digest-all script", () => {
 			const sessionsDir = tmpDir(); // sweep-only
 			const roundsDir = path.join(root, "rounds");
 			fs.mkdirSync(roundsDir, { recursive: true });
-			const indexPath = ownShardPath(roundsDir);
+			const indexPath = ownSqliteArtifactPath(roundsDir);
 			const requests: unknown[] = [];
 
 			const userPrompt = "What was recovered?"; // 3 words — under the threshold
@@ -2071,7 +2074,7 @@ describe("digest-all script", () => {
 				}),
 			).resolves.toBe(0);
 
-			const index = loadVectorIndex(indexPath);
+			const index = readIndexSqliteRows(indexPath);
 			expect(index.map((e) => e.filePath)).toEqual([`${roundFile}:response`]);
 			const written = JSON.parse(fs.readFileSync(path.join(roundsDir, roundFile), "utf-8"));
 			expect(written.promptEmbedding).toEqual([1, 0]); // normalized response vector
@@ -2087,7 +2090,7 @@ describe("digest-all script", () => {
 		const sessionsDir = tmpDir();
 		const roundsDir = path.join(root, "rounds");
 		fs.mkdirSync(roundsDir, { recursive: true });
-		const indexPath = ownShardPath(roundsDir);
+		const indexPath = ownSqliteArtifactPath(roundsDir);
 		const requests: unknown[] = [];
 
 		const userPrompt = "Where did the checkpoint stand?";
@@ -2124,7 +2127,7 @@ describe("digest-all script", () => {
 			}),
 		).resolves.toBe(0);
 
-		const index = loadVectorIndex(indexPath);
+		const index = readIndexSqliteRows(indexPath);
 		expect(index.map((e) => e.filePath)).toEqual([
 			`${roundFile}:prompt`,
 			`${roundFile}:response`,
@@ -2155,7 +2158,7 @@ describe("digest-all script", () => {
 			runDigestAll({
 				sessionsDir: tmpDir(), // no session files — sweep only
 				roundsDir: roundsDirA,
-				indexPath: ownShardPath(roundsDirA),
+				indexPath: ownSqliteArtifactPath(roundsDirA),
 				apiKey: "key",
 				fetchImpl: embeddingFetch(
 					[
@@ -2170,7 +2173,7 @@ describe("digest-all script", () => {
 			}),
 		).resolves.toBe(0);
 		const inputsA = requestsA.map((r) => (r as { body: { input: string } }).body.input);
-		const rowsA = loadVectorIndex(ownShardPath(roundsDirA));
+		const rowsA = readIndexSqliteRows(ownSqliteArtifactPath(roundsDirA));
 		const writtenA = JSON.parse(fs.readFileSync(path.join(roundsDirA, roundFile), "utf-8"));
 
 		// Path B: startup recovery embedding (injected embeds).
@@ -2269,7 +2272,7 @@ describe("digest-all script", () => {
 			const sDir = path.join(sessionsDir, "--test");
 			fs.mkdirSync(sDir, { recursive: true });
 			const roundsDir = path.join(root, "rounds");
-			const indexPath = ownShardPath(roundsDir);
+			const indexPath = ownSqliteArtifactPath(roundsDir);
 
 			writeSessionWithToolCall(
 				path.join(sDir, "session.jsonl"),
@@ -2306,7 +2309,7 @@ describe("digest-all script", () => {
 			fs.mkdirSync(sDir, { recursive: true });
 			const roundsDir = path.join(root, "rounds");
 			fs.mkdirSync(roundsDir, { recursive: true });
-			const indexPath = ownShardPath(roundsDir);
+			const indexPath = ownSqliteArtifactPath(roundsDir);
 
 			writeSessionWithToolCall(
 				path.join(sDir, "session.jsonl"),
@@ -2331,8 +2334,11 @@ describe("digest-all script", () => {
 			expect(loadToolIndex(toolIndexPath)).toHaveLength(1);
 
 			// Force a model mismatch so the round is re-processed on the next run.
-			const lines = fs.readFileSync(indexPath, "utf-8").trim().split("\n");
-			fs.writeFileSync(indexPath, `${lines.map((l) => `${l},old-model`).join("\n")}\n`);
+			const rows = readIndexSqliteRows(indexPath);
+			rewriteOwnIndexSqlite(
+				roundsDir,
+				rows.map((row) => ({ ...row, model: "old-model" })),
+			);
 
 			await runDigestAll({
 				sessionsDir,
@@ -2413,10 +2419,14 @@ describe("digest-all shard isolation (issue #149)", () => {
 		writeSession(path.join(sDir, "session.jsonl"), [{ userPrompt, responseSequence }]);
 		const roundFile = `${computeContentHash(userPrompt, responseSequence, [])}.json`;
 
-		// A shard owned by another host — this host never rewrites it.
-		const foreignShard = path.join(roundsDir, "index.host-b");
-		const foreignBytes = `${encodeVectorIndexLine([9], "foreign.json:prompt", DEBUG_EMBEDDING_MODEL)}\n`;
-		fs.writeFileSync(foreignShard, foreignBytes);
+		// An artifact owned by another host — this host never rewrites it.
+		const foreignShard = path.join(roundsDir, "index.host-b.sqlite");
+		appendIndexRowsToSqlite(
+			roundsDir,
+			[{ filePath: "foreign.json:prompt", vector: [9], model: DEBUG_EMBEDDING_MODEL }],
+			{ hostname: "host-b" },
+		);
+		const foreignBytes = fs.readFileSync(foreignShard);
 
 		const logs = logger();
 		const requests: unknown[] = [];
@@ -2424,7 +2434,7 @@ describe("digest-all shard isolation (issue #149)", () => {
 			runDigestAll({
 				sessionsDir,
 				roundsDir,
-				indexPath: ownShardPath(roundsDir, "host-a"),
+				indexPath: ownSqliteArtifactPath(roundsDir, { hostname: "host-a" }),
 				hostname: "host-a",
 				apiKey: "key",
 				fetchImpl: embeddingFetch(
@@ -2439,8 +2449,8 @@ describe("digest-all shard isolation (issue #149)", () => {
 			}),
 		).resolves.toBe(0);
 
-		expect(fs.readFileSync(foreignShard, "utf-8")).toBe(foreignBytes);
-		const ownRows = loadVectorIndex(ownShardPath(roundsDir, "host-a"));
+		expect(fs.readFileSync(foreignShard)).toEqual(foreignBytes);
+		const ownRows = readIndexSqliteRows(ownSqliteArtifactPath(roundsDir, { hostname: "host-a" }));
 		expect(ownRows.map((row) => row.filePath)).toEqual([`${roundFile}:prompt`, `${roundFile}:response`]);
 	});
 
@@ -2456,12 +2466,16 @@ describe("digest-all shard isolation (issue #149)", () => {
 			JSON.stringify({ userPrompt, responseSequence, toolCalls: [] }),
 		);
 
-		const foreignShard = path.join(roundsDir, "index.host-b");
-		const foreignBytes = `${[
-			encodeVectorIndexLine([1], `${roundFile}:prompt`, DEBUG_EMBEDDING_MODEL),
-			encodeVectorIndexLine([2], `${roundFile}:response`, DEBUG_EMBEDDING_MODEL),
-		].join("\n")}\n`;
-		fs.writeFileSync(foreignShard, foreignBytes);
+		const foreignShard = path.join(roundsDir, "index.host-b.sqlite");
+		appendIndexRowsToSqlite(
+			roundsDir,
+			[
+				{ filePath: `${roundFile}:prompt`, vector: [1], model: DEBUG_EMBEDDING_MODEL },
+				{ filePath: `${roundFile}:response`, vector: [2], model: DEBUG_EMBEDDING_MODEL },
+			],
+			{ hostname: "host-b" },
+		);
+		const foreignBytes = fs.readFileSync(foreignShard);
 
 		const logs = logger();
 		const requests: unknown[] = [];
@@ -2469,7 +2483,7 @@ describe("digest-all shard isolation (issue #149)", () => {
 			runDigestAll({
 				sessionsDir,
 				roundsDir,
-				indexPath: ownShardPath(roundsDir, "host-a"),
+				indexPath: ownSqliteArtifactPath(roundsDir, { hostname: "host-a" }),
 				hostname: "host-a",
 				apiKey: "key",
 				fetchImpl: embeddingFetch([], requests),
@@ -2478,10 +2492,11 @@ describe("digest-all shard isolation (issue #149)", () => {
 			}),
 		).resolves.toBe(0);
 
-		// The sweep-time guard spans every shard: no embedding call, no own shard.
+		// The sweep-time guard spans every artifact: no embedding call, and the own
+		// artifact stays empty (created by the run's adopt step, never written).
 		expect(requests).toHaveLength(0);
-		expect(fs.readFileSync(foreignShard, "utf-8")).toBe(foreignBytes);
-		expect(fs.existsSync(ownShardPath(roundsDir, "host-a"))).toBe(false);
+		expect(fs.readFileSync(foreignShard)).toEqual(foreignBytes);
+		expect(countIndexSqliteRows(ownSqliteArtifactPath(roundsDir, { hostname: "host-a" }))).toBe(0);
 	});
 
 	it("adopts the legacy index.csv on the first sweep write", async () => {
@@ -2492,7 +2507,8 @@ describe("digest-all shard isolation (issue #149)", () => {
 		const roundFile = `${computeContentHash(userPrompt, responseSequence, [])}.json`;
 
 		const legacyPath = path.join(roundsDir, "index.csv");
-		fs.writeFileSync(legacyPath, `${encodeVectorIndexLine([5], "legacy.json:prompt", DEBUG_EMBEDDING_MODEL)}\n`);
+		// Headerless legacy CSV row — converted by the run's first write (A-2).
+		fs.writeFileSync(legacyPath, `WzVd,legacy.json:prompt\n`);
 
 		const logs = logger();
 		const requests: unknown[] = [];
@@ -2500,7 +2516,7 @@ describe("digest-all shard isolation (issue #149)", () => {
 			runDigestAll({
 				sessionsDir,
 				roundsDir,
-				indexPath: ownShardPath(roundsDir, "host-a"),
+				indexPath: ownSqliteArtifactPath(roundsDir, { hostname: "host-a" }),
 				hostname: "host-a",
 				apiKey: "key",
 				fetchImpl: embeddingFetch(
@@ -2515,9 +2531,9 @@ describe("digest-all shard isolation (issue #149)", () => {
 			}),
 		).resolves.toBe(0);
 
-		// The legacy file was renamed away and its rows now live in the own shard.
+		// The legacy file was renamed away and its rows now live in the own artifact.
 		expect(fs.existsSync(legacyPath)).toBe(false);
-		const ownRows = loadVectorIndex(ownShardPath(roundsDir, "host-a"));
+		const ownRows = readIndexSqliteRows(ownSqliteArtifactPath(roundsDir, { hostname: "host-a" }));
 		expect(ownRows.map((row) => row.filePath)).toEqual([
 			"legacy.json:prompt",
 			`${roundFile}:prompt`,
@@ -2551,22 +2567,27 @@ describe("digest-all per-shard staleness (issue #149 OI-5)", () => {
 		const roundFile = `${computeContentHash(userPrompt, responseSequence, [])}.json`;
 
 		// The own shard holds the round under an old model.
-		const ownShard = ownShardPath(roundsDir, "host-a");
-		fs.writeFileSync(
-			ownShard,
-			`${[
-				encodeVectorIndexLine([1], `${roundFile}:prompt`, STALE_MODEL),
-				encodeVectorIndexLine([2], `${roundFile}:response`, STALE_MODEL),
-			].join("\n")}\n`,
+		const ownShard = ownSqliteArtifactPath(roundsDir, { hostname: "host-a" });
+		appendIndexRowsToSqlite(
+			roundsDir,
+			[
+				{ filePath: `${roundFile}:prompt`, vector: [1], model: STALE_MODEL },
+				{ filePath: `${roundFile}:response`, vector: [2], model: STALE_MODEL },
+			],
+			{ hostname: "host-a" },
 		);
 
-		// A foreign shard already holds the same round under the current model.
-		const foreignShard = path.join(roundsDir, "index.host-b");
-		const foreignBytes = `${[
-			encodeVectorIndexLine([3], `${roundFile}:prompt`, DEBUG_EMBEDDING_MODEL),
-			encodeVectorIndexLine([4], `${roundFile}:response`, DEBUG_EMBEDDING_MODEL),
-		].join("\n")}\n`;
-		fs.writeFileSync(foreignShard, foreignBytes);
+		// A foreign artifact already holds the same round under the current model.
+		const foreignShard = path.join(roundsDir, "index.host-b.sqlite");
+		appendIndexRowsToSqlite(
+			roundsDir,
+			[
+				{ filePath: `${roundFile}:prompt`, vector: [3], model: DEBUG_EMBEDDING_MODEL },
+				{ filePath: `${roundFile}:response`, vector: [4], model: DEBUG_EMBEDDING_MODEL },
+			],
+			{ hostname: "host-b" },
+		);
+		const foreignBytes = fs.readFileSync(foreignShard);
 
 		const logs = logger();
 		const requests: unknown[] = [];
@@ -2592,12 +2613,12 @@ describe("digest-all per-shard staleness (issue #149 OI-5)", () => {
 		// The stale own-shard row forced a re-embed even though the merged view
 		// was covered by the foreign shard's current-model rows.
 		expect(requests.length).toBeGreaterThan(0);
-		const ownRows = loadVectorIndex(ownShard);
+		const ownRows = readIndexSqliteRows(ownShard);
 		expect(ownRows.map((row) => row.filePath).sort()).toEqual([`${roundFile}:prompt`, `${roundFile}:response`]);
 		expect(ownRows.every((row) => row.model === DEBUG_EMBEDDING_MODEL)).toBe(true);
 
 		// The foreign shard is read-only for this host.
-		expect(fs.readFileSync(foreignShard, "utf-8")).toBe(foreignBytes);
+		expect(fs.readFileSync(foreignShard)).toEqual(foreignBytes);
 	});
 
 	it("converges — a second sweep spends no embedding call", async () => {
@@ -2607,11 +2628,17 @@ describe("digest-all per-shard staleness (issue #149 OI-5)", () => {
 		writeSession(path.join(sDir, "session.jsonl"), [{ userPrompt, responseSequence }]);
 		const roundFile = `${computeContentHash(userPrompt, responseSequence, [])}.json`;
 
-		const ownShard = ownShardPath(roundsDir, "host-a");
-		fs.writeFileSync(ownShard, `${encodeVectorIndexLine([1], `${roundFile}:response`, STALE_MODEL)}\n`);
-		const foreignShard = path.join(roundsDir, "index.host-b");
-		const foreignBytes = `${encodeVectorIndexLine([3], `${roundFile}:response`, DEBUG_EMBEDDING_MODEL)}\n`;
-		fs.writeFileSync(foreignShard, foreignBytes);
+		const ownShard = ownSqliteArtifactPath(roundsDir, { hostname: "host-a" });
+		appendIndexRowsToSqlite(roundsDir, [{ filePath: `${roundFile}:response`, vector: [1], model: STALE_MODEL }], {
+			hostname: "host-a",
+		});
+		const foreignShard = path.join(roundsDir, "index.host-b.sqlite");
+		appendIndexRowsToSqlite(
+			roundsDir,
+			[{ filePath: `${roundFile}:response`, vector: [3], model: DEBUG_EMBEDDING_MODEL }],
+			{ hostname: "host-b" },
+		);
+		const foreignBytes = fs.readFileSync(foreignShard);
 
 		const logs = logger();
 		const firstRequests: unknown[] = [];
@@ -2644,6 +2671,6 @@ describe("digest-all per-shard staleness (issue #149 OI-5)", () => {
 			}),
 		).resolves.toBe(0);
 		expect(secondRequests).toHaveLength(0);
-		expect(fs.readFileSync(foreignShard, "utf-8")).toBe(foreignBytes);
+		expect(fs.readFileSync(foreignShard)).toEqual(foreignBytes);
 	});
 });

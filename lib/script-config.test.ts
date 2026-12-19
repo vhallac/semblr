@@ -4,6 +4,8 @@ import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { readForeignBacklog } from "./foreign-backlog.ts";
 import { encodeVectorIndexLine } from "./index-io.ts";
+import { ensureOwnIndexArtifact } from "./index-sqlite-adopt.ts";
+import { appendIndexRowsToSqlite, appendIndexRowToSqlite, readIndexSqliteRows } from "./index-sqlite-write.ts";
 import { appendLineWithLock } from "./index-storage.ts";
 import { reportForeignShards, resolveScriptIndexContext } from "./script-config.ts";
 import { loadSemblrConfig, type SemblrConfig } from "./semblr-config.ts";
@@ -58,40 +60,77 @@ describe("resolveScriptIndexContext", () => {
 		expect(index.ownShardPath).toBe(path.join(indexDir, "index.host-a"));
 	});
 
-	it("reads the merged view across every shard", () => {
-		fs.writeFileSync(path.join(roundsDir, "index.host-a"), `${encodeVectorIndexLine([1], "a.json:prompt")}\n`);
-		fs.writeFileSync(path.join(roundsDir, "index.host-b"), `${encodeVectorIndexLine([2], "b.json:prompt")}\n`);
+	it("reads the merged view across every host's SQLite artifact (issue #158 unit-018)", () => {
+		appendIndexRowsToSqlite(roundsDir, [{ filePath: "a.json:prompt", vector: [1], model: "m1" }], {
+			hostname: "host-a",
+		});
+		appendIndexRowsToSqlite(roundsDir, [{ filePath: "b.json:prompt", vector: [2], model: "m1" }], {
+			hostname: "host-b",
+		});
 		const index = resolveScriptIndexContext(config, roundsDir, undefined, { hostname: "host-a" });
 
-		expect(index.shards.map((shard) => path.basename(shard))).toEqual(["index.host-a", "index.host-b"]);
-		expect(index.readMergedLines()).toHaveLength(2);
+		// Sorted artifact order: host-a before host-b.
 		expect(index.readMergedEntries().map((entry) => entry.filePath)).toEqual(["a.json:prompt", "b.json:prompt"]);
-		// The own shard alone holds only this host's rows.
-		expect(index.readOwnLines()).toHaveLength(1);
+		expect(index.ownArtifactPath).toBe(path.join(roundsDir, "index.host-a.sqlite"));
 	});
 
-	it("appends rows to the host's own shard only", () => {
-		const foreignPath = path.join(roundsDir, "index.host-b");
-		fs.writeFileSync(foreignPath, `${encodeVectorIndexLine([2], "b.json:prompt")}\n`);
-		const foreignBefore = fs.readFileSync(foreignPath, "utf-8");
+	it("appends rows to the host's own SQLite artifact only (issue #158 unit-018)", () => {
+		appendIndexRowToSqlite(
+			roundsDir,
+			{ filePath: "b.json:prompt", vector: [2], model: "m1" },
+			{ hostname: "host-b" },
+		);
+		const foreignPath = path.join(roundsDir, "index.host-b.sqlite");
+		const foreignBefore = fs.readFileSync(foreignPath);
 		const index = resolveScriptIndexContext(config, roundsDir, undefined, { hostname: "host-a" });
 
 		index.appendRow("new.json:prompt", [1], "test-model");
 
-		expect(fs.readFileSync(foreignPath, "utf-8")).toBe(foreignBefore);
-		expect(index.readOwnLines()).toHaveLength(1);
-		expect(index.readMergedLines()).toHaveLength(2);
+		expect(fs.readFileSync(foreignPath)).toEqual(foreignBefore);
+		expect(readIndexSqliteRows(index.ownArtifactPath)).toEqual([
+			{ filePath: "new.json:prompt", vector: [1], model: "test-model" },
+		]);
+		// Merged view spans both artifacts, own first in sorted order.
+		expect(index.readMergedEntries().map((entry) => entry.filePath)).toEqual(["new.json:prompt", "b.json:prompt"]);
 	});
 
-	it("adopts a legacy index.csv on the first write (Q1 option b)", () => {
+	it("sees converted legacy rows after adoption and appends into the own artifact (issue #158 unit-018)", () => {
 		fs.writeFileSync(path.join(roundsDir, "index.csv"), `${encodeVectorIndexLine([1], "legacy.json:prompt")}\n`);
+		// The first write's adoption converts the legacy CSV into the own
+		// artifact (A-2); the context's merged read then sees every row.
+		ensureOwnIndexArtifact(roundsDir, { hostname: "host-a" });
 		const index = resolveScriptIndexContext(config, roundsDir, undefined, { hostname: "host-a" });
 
 		index.appendRow("new.json:prompt", [2], "test-model");
 
 		expect(fs.existsSync(path.join(roundsDir, "index.csv"))).toBe(false);
-		expect(index.readMergedLines()).toHaveLength(2);
-		expect(index.readOwnLines()).toHaveLength(2);
+		expect(
+			index
+				.readMergedEntries()
+				.map((entry) => entry.filePath)
+				.sort(),
+		).toEqual(["legacy.json:prompt", "new.json:prompt"]);
+	});
+
+	it("migrates the own artifact's stale-file prefix under lock (issue #158 unit-018)", () => {
+		appendIndexRowsToSqlite(
+			roundsDir,
+			[
+				{ filePath: "stale111.json:prompt", vector: [1], model: "m1" },
+				{ filePath: "other.json:prompt", vector: [2], model: "m1" },
+			],
+			{ hostname: "host-a" },
+		);
+		const index = resolveScriptIndexContext(config, roundsDir, undefined, { hostname: "host-a" });
+
+		index.migrateOwnRows("stale111.json", "fresh222.json");
+
+		expect(
+			index
+				.readMergedEntries()
+				.map((entry) => entry.filePath)
+				.sort(),
+		).toEqual(["fresh222.json:prompt", "other.json:prompt"]);
 	});
 
 	it("rewrites only the own shard (a foreign shard stays byte-identical)", () => {
@@ -229,11 +268,15 @@ describe("resolveScriptIndexContext", () => {
 		expect(fs.existsSync(path.join(roundsDir, "index.host-a"))).toBe(before);
 	});
 
-	it("reports foreign shards that still reference a round file", () => {
-		fs.writeFileSync(path.join(roundsDir, "index.host-b"), `${encodeVectorIndexLine([2], "old.json:prompt")}\n`);
+	it("reports foreign SQLite artifacts that still reference a round file (issue #158 unit-018)", () => {
+		appendIndexRowToSqlite(
+			roundsDir,
+			{ filePath: "old.json:prompt", vector: [2], model: "m1" },
+			{ hostname: "host-b" },
+		);
 		const index = resolveScriptIndexContext(config, roundsDir, undefined, { hostname: "host-a" });
 
-		expect(index.foreignShardsReferencing("old.json")).toHaveLength(1);
+		expect(index.foreignShardsReferencing("old.json")).toEqual([path.join(roundsDir, "index.host-b.sqlite")]);
 		expect(index.foreignShardsReferencing("other.json")).toHaveLength(0);
 	});
 

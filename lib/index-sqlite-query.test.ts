@@ -3,7 +3,12 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { StatementSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { loadIndexSqliteMerged, queryIndexSqlite } from "./index-sqlite-query.ts";
+import {
+	foreignSqliteShardsReferencing,
+	loadForeignIndexSqlite,
+	loadIndexSqliteMerged,
+	queryIndexSqlite,
+} from "./index-sqlite-query.ts";
 import { appendIndexRowsToSqlite } from "./index-sqlite-write.ts";
 
 let tempDir: string;
@@ -293,5 +298,48 @@ describe("loadIndexSqliteMerged — merged full-row read (unit-016)", () => {
 		const entries = loadIndexSqliteMerged(tempDir, { hostname: "hosta", dedupe: false });
 
 		expect(entries).toHaveLength(2);
+	});
+});
+
+describe("foreign read surface (issue #158 unit-018)", () => {
+	it("returns every foreign artifact's rows in sorted artifact order, own and legacy excluded", () => {
+		appendHost("hosta", [{ filePath: "a1.json:prompt", vector: [1, 0, 0], model: "alpha" }]);
+		appendHost("hostb", [{ filePath: "b1.json:response", vector: [0, 1, 0], model: "alpha" }]);
+		appendHost("hostc", [{ filePath: "c1.json:prompt", vector: [0, 0, 1], model: "alpha" }]);
+		// A legacy CSV shard is not foreign SQLite work — it stays out.
+		fs.writeFileSync(path.join(tempDir, "index.csv"), "bm90LWpzb24=,legacy.json:prompt\n");
+
+		const foreign = loadForeignIndexSqlite(tempDir, { hostname: "hosta" });
+
+		expect(foreign.map((artifact) => artifact.name)).toEqual(["index.hostb.sqlite", "index.hostc.sqlite"]);
+		expect(foreign[0]?.entries).toEqual([{ filePath: "b1.json:response", vector: [0, 1, 0], model: "alpha" }]);
+		expect(foreign[1]?.entries).toEqual([{ filePath: "c1.json:prompt", vector: [0, 0, 1], model: "alpha" }]);
+	});
+
+	it("skips a corrupt foreign artifact with a warning and still returns the healthy ones", () => {
+		appendHost("hosta", [{ filePath: "a1.json:prompt", vector: [1, 0, 0], model: "alpha" }]);
+		appendHost("hostb", [{ filePath: "b1.json:prompt", vector: [0, 1, 0], model: "alpha" }]);
+		fs.writeFileSync(path.join(tempDir, "index.corrupt.sqlite"), "this is not a sqlite database");
+		const warnings: string[] = [];
+
+		const foreign = loadForeignIndexSqlite(tempDir, {
+			hostname: "hosta",
+			warn: (message) => warnings.push(message),
+		});
+
+		expect(foreign.map((artifact) => artifact.name)).toEqual(["index.hostb.sqlite"]);
+		expect(foreign).toHaveLength(1);
+		expect(warnings.some((message) => message.includes("index.corrupt.sqlite"))).toBe(true);
+	});
+
+	it("reports the foreign artifacts that still hold a row for a round file, by basename", () => {
+		appendHost("hosta", [{ filePath: "stale.json:prompt", vector: [1, 0, 0], model: "alpha" }]);
+		appendHost("hostb", [{ filePath: "stale.json:response", vector: [0, 1, 0], model: "alpha" }]);
+		appendHost("hostc", [{ filePath: "other.json:prompt", vector: [0, 0, 1], model: "alpha" }]);
+
+		const referencing = foreignSqliteShardsReferencing(tempDir, "stale.json", { hostname: "hosta" });
+
+		expect(referencing).toEqual([path.join(tempDir, "index.hostb.sqlite")]);
+		expect(foreignSqliteShardsReferencing(tempDir, "gone.json", { hostname: "hosta" })).toEqual([]);
 	});
 });

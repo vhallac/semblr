@@ -6,6 +6,9 @@ import { runDigestAll } from "../scripts/digest-all.ts";
 import { computeContentHash } from "./hash.ts";
 import { encodeVectorIndexLine, loadShardVectorIndex } from "./index-io.ts";
 import { ownShardPath } from "./index-shards.ts";
+import { ownSqliteArtifactPath } from "./index-sqlite.ts";
+import { loadIndexSqliteMerged } from "./index-sqlite-query.ts";
+import { appendIndexRowsToSqlite, readIndexSqliteRows } from "./index-sqlite-write.ts";
 import {
 	appendIndexRowToShards,
 	buildSessionStartStatus,
@@ -57,6 +60,24 @@ afterEach(() => {
 
 function shardPath(hostname: string): string {
 	return ownShardPath(roundsDir, hostname);
+}
+
+/** The host's own SQLite embedding-index artifact (issue #158). */
+function artifactPath(hostname: string): string {
+	return ownSqliteArtifactPath(roundsDir, { hostname });
+}
+
+function artifactBytes(hostname: string): Buffer {
+	return fs.readFileSync(artifactPath(hostname));
+}
+
+/** Seed a host's SQLite artifact with rows (issue #158). */
+function writeArtifact(hostname: string, rows: Array<{ filePath: string; vector: number[]; model?: string }>): void {
+	appendIndexRowsToSqlite(
+		roundsDir,
+		rows.map((row) => ({ ...row })),
+		{ hostname },
+	);
 }
 
 function shardBytes(hostname: string): Buffer {
@@ -205,19 +226,19 @@ describe("two-host index shards (issue #149)", () => {
 		expect(scores).toEqual([]);
 	});
 
-	it("rewrites only host A's shard on a sweep and leaves host B's shard byte-identical", async () => {
+	it("rewrites only host A's artifact on a sweep and leaves host B's artifact byte-identical", async () => {
 		const roundFile = `${computeContentHash(LONG_PROMPT, LONG_RESPONSE)}.json`;
 		writeRoundFile(roundFile, LONG_PROMPT, LONG_RESPONSE);
-		// Host A's own shard holds stale rows for the round; the `:summary` row
+		// Host A's own artifact holds stale rows for the round; the `:summary` row
 		// is not reproduced by the reindex, so it is an orphan (D-007).
-		writeShard(HOST_A, [
-			indexRow(`${roundFile}:prompt`, [0.1, 0.2], OLD_MODEL),
-			indexRow(`${roundFile}:summary`, [0.2, 0.3], OLD_MODEL),
+		writeArtifact(HOST_A, [
+			{ filePath: `${roundFile}:prompt`, vector: [0.1, 0.2], model: OLD_MODEL },
+			{ filePath: `${roundFile}:summary`, vector: [0.2, 0.3], model: OLD_MODEL },
 		]);
-		// Host B's shard holds a stale row for the same round: it is a foreign
-		// shard and must survive host A's rewrite untouched (D-005).
-		writeShard(HOST_B, [indexRow(`${roundFile}:prompt`, [0.3, 0.4], OLD_MODEL)]);
-		const hostBBefore = shardBytes(HOST_B);
+		// Host B's artifact holds a stale row for the same round: it is a foreign
+		// artifact and must survive host A's rewrite untouched (D-005).
+		writeArtifact(HOST_B, [{ filePath: `${roundFile}:prompt`, vector: [0.3, 0.4], model: OLD_MODEL }]);
+		const hostBBefore = artifactBytes(HOST_B);
 		const requests: unknown[] = [];
 		const fetchImpl = embeddingFetch(
 			[
@@ -231,8 +252,8 @@ describe("two-host index shards (issue #149)", () => {
 		await runDigestAll(sweepOptions(HOST_A, fetchImpl));
 
 		expect(requests.length).toBeGreaterThan(0);
-		expect(shardBytes(HOST_B).equals(hostBBefore)).toBe(true);
-		const hostARows = shardRows(HOST_A);
+		expect(artifactBytes(HOST_B).equals(hostBBefore)).toBe(true);
+		const hostARows = readIndexSqliteRows(artifactPath(HOST_A));
 		const freshPromptRow = hostARows.find((row) => row.filePath === `${roundFile}:prompt`);
 		expect(freshPromptRow?.model).toBe(MODEL);
 		const orphanRow = hostARows.find((row) => row.filePath === `${roundFile}:summary`);
@@ -242,22 +263,24 @@ describe("two-host index shards (issue #149)", () => {
 	it("does not re-embed a round host B already embedded (D-010)", async () => {
 		const roundFile = `${computeContentHash(LONG_PROMPT, LONG_RESPONSE)}.json`;
 		writeRoundFile(roundFile, LONG_PROMPT, LONG_RESPONSE);
-		writeShard(HOST_B, [
-			indexRow(`${roundFile}:prompt`, [0.9, 0.1], MODEL),
-			indexRow(`${roundFile}:response`, [0.8, 0.2], MODEL),
+		writeArtifact(HOST_B, [
+			{ filePath: `${roundFile}:prompt`, vector: [0.9, 0.1], model: MODEL },
+			{ filePath: `${roundFile}:response`, vector: [0.8, 0.2], model: MODEL },
 		]);
-		const hostBBefore = shardBytes(HOST_B);
+		const hostBBefore = artifactBytes(HOST_B);
 		const requests: unknown[] = [];
 		const fetchImpl = embeddingFetch([], requests);
 
 		await runDigestAll(sweepOptions(HOST_A, fetchImpl));
 
 		expect(requests).toHaveLength(0);
-		expect(shardBytes(HOST_B).equals(hostBBefore)).toBe(true);
-		if (fs.existsSync(shardPath(HOST_A))) {
-			expect(shardRows(HOST_A).map((row) => row.filePath)).not.toContain(`${roundFile}:prompt`);
-		}
-		const hasCurrentModelRows = buildCurrentModelRowPredicate(loadShardVectorIndex(roundsDir), MODEL);
+		expect(artifactBytes(HOST_B).equals(hostBBefore)).toBe(true);
+		// The own artifact exists (the run's adopt step creates it) but stays empty.
+		expect(readIndexSqliteRows(artifactPath(HOST_A))).toEqual([]);
+		const hasCurrentModelRows = buildCurrentModelRowPredicate(
+			loadIndexSqliteMerged(roundsDir, { hostname: HOST_A }),
+			MODEL,
+		);
 		expect(hasCurrentModelRows(roundFile)).toBe(true);
 	});
 });

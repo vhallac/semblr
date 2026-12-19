@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
 	clearForeignBacklog,
+	describeForeignIndexArtifacts,
 	describeForeignShards,
 	foreignBacklogPath,
 	readForeignBacklog,
@@ -11,6 +12,7 @@ import {
 } from "./foreign-backlog.ts";
 import { encodeVectorIndexLine } from "./index-io.ts";
 import { discoverIndexShards } from "./index-shards.ts";
+import { appendIndexRowsToSqlite, appendIndexRowToSqlite } from "./index-sqlite-write.ts";
 
 describe("foreign-shard backlog", () => {
 	let root = "";
@@ -108,6 +110,40 @@ describe("foreign-shard backlog", () => {
 
 		expect(describeForeignShards(roundsDir, [own])).toEqual([
 			{ shard: "index.beta", rows: 2, roundFiles: ["b.json", "c.json"] },
+		]);
+	});
+});
+
+describe("foreign SQLite-artifact backlog description (issue #158 unit-018)", () => {
+	let roundsDir = "";
+
+	beforeEach(() => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "semblr-backlog-sqlite-"));
+		roundsDir = path.join(root, "rounds");
+		fs.mkdirSync(roundsDir, { recursive: true });
+	});
+
+	afterEach(() => {
+		fs.rmSync(path.dirname(roundsDir), { recursive: true, force: true });
+	});
+
+	it("describes the foreign artifacts with their rows and referenced round files, own excluded", () => {
+		appendIndexRowToSqlite(
+			roundsDir,
+			{ filePath: "a.json:prompt", vector: [1], model: "m1" },
+			{ configuredHostId: "alpha" },
+		);
+		appendIndexRowsToSqlite(
+			roundsDir,
+			[
+				{ filePath: "b.json:prompt", vector: [2], model: "m1" },
+				{ filePath: "c.json:response", vector: [3], model: "m1" },
+			],
+			{ configuredHostId: "beta" },
+		);
+
+		expect(describeForeignIndexArtifacts(roundsDir, { configuredHostId: "alpha" })).toEqual([
+			{ shard: "index.beta.sqlite", rows: 2, roundFiles: ["b.json", "c.json"] },
 		]);
 	});
 });

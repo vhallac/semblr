@@ -171,6 +171,133 @@ export function appendIndexRowsToSqlite(
 	}
 }
 
+/** Options of {@link rewriteOwnIndexSqlite}. */
+export interface RewriteOwnIndexOptions extends AppendIndexRowsOptions {
+	/**
+	 * Immutable pre-work snapshot of the own rows. The final rewrite re-reads
+	 * under the write transaction and keeps every row that the fresh read
+	 * holds but the snapshot does not — rows appended (or updated) by a
+	 * concurrent writer while the caller worked. The DB-artifact form of the
+	 * CSV wholesale rewrite's baseline semantics
+	 * (`flushOwnShardVectorIndex`, PR #151 R1.F1).
+	 */
+	baselineEntries?: readonly IndexSqliteWriteRow[];
+}
+
+/**
+ * Exact-row content key for the baseline multiset difference: file path,
+ * model, vector, and hash stamp — the DB analogue of the CSV path's
+ * exact-line comparison. The table's primary key makes rows unique, so set
+ * semantics suffice (no duplicate lines to count).
+ */
+function rowIndexKey(row: IndexSqliteWriteRow): string {
+	return JSON.stringify([row.filePath, row.model ?? "", row.vector, row.embeddingInputHash ?? null]);
+}
+
+function storedRowToWriteRow(row: Record<string, unknown>): IndexSqliteWriteRow {
+	const model = row.model;
+	const hash = row.embedding_input_hash;
+	const writeRow: IndexSqliteWriteRow = {
+		filePath: String(row.file_path),
+		vector: JSON.parse(String(row.vector)) as number[],
+	};
+	if (typeof model === "string" && model !== "") writeRow.model = model;
+	if (typeof hash === "string" && hash !== "") writeRow.embeddingInputHash = hash;
+	return writeRow;
+}
+
+/**
+ * Wholesale rewrite of the host's own artifact (issue #158, unit-018): the
+ * final content becomes `entries` plus — when a baseline snapshot is given —
+ * the rows the fresh read holds that the baseline does not. The re-read runs
+ * inside a `BEGIN IMMEDIATE` transaction, so rows a concurrent appender
+ * commits after the caller's baseline snapshot are visible here and are
+ * carried into the rewrite instead of being dropped; appenders landing after
+ * the transaction commit block on SQLite's write lock and land after the
+ * publish. The CSV path needed an external lockfile for exactly this
+ * reason; SQLite's journal replaces it (D-005/D-015).
+ */
+export function rewriteOwnIndexSqlite(
+	roundsDir: string,
+	entries: readonly IndexSqliteWriteRow[],
+	opts: RewriteOwnIndexOptions = {},
+): string {
+	const { db, ownPath } = openOwnIndexSqlite(roundsDir, opts);
+	try {
+		db.exec("BEGIN IMMEDIATE");
+		const finalRows: IndexSqliteWriteRow[] = [...entries];
+		if (opts.baselineEntries) {
+			const baselineKeys = new Set(opts.baselineEntries.map(rowIndexKey));
+			const freshRows = db
+				.prepare("SELECT file_path, model, vector, embedding_input_hash FROM index_rows")
+				.all() as Record<string, unknown>[];
+			for (const row of freshRows) {
+				const candidate = storedRowToWriteRow(row);
+				if (!baselineKeys.has(rowIndexKey(candidate))) finalRows.push(candidate);
+			}
+		}
+		db.exec("DELETE FROM index_rows");
+		const upsert = db.prepare(
+			`INSERT INTO index_rows (file_path, label, model, vector, embedding_input_hash)
+			 VALUES (?, ?, ?, ?, ?)
+			 ON CONFLICT (file_path, label, model) DO UPDATE SET
+		\tvector = excluded.vector,
+	\t\tembedding_input_hash = excluded.embedding_input_hash`,
+		);
+		for (const row of finalRows) {
+			const { label } = splitLabel(row.filePath);
+			upsert.run(row.filePath, label, row.model ?? "", JSON.stringify(row.vector), row.embeddingInputHash ?? null);
+		}
+		db.exec("COMMIT");
+		return ownPath;
+	} catch (err) {
+		try {
+			db.exec("ROLLBACK");
+		} catch {
+			/* no open transaction to roll back */
+		}
+		throw err;
+	}
+}
+
+/**
+ * Rename the own artifact's rows that reference `oldRoundFile` to
+ * `newRoundFile` — the DB-artifact form of the CSV shard's stale-round-file
+ * migration (`migrateIndexEntryLine` prefix rename). One atomic UPDATE under
+ * `BEGIN IMMEDIATE`: a crash leaves the artifact at the last committed state
+ * and a concurrent append blocks on SQLite's write lock instead of racing the
+ * rewrite. A missing own artifact is a no-op (nothing to migrate).
+ */
+export function migrateOwnIndexRowsSqlite(
+	roundsDir: string,
+	oldRoundFile: string,
+	newRoundFile: string,
+	opts: AppendIndexRowsOptions = {},
+): void {
+	const ownPath = ownSqliteArtifactPath(roundsDir, opts);
+	if (!fs.existsSync(ownPath)) return;
+	const { db } = openOwnIndexSqlite(roundsDir, opts);
+	try {
+		db.exec("BEGIN IMMEDIATE");
+		// Prefix rename without LIKE globbing: substr-compare the old prefix and
+		// keep whatever suffix follows it (`:prompt`, `:response`, ...).
+		db.prepare(`UPDATE index_rows SET file_path = ? || substr(file_path, ?) WHERE substr(file_path, 1, ?) = ?`).run(
+			newRoundFile,
+			oldRoundFile.length + 1,
+			oldRoundFile.length,
+			oldRoundFile,
+		);
+		db.exec("COMMIT");
+	} catch (err) {
+		try {
+			db.exec("ROLLBACK");
+		} catch {
+			/* no open transaction to roll back */
+		}
+		throw err;
+	}
+}
+
 /**
  * Read all rows of one artifact as `IndexEntry` values. Opens the artifact
  * read-only when it exists (foreign artifacts are never opened read-write,

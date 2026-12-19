@@ -15,14 +15,15 @@ import {
 import {
 	forEachShardLine,
 	indexEntryFilename,
-	loadShardVectorIndex,
-	migrateIndexEntryLine,
 	readIndexLines,
 	type VectorIndexEntry,
 	writeIndexLinesAtomic,
 } from "./index-io.ts";
 import { adoptOwnShard, discoverIndexShards, LEGACY_INDEX_FILENAME, ownShardPath } from "./index-shards.ts";
-import { type AcquireIndexLockDeps, acquireIndexLock, appendIndexRowToShards } from "./index-storage.ts";
+import { ownSqliteArtifactPath } from "./index-sqlite.ts";
+import { foreignSqliteShardsReferencing, loadIndexSqliteMerged } from "./index-sqlite-query.ts";
+import { appendIndexRowToSqlite, migrateOwnIndexRowsSqlite } from "./index-sqlite-write.ts";
+import { type AcquireIndexLockDeps, acquireIndexLock } from "./index-storage.ts";
 import { loadSemblrConfig, type SemblrConfig, type SemblrConfigDeps } from "./semblr-config.ts";
 
 export interface ScriptConfigOptions {
@@ -97,11 +98,18 @@ export interface ScriptIndexContext {
 	readonly indexPath: string;
 	/** The host's own shard path (`index.<hostname>`). */
 	readonly ownShardPath: string;
+	/**
+	 * The host's own SQLite embedding-index artifact (`index.<hostId>.sqlite`,
+	 * issue #158) — where {@link appendRow}, {@link migrateOwnRows},
+	 * {@link foreignShardsReferencing}, and {@link readMergedEntries} read and
+	 * write.
+	 */
+	readonly ownArtifactPath: string;
 	/** The discovered shard set, sorted — the merged read view. */
 	readonly shards: string[];
 	/** Every index line across every shard (merged read view). */
 	readMergedLines(): string[];
-	/** Parsed vector entries across every shard (corrupt rows are skipped). */
+	/** Parsed vector entries across every host's SQLite artifacts (corrupt artifacts are skipped). */
 	readMergedEntries(): VectorIndexEntry[];
 	/** The host's own shard's lines only. */
 	readOwnLines(): string[];
@@ -142,17 +150,17 @@ export interface ScriptIndexContext {
 	 */
 	rewriteOwnRows(transform: (rows: string[]) => string[]): void;
 	/**
-	 * Rename the own shard's rows that reference `oldRoundFile` to
-	 * `newRoundFile` (the stale-round-file migration). The rewrite runs under
-	 * the shard's append lock and publishes atomically (tmp+rename): a crash
-	 * leaves the shard byte-identical, and a session appending concurrently
-	 * blocks on the same lockfile and lands after the publish instead of being
-	 * overwritten. A foreign shard is never touched.
+	 * Rename the own artifact's rows that reference `oldRoundFile` to
+	 * `newRoundFile` (the stale-round-file migration, SQLite form — issue
+	 * #158). One atomic UPDATE under `BEGIN IMMEDIATE`: a crash leaves the
+	 * artifact at the last committed state, and a concurrent append blocks on
+	 * SQLite's write lock instead of racing the rewrite. A foreign artifact is
+	 * never touched.
 	 */
 	migrateOwnRows(oldRoundFile: string, newRoundFile: string): void;
-	/** Append one labeled row to the own shard under the lockfile protocol. */
+	/** Append one labeled row to the own SQLite artifact, idempotently (D-006). */
 	appendRow(filePath: string, vector: number[], model?: string, embeddingInputHash?: string): void;
-	/** Foreign shards that still hold a row for `filename` (own shard excluded). */
+	/** Foreign SQLite artifacts that still hold a row for `filename` (own excluded). */
 	foreignShardsReferencing(filename: string): string[];
 }
 
@@ -176,6 +184,7 @@ export function resolveScriptIndexContext(
 	const resolvedIndexPath = resolveScriptIndexPath(config, roundsDir, indexPath);
 	const shardRoot = path.dirname(resolvedIndexPath);
 	const own = ownShardPath(shardRoot, hostId);
+	const ownArtifact = ownSqliteArtifactPath(shardRoot, { hostname: hostId });
 	const legacyPath = path.join(shardRoot, LEGACY_INDEX_FILENAME);
 	const discover = (): string[] => discoverIndexShards(shardRoot, fsImpl);
 	// The legacy `index.csv` belongs to this host while it can still claim it
@@ -201,6 +210,7 @@ export function resolveScriptIndexContext(
 		shardRoot,
 		indexPath: resolvedIndexPath,
 		ownShardPath: own,
+		ownArtifactPath: ownArtifact,
 		get shards() {
 			return discover();
 		},
@@ -216,7 +226,11 @@ export function resolveScriptIndexContext(
 			);
 			return lines;
 		},
-		readMergedEntries: () => loadShardVectorIndex(shardRoot, { shards: discover(), fsImpl }),
+		readMergedEntries: () =>
+			// Issue #158 (unit-018): the merged FULL-ROW read is the SQLite store;
+			// legacy CSV shards stay out of surviving code (A-2) — an unadopted
+			// corpus is converted by the first write.
+			loadIndexSqliteMerged(shardRoot, { hostname: hostId }) as VectorIndexEntry[],
 		readOwnLines: () => readIndexLines(own, fsImpl),
 		readRewriteRows,
 		foreignShards: () =>
@@ -302,40 +316,17 @@ export function resolveScriptIndexContext(
 				lock.release();
 			}
 		},
-		migrateOwnRows: (oldRoundFile, newRoundFile) => {
-			// Nothing to migrate — do not create an empty shard file.
-			if (!fsImpl.existsSync(own)) return;
-			// The append lock is the same lockfile the runtime appends take
-			// (`<shard>.lock`), so the read-modify-write of the migration and a
-			// concurrent append serialize: the append waits for the publish
-			// instead of racing it (a wholesale rewrite must never write
-			// unsynchronized — it could drop the appended rows).
-			const lock = acquireIndexLock(own, { fsImpl });
-			if (lock === null) {
-				throw new Error(
-					`Could not acquire the index lock (${own}.lock) after all retries — the index was NOT written.`,
-				);
-			}
-			try {
-				const rows = readIndexLines(own, fsImpl).map((line) =>
-					migrateIndexEntryLine(line, oldRoundFile, newRoundFile),
-				);
-				writeIndexLinesAtomic(own, rows, fsImpl);
-			} finally {
-				lock.release();
-			}
-		},
+		migrateOwnRows: (oldRoundFile, newRoundFile) =>
+			// Issue #158 (unit-018): the migration is an atomic UPDATE on the own
+			// SQLite artifact; SQLite's write lock serializes it against concurrent
+			// appends (the CSV lockfile protocol is retired for the DB artifact).
+			migrateOwnIndexRowsSqlite(shardRoot, oldRoundFile, newRoundFile, { hostname: hostId }),
 		appendRow: (filePath, vector, model, embeddingInputHash) =>
-			appendIndexRowToShards(shardRoot, filePath, vector, { fsImpl, hostname: hostId }, model, embeddingInputHash),
-		foreignShardsReferencing: (filename) =>
-			discover()
-				.filter((shardPath) => shardPath !== own)
-				.filter((shardPath) =>
-					readIndexLines(shardPath, fsImpl).some((line) => {
-						const entryFile = indexEntryFilename(line);
-						return entryFile !== null && path.basename(entryFile) === filename;
-					}),
-				),
+			// Issue #158 (unit-018): appends land in the host's own SQLite artifact
+			// (D-006 upsert idempotency, D-005 short transaction). A foreign
+			// artifact is never opened read-write (D-025).
+			appendIndexRowToSqlite(shardRoot, { filePath, vector, model, embeddingInputHash }, { hostname: hostId }),
+		foreignShardsReferencing: (filename) => foreignSqliteShardsReferencing(shardRoot, filename, { hostname: hostId }),
 	};
 }
 

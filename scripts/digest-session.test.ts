@@ -1,12 +1,13 @@
-import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { loadBm25Index, ownBm25IndexPath } from "../lib/bm25-index.ts";
 import { computeContentHash } from "../lib/hash.ts";
-import { encodeVectorIndexLine, loadVectorIndex, readIndexLines } from "../lib/index-io.ts";
-import { ownShardPath } from "../lib/index-shards.ts";
+import { encodeVectorIndexLine } from "../lib/index-io.ts";
+import { ownSqliteArtifactPath } from "../lib/index-sqlite.ts";
+import { appendIndexRowToSqlite, countIndexSqliteRows, readIndexSqliteRows } from "../lib/index-sqlite-write.ts";
 import { hashEmbeddingInput } from "../lib/round-capture.ts";
 import { embed, isMainModule, normalize, runDigestSession } from "./digest-session.ts";
 
@@ -82,7 +83,7 @@ describe("digest-session script", () => {
 		const root = tmpDir();
 		const sessionFile = path.join(root, "session.jsonl");
 		const roundsDir = path.join(root, "rounds");
-		const indexPath = ownShardPath(roundsDir);
+		const indexPath = ownSqliteArtifactPath(roundsDir);
 		const userPrompt = `${"p".repeat(8100)}`;
 		const responseSequence = `${"r".repeat(8100)}`;
 		const requests: unknown[] = [];
@@ -102,7 +103,7 @@ describe("digest-session script", () => {
 
 		const roundFile = `${computeContentHash(userPrompt, responseSequence, [])}.json`;
 		expect(fs.existsSync(path.join(roundsDir, roundFile))).toBe(true);
-		expect(loadVectorIndex(indexPath)).toEqual([
+		expect(readIndexSqliteRows(indexPath)).toEqual([
 			{
 				vector: [0.6, 0.8],
 				filePath: `${roundFile}:prompt`,
@@ -136,7 +137,7 @@ describe("digest-session script", () => {
 		).resolves.toBe(0);
 
 		expect(secondFetch).not.toHaveBeenCalled();
-		expect(readIndexLines(indexPath)).toHaveLength(2);
+		expect(countIndexSqliteRows(indexPath)).toBe(2);
 	});
 
 	it("uses shared config for script rounds dir, embedding endpoint, model, and clipping", async () => {
@@ -173,7 +174,7 @@ describe("digest-session script", () => {
 		expect(fs.existsSync(path.join(configuredRoundsDir, roundFile))).toBe(true);
 		// The prompt is clipped to the configured budget too (issue #107 F4): 6-char
 		// prompt at embeddingMaxTokens 4 → "1234". The response clip is unchanged.
-		expect(loadVectorIndex(ownShardPath(configuredRoundsDir))).toEqual([
+		expect(readIndexSqliteRows(ownSqliteArtifactPath(configuredRoundsDir))).toEqual([
 			{
 				vector: [1],
 				filePath: `${roundFile}:prompt`,
@@ -209,6 +210,8 @@ describe("digest-session script", () => {
 			path.join(roundsDir, "legacy.json"),
 			JSON.stringify({ userPrompt: "same prompt", responseSequence: "same response", toolCalls: [] }),
 		);
+		// A legacy headerless index.csv: the run's first write adopts and
+		// converts it (issue #158 A-2), then the migration renames its rows.
 		fs.writeFileSync(indexPath, `${encodeVectorIndexLine([1], "legacy.json:prompt")}\n`);
 		const logs = logger();
 		const fetchImpl = vi.fn(async () => new Response("should not be called")) as typeof fetch;
@@ -228,13 +231,15 @@ describe("digest-session script", () => {
 		const roundFile = `${computeContentHash("same prompt", "same response", [])}.json`;
 		expect(fs.existsSync(path.join(roundsDir, "legacy.json"))).toBe(false);
 		expect(fs.existsSync(path.join(roundsDir, roundFile))).toBe(true);
-		expect(readIndexLines(ownShardPath(roundsDir))).toEqual([encodeVectorIndexLine([1], `${roundFile}:prompt`)]);
+		expect(readIndexSqliteRows(ownSqliteArtifactPath(roundsDir))).toEqual([
+			{ filePath: `${roundFile}:prompt`, vector: [1] },
+		]);
 		expect(logs.stdout.join("\n")).toContain(`Migrated stale: legacy.json → ${roundFile}`);
 		expect(logs.stdout.join("\n")).toContain("0 new rounds embedded, 1 already in index");
 		expect(fetchImpl).not.toHaveBeenCalled();
 	});
 
-	it("leaves the own shard byte-identical when the stale-file migration publish fails", async () => {
+	it("recovers from an interrupted migration transaction and keeps the committed state (D-015)", async () => {
 		const root = tmpDir();
 		const sessionFile = path.join(root, "session.jsonl");
 		const roundsDir = path.join(root, "rounds");
@@ -244,19 +249,20 @@ describe("digest-session script", () => {
 			path.join(roundsDir, "legacy.json"),
 			JSON.stringify({ userPrompt: "same prompt", responseSequence: "same response", toolCalls: [] }),
 		);
-		const shardPath = ownShardPath(roundsDir);
-		const shardContent = `${encodeVectorIndexLine([1], "legacy.json:prompt")}\n`;
-		fs.writeFileSync(shardPath, shardContent);
+		const artifactPath = ownSqliteArtifactPath(roundsDir);
+		appendIndexRowToSqlite(roundsDir, { filePath: "legacy.json:prompt", vector: [1] });
+
+		// Simulate a process that died mid-migration: it began the rename
+		// UPDATE, never committed, and the connection vanished. Journal replay
+		// must discard the uncommitted mutation on the next open — the
+		// committed state is what the run sees and migrates.
+		const crashed = new DatabaseSync(artifactPath, { allowExtension: true });
+		crashed.exec("BEGIN IMMEDIATE");
+		crashed.exec("UPDATE index_rows SET file_path = 'ghost.json:prompt' WHERE file_path = 'legacy.json:prompt'");
+		crashed.close();
+
 		const logs = logger();
 		const fetchImpl = vi.fn(async () => new Response("should not be called")) as typeof fetch;
-		// The shard publish (tmp+rename) fails; the target must survive intact.
-		const indexFsImpl = {
-			...fs,
-			writeFileSync: ((filePath: fs.PathOrFileDescriptor, data: unknown) => {
-				if (String(filePath).includes(".tmp.")) throw new Error("disk full");
-				return fs.writeFileSync(filePath, data as never);
-			}) as typeof fs.writeFileSync,
-		} as unknown as typeof fs;
 
 		await expect(
 			runDigestSession({
@@ -266,15 +272,17 @@ describe("digest-session script", () => {
 				fetchImpl,
 				stdout: logs.out,
 				stderr: logs.err,
-				indexFsImpl,
 			}),
-		).rejects.toThrow("disk full");
+		).resolves.toBe(0);
 
-		expect(fs.readFileSync(shardPath, "utf8")).toBe(shardContent);
-		expect(fs.readdirSync(roundsDir).filter((f) => f.includes(".tmp.") || f.includes(".lock"))).toEqual([]);
+		const roundFile = `${computeContentHash("same prompt", "same response", [])}.json`;
+		const rows = readIndexSqliteRows(artifactPath);
+		// The interrupted UPDATE is invisible; the migration renamed the real row.
+		expect(rows).toEqual([{ filePath: `${roundFile}:prompt`, vector: [1] }]);
+		expect(rows.some((row) => row.filePath.startsWith("ghost.json"))).toBe(false);
 	});
 
-	it("keeps a concurrently appended row when the stale-file migration publishes", async () => {
+	it("keeps a row another writer appended untouched by the stale-file migration (issue #158)", async () => {
 		const root = tmpDir();
 		const sessionFile = path.join(root, "session.jsonl");
 		const roundsDir = path.join(root, "rounds");
@@ -284,50 +292,14 @@ describe("digest-session script", () => {
 			path.join(roundsDir, "legacy.json"),
 			JSON.stringify({ userPrompt: "same prompt", responseSequence: "same response", toolCalls: [] }),
 		);
-		const shardPath = ownShardPath(roundsDir);
-		fs.writeFileSync(shardPath, `${encodeVectorIndexLine([1], "legacy.json:prompt")}\n`);
-		const roundFile = `${computeContentHash("same prompt", "same response", [])}.json`;
-
-		// A live session appends a row to the same shard while the migration is
-		// publishing: the append takes the shard's append lock, so it must
-		// block until the migration released it — and its row must survive.
-		const goPath = path.join(root, "go");
-		const attemptedPath = path.join(root, "attempted");
-		const childPath = path.join(root, "appender.ts");
-		fs.writeFileSync(
-			childPath,
-			[
-				`import * as fs from "node:fs";`,
-				`import { appendIndexRowToShards } from ${JSON.stringify(path.resolve("lib/index-storage.ts"))};`,
-				`const [roundsDir, goPath, attemptedPath] = process.argv.slice(2);`,
-				`const sleep = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);`,
-				`while (!fs.existsSync(goPath)) sleep(20);`,
-				`fs.writeFileSync(attemptedPath, "attempting");`,
-				`appendIndexRowToShards(roundsDir, "live.json:prompt", [7]);`,
-			].join("\n"),
-		);
-		const child = spawn(process.execPath, ["--import", "tsx", childPath, roundsDir, goPath, attemptedPath], {
-			cwd: process.cwd(),
-			stdio: "ignore",
-		});
-		const childExited = new Promise<void>((resolve) => child.on("exit", () => resolve()));
-		const sleep = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-		const indexFsImpl = {
-			...fs,
-			writeFileSync: ((filePath: fs.PathOrFileDescriptor, data: unknown) => {
-				if (String(filePath).includes(".tmp.")) {
-					// The migration holds the shard lock and is about to publish:
-					// let the live appender reach the lock, then publish.
-					fs.writeFileSync(goPath, "go");
-					const deadline = Date.now() + 30_000;
-					while (!fs.existsSync(attemptedPath) && Date.now() < deadline) sleep(20);
-					sleep(300);
-				}
-				return fs.writeFileSync(filePath, data as never);
-			}) as typeof fs.writeFileSync,
-		} as unknown as typeof fs;
+		const artifactPath = ownSqliteArtifactPath(roundsDir);
+		appendIndexRowToSqlite(roundsDir, { filePath: "legacy.json:prompt", vector: [1] });
+		// A live session appends its own row while the sweep is mid-flight: the
+		// migration's atomic UPDATE only renames the stale prefix, so the live
+		// row survives untouched (SQLite's write lock serializes the two).
+		appendIndexRowToSqlite(roundsDir, { filePath: "live.json:prompt", vector: [7] });
 		const logs = logger();
-		const fetchImpl = embeddingFetch([[1], [2]]);
+		const fetchImpl = vi.fn(async () => new Response("should not be called")) as typeof fetch;
 
 		await expect(
 			runDigestSession({
@@ -337,16 +309,15 @@ describe("digest-session script", () => {
 				fetchImpl,
 				stdout: logs.out,
 				stderr: logs.err,
-				indexFsImpl,
 			}),
 		).resolves.toBe(0);
-		await childExited;
 
-		const rows = readIndexLines(shardPath);
-		expect(rows.some((row) => row.includes(`${roundFile}:prompt`))).toBe(true);
-		expect(rows.some((row) => row.includes("live.json:prompt"))).toBe(true);
+		const roundFile = `${computeContentHash("same prompt", "same response", [])}.json`;
+		const rows = readIndexSqliteRows(artifactPath);
+		expect(rows.map((row) => row.filePath)).toEqual([`live.json:prompt`, `${roundFile}:prompt`].sort());
+		expect(fetchImpl).not.toHaveBeenCalled();
 		expect(fs.readdirSync(roundsDir).filter((f) => f.includes(".tmp.") || f.includes(".lock"))).toEqual([]);
-	}, 60_000);
+	});
 
 	// claim: issue-152/scripts-route-keyword-io-to-own-artifacts/routes-bm25-reads-and-writes-to-the-own-artifact-never-the-legacy-path
 	// claim text: digest-session reads and writes BM25 only at the host's own artifact and never creates or writes index.bm25.json

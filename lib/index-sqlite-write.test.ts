@@ -7,8 +7,10 @@ import {
 	appendIndexRowsToSqlite,
 	appendIndexRowToSqlite,
 	countIndexSqliteRows,
+	migrateOwnIndexRowsSqlite,
 	openOwnIndexSqlite,
 	readIndexSqliteRows,
+	rewriteOwnIndexSqlite,
 } from "./index-sqlite-write.ts";
 
 let tempDir: string;
@@ -255,5 +257,138 @@ describe("read surface", () => {
 		const rows = readIndexSqliteRows(foreignPath);
 		expect(rows).toEqual([{ filePath: "f1.json:prompt", vector: [0.1], model: "m1" }]);
 		expect(readBytes(foreignPath)).toEqual(before);
+	});
+});
+
+describe("wholesale rewrite (issue #158 unit-018)", () => {
+	// claim: sqlite-embedding-index-SC-4/issue-158-unit-018/wholesale-rewrite-preserves-concurrent-appends
+	// claim text: when a row is appended while the rewriter works, the final artifact holds the rewritten rows AND the appended row
+	it("replaces the artifact content with the given entries", () => {
+		const opts = { configuredHostId: "cowork" };
+		appendIndexRowToSqlite(tempDir, { filePath: "old1.json:prompt", vector: [0.1], model: "m1" }, opts);
+		appendIndexRowToSqlite(tempDir, { filePath: "old2.json:response", vector: [0.2], model: "m1" }, opts);
+
+		const ownPath = rewriteOwnIndexSqlite(
+			tempDir,
+			[{ filePath: "new1.json:prompt", vector: [0.9], model: "m2", embeddingInputHash: "h1" }],
+			opts,
+		);
+
+		expect(ownPath).toBe(path.join(tempDir, "index.cowork.sqlite"));
+		expect(readIndexSqliteRows(ownPath)).toEqual([
+			{ filePath: "new1.json:prompt", vector: [0.9], model: "m2", embeddingInputHash: "h1" },
+		]);
+	});
+
+	it("preserves a row appended after the baseline snapshot", () => {
+		const opts = { configuredHostId: "cowork" };
+		appendIndexRowToSqlite(tempDir, { filePath: "base1.json:prompt", vector: [0.1], model: "m1" }, opts);
+		const baseline = readIndexSqliteRows(path.join(tempDir, "index.cowork.sqlite")).map((entry) => ({
+			filePath: entry.filePath,
+			vector: entry.vector,
+			model: entry.model,
+		}));
+
+		// The rewriter's long work happens; meanwhile a live append lands.
+		appendIndexRowToSqlite(tempDir, { filePath: "live.json:prompt", vector: [9], model: "m1" }, opts);
+
+		rewriteOwnIndexSqlite(tempDir, [{ filePath: "rewritten.json:prompt", vector: [0.5], model: "m1" }], {
+			...opts,
+			baselineEntries: baseline,
+		});
+
+		const rows = readIndexSqliteRows(path.join(tempDir, "index.cowork.sqlite"));
+		expect(rows.map((row) => row.filePath).sort()).toEqual(["live.json:prompt", "rewritten.json:prompt"]);
+		// The baseline row the rewrite did not reproduce is gone (the rewrite
+		// replaces; only *concurrent* rows are preserved).
+		expect(rows.some((row) => row.filePath === "base1.json:prompt")).toBe(false);
+	});
+
+	it("preserves a concurrent update of a baseline row (content differs from the snapshot)", () => {
+		const opts = { configuredHostId: "cowork" };
+		appendIndexRowToSqlite(tempDir, { filePath: "r1.json:prompt", vector: [0.1], model: "m1" }, opts);
+		const baseline = readIndexSqliteRows(path.join(tempDir, "index.cowork.sqlite")).map((entry) => ({
+			filePath: entry.filePath,
+			vector: entry.vector,
+			model: entry.model,
+		}));
+
+		// A concurrent writer re-embeds the same label: the row key stays, the
+		// vector changes — content differs from the snapshot, so it is preserved.
+		appendIndexRowToSqlite(tempDir, { filePath: "r1.json:prompt", vector: [0.7], model: "m1" }, opts);
+
+		rewriteOwnIndexSqlite(tempDir, [], { ...opts, baselineEntries: baseline });
+
+		const rows = readIndexSqliteRows(path.join(tempDir, "index.cowork.sqlite"));
+		expect(rows).toEqual([{ filePath: "r1.json:prompt", vector: [0.7], model: "m1" }]);
+	});
+
+	it("without a baseline, the rewrite is a plain replacement", () => {
+		const opts = { configuredHostId: "cowork" };
+		appendIndexRowToSqlite(tempDir, { filePath: "old.json:prompt", vector: [0.1], model: "m1" }, opts);
+
+		rewriteOwnIndexSqlite(tempDir, [{ filePath: "new.json:prompt", vector: [0.2], model: "m1" }], opts);
+
+		expect(readIndexSqliteRows(path.join(tempDir, "index.cowork.sqlite"))).toEqual([
+			{ filePath: "new.json:prompt", vector: [0.2], model: "m1" },
+		]);
+	});
+
+	it("never touches a foreign artifact (D-025)", () => {
+		const opts = { configuredHostId: "cowork" };
+		appendIndexRowToSqlite(
+			tempDir,
+			{ filePath: "f1.json:prompt", vector: [0.1], model: "m1" },
+			{ configuredHostId: "other" },
+		);
+		const foreignPath = path.join(tempDir, "index.other.sqlite");
+		const before = readBytes(foreignPath);
+
+		appendIndexRowToSqlite(tempDir, { filePath: "o1.json:prompt", vector: [0.2], model: "m1" }, opts);
+		rewriteOwnIndexSqlite(tempDir, [{ filePath: "o2.json:prompt", vector: [0.3], model: "m1" }], opts);
+
+		expect(readBytes(foreignPath)).toEqual(before);
+	});
+});
+
+describe("own-row migration (issue #158 unit-018)", () => {
+	it("renames the stale-file prefix of every own row, keeping the label suffix", () => {
+		const opts = { configuredHostId: "cowork" };
+		appendIndexRowToSqlite(tempDir, { filePath: "stale111.json:prompt", vector: [0.1], model: "m1" }, opts);
+		appendIndexRowToSqlite(tempDir, { filePath: "stale111.json:response", vector: [0.2], model: "m1" }, opts);
+		appendIndexRowToSqlite(tempDir, { filePath: "other.json:prompt", vector: [0.3], model: "m1" }, opts);
+
+		migrateOwnIndexRowsSqlite(tempDir, "stale111.json", "fresh222.json", opts);
+
+		const rows = readIndexSqliteRows(path.join(tempDir, "index.cowork.sqlite"));
+		expect(rows.map((row) => row.filePath).sort()).toEqual([
+			"fresh222.json:prompt",
+			"fresh222.json:response",
+			"other.json:prompt",
+		]);
+	});
+
+	it("is a no-op when the own artifact is absent", () => {
+		expect(() =>
+			migrateOwnIndexRowsSqlite(tempDir, "a.json", "b.json", { configuredHostId: "cowork" }),
+		).not.toThrow();
+		expect(fs.existsSync(path.join(tempDir, "index.cowork.sqlite"))).toBe(false);
+	});
+
+	it("never touches a foreign artifact", () => {
+		appendIndexRowToSqlite(
+			tempDir,
+			{ filePath: "stale111.json:prompt", vector: [0.1], model: "m1" },
+			{ configuredHostId: "other" },
+		);
+		const foreignPath = path.join(tempDir, "index.other.sqlite");
+		const before = readBytes(foreignPath);
+
+		migrateOwnIndexRowsSqlite(tempDir, "stale111.json", "fresh222.json", { configuredHostId: "cowork" });
+
+		expect(readBytes(foreignPath)).toEqual(before);
+		expect(readIndexSqliteRows(foreignPath)).toEqual([
+			{ filePath: "stale111.json:prompt", vector: [0.1], model: "m1" },
+		]);
 	});
 });

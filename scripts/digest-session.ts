@@ -7,8 +7,8 @@
  *
  * Output (default, override with Semblr settings or SEMBLR_ROUNDS_DIR):
  *   ~/.pi/agent/semblr/rounds/<id>.json  — each round as a file
- *   ~/.pi/agent/semblr/rounds/index.<hostname> — this host's vector index shard
- *     (base64(vector),filepath,model); reads span every host's shard (issue #149)
+ *   ~/.pi/agent/semblr/rounds/index.<hostId>.sqlite — this host's vector index
+ *     artifact (issue #158); reads span every host's SQLite artifact
  */
 
 import * as fs from "node:fs";
@@ -26,6 +26,7 @@ import {
 } from "../lib/bm25-index.ts";
 import { type EmbeddingModelRegistry, embedText, normalize } from "../lib/embed.ts";
 import { findStaleContentMatches as findStaleContentMatchesInDir, indexRoundFileFromPath } from "../lib/index-io.ts";
+import { ensureOwnIndexArtifact } from "../lib/index-sqlite-adopt.ts";
 import { parsePiSessionJsonl, reconstructPiSessionRounds } from "../lib/pi-session.ts";
 import { buildPromptEmbeddingInput } from "../lib/round-capture.ts";
 import {
@@ -101,6 +102,11 @@ export async function runDigestSession(options: DigestSessionOptions = {}): Prom
 		fsImpl: options.indexFsImpl,
 		script: "digest-session",
 	});
+	// Issue #158 (unit-018): the vector index is the host's own SQLite artifact
+	// (`index.<hostId>.sqlite`); a legacy CSV (the legacy `index.csv` or the
+	// host's own CSV shard) is converted by this first write (A-2), so the
+	// merged read below sees every historical row before the skip check runs.
+	ensureOwnIndexArtifact(index.shardRoot, { configuredHostId: config.hostId, fsImpl: options.indexFsImpl });
 	const bm25IndexPath = ownBm25IndexPath(roundsDir, config.hostId);
 	const bm25LegacyPath = path.join(roundsDir, LEGACY_BM25_FILENAME);
 	const modelRegistry = resolveScriptModelRegistry(config, options);
@@ -140,12 +146,9 @@ export async function runDigestSession(options: DigestSessionOptions = {}): Prom
 		const staleFiles = findStaleContentMatchesInDir(roundsDir, roundFile);
 		const removableStaleFiles: string[] = [];
 		for (const staleFile of staleFiles) {
-			// Claim a legacy `index.csv` before rewriting rows, so its rows are
-			// part of the own shard (and not stranded in the legacy file).
-			index.adopt();
-			// The migration rewrites the host's own shard atomically and under
-			// the shard's append lock (a crash leaves the shard byte-identical;
-			// a concurrent append blocks and lands after the publish).
+			// The migration rewrites the host's own SQLite artifact with one atomic
+			// UPDATE (a crash leaves it at the last committed state; a concurrent
+			// append blocks on SQLite's write lock).
 			index.migrateOwnRows(staleFile, roundFile);
 			// A foreign shard may still hold rows for the stale file: this host
 			// rewrites only its own shard, so deleting the file would leave
@@ -217,7 +220,7 @@ export async function runDigestSession(options: DigestSessionOptions = {}): Prom
 	}
 
 	out.log(`\n✅ Done. ${embedded} new rounds embedded, ${skipped} already in index.`);
-	out.log(`   Index: ${index.ownShardPath} (${index.readMergedEntries().length} vectors)`);
+	out.log(`   Index: ${index.ownArtifactPath} (${index.readMergedEntries().length} vectors)`);
 	return 0;
 }
 

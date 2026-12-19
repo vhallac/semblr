@@ -1,7 +1,8 @@
 import * as fs from "node:fs";
+import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { load } from "sqlite-vec";
-import { dedupeIndexEntries, indexRowMergeKey } from "./index-io.ts";
+import { dedupeIndexEntries, indexRoundFileFromPath, indexRowMergeKey } from "./index-io.ts";
 import { type IndexSqliteFs, resolveIndexArtifacts } from "./index-sqlite.ts";
 import { readIndexSqliteRows } from "./index-sqlite-write.ts";
 import type { IndexEntry } from "./index-storage.ts";
@@ -281,6 +282,70 @@ export function loadIndexSqliteMerged(roundsDir: string, opts: LoadIndexSqliteMe
 		}
 	}
 	return opts.dedupe === false ? entries : dedupeIndexEntries(entries);
+}
+
+/** One foreign SQLite artifact with its rows (issue #158, unit-018). */
+export interface ForeignIndexArtifact {
+	/** Absolute path of the foreign artifact. */
+	path: string;
+	/** Basename of the artifact. */
+	name: string;
+	/** The artifact's rows; corrupt artifacts never appear here. */
+	entries: IndexEntry[];
+}
+
+/**
+ * The foreign read surface of the SQLite store (issue #158, unit-018): every
+ * row of every *foreign* SQLite artifact, in deterministic sorted artifact
+ * order. Own and legacy CSV artifacts are excluded (the own artifact is read
+ * through {@link readIndexSqliteRows} / `readOwnIndexSqlite`; legacy CSV
+ * shards stay out of surviving code per A-2). Foreign artifacts are never
+ * opened read-write (D-025); a corrupt artifact is skipped with a warning,
+ * never fatal.
+ */
+export function loadForeignIndexSqlite(
+	roundsDir: string,
+	opts: QuerySqliteIndexBaseOptions = {},
+): ForeignIndexArtifact[] {
+	const warn = opts.warn ?? console.warn;
+	const fsImpl = opts.fsImpl ?? fs;
+	const { artifacts } = resolveIndexArtifacts(roundsDir, {
+		configuredHostId: opts.configuredHostId,
+		hostname: opts.hostname,
+		fsImpl,
+	});
+	const foreign = artifacts
+		.filter((artifact) => artifact.ownership === "foreign")
+		.sort((a, b) => a.name.localeCompare(b.name));
+	const result: ForeignIndexArtifact[] = [];
+	for (const artifact of foreign) {
+		if (!fsImpl.existsSync(artifact.path)) continue;
+		try {
+			result.push({ path: artifact.path, name: artifact.name, entries: readIndexSqliteRows(artifact.path) });
+		} catch (err) {
+			warn(`Skipping corrupt index artifact ${artifact.path}: ${err instanceof Error ? err.message : String(err)}`);
+		}
+	}
+	return result;
+}
+
+/**
+ * Foreign SQLite artifacts that still hold a row for `filename` (own and
+ * legacy excluded) — the DB form of the CSV shard's
+ * `foreignShardsReferencing`. The comparison is by round-file basename, so
+ * a labeled row (`<file>.json:prompt`) matches its round file.
+ */
+export function foreignSqliteShardsReferencing(
+	roundsDir: string,
+	filename: string,
+	opts: QuerySqliteIndexBaseOptions = {},
+): string[] {
+	const base = filename.split(path.sep).pop() ?? filename;
+	return loadForeignIndexSqlite(roundsDir, opts)
+		.filter((artifact) =>
+			artifact.entries.some((entry) => path.basename(indexRoundFileFromPath(entry.filePath)) === base),
+		)
+		.map((artifact) => artifact.path);
 }
 
 /** Similarity-desc merge order with the deterministic (artifact, row) tie-break. */

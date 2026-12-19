@@ -20,7 +20,8 @@ import { pathToFileURL } from "node:url";
 import { atomicWriteFileSync } from "../lib/atomic-write.ts";
 import { type ClaudeRound, claudeRoundFileName, parseClaudeCodeJsonl } from "../lib/claude-code.ts";
 import { type EmbeddingModelRegistry, embedText, normalize } from "../lib/embed.ts";
-import { loadIndexedRoundFilesSharded } from "../lib/index-io.ts";
+import { indexRoundFileFromPath } from "../lib/index-io.ts";
+import { loadIndexSqliteMerged } from "../lib/index-sqlite-query.ts";
 import {
 	resolveScriptApiKey,
 	resolveScriptConfig,
@@ -120,7 +121,14 @@ export async function runImportClaudeCode(options: ImportClaudeCodeOptions = {})
 		}
 	}
 
-	const indexed = loadIndexedRoundFilesSharded(index.shardRoot);
+	// Issue #158 (unit-018): the skip guard reads the SQLite merged view — the
+	// script's own appends (now SQLite rows via the appendRow seam) must be
+	// visible to it, or a re-import re-embeds everything.
+	const indexed = new Set(
+		loadIndexSqliteMerged(index.shardRoot, { configuredHostId: config.hostId }).map((entry) =>
+			path.basename(indexRoundFileFromPath(entry.filePath)),
+		),
+	);
 	const seen = new Set<string>();
 	let duplicates = 0;
 	let alreadyIndexed = 0;
@@ -187,7 +195,7 @@ export async function runImportClaudeCode(options: ImportClaudeCodeOptions = {})
 	const started = Date.now();
 	await Promise.all(workers);
 	const elapsed = ((Date.now() - started) / 1000).toFixed(1);
-	const vectors = index.readMergedLines().length;
+	const vectors = index.readMergedEntries().length;
 	const roundFiles = f.existsSync(roundsDir)
 		? f.readdirSync(roundsDir).filter((rf) => rf.endsWith(".json")).length
 		: 0;
