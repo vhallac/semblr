@@ -1,0 +1,253 @@
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { encodeVectorIndexLine } from "./index-io.ts";
+import { CONVERTED_LEGACY_NAME, ensureOwnIndexArtifact, readOwnIndexSqlite } from "./index-sqlite-adopt.ts";
+import {
+	appendIndexRowToSqlite,
+	countIndexSqliteRows,
+	openOwnIndexSqlite,
+	readIndexSqliteRows,
+} from "./index-sqlite-write.ts";
+import { loadIndexFromPath } from "./index-storage.ts";
+
+let tempDir: string;
+
+const HOST = { configuredHostId: "cowork" };
+const OWN_ARTIFACT = "index.cowork.sqlite";
+
+/** Write a legacy CSV file (headerless vector lines) into the rounds dir. */
+function touchCsv(name: string, lines: string[]): string {
+	const filePath = path.join(tempDir, name);
+	fs.writeFileSync(filePath, lines.length > 0 ? `${lines.join("\n")}\n` : "");
+	return filePath;
+}
+
+function csvLine(vector: number[], filePath: string, model?: string, hash?: string): string {
+	return encodeVectorIndexLine(vector, filePath, model, hash);
+}
+
+function countRows(name: string): number {
+	return countIndexSqliteRows(path.join(tempDir, name));
+}
+
+beforeEach(() => {
+	tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "semblr-sqlite-adopt-"));
+});
+
+afterEach(() => {
+	fs.rmSync(tempDir, { recursive: true, force: true });
+});
+
+describe("ensureOwnIndexArtifact — first-write import (EXT-1)", () => {
+	// claim: sqlite-embedding-index-EXT-1/E1a/legacy-csv-imported-exactly-once-on-first-write
+	// claim text: when a host with no SQLite artifact and a legacy CSV present performs its first write, the CSV rows are imported into the new SQLite artifact exactly once, and imported rows are equivalent to the CSV reader's output for the same file
+	it("imports the legacy index.csv into the new own artifact on first write", () => {
+		touchCsv("index.csv", [
+			csvLine([0.1, 0.2], "aaa111.json:prompt", "m1"),
+			csvLine([0.3, 0.4], "bbb222.json:response", "m1", "assumed-deadbeef"),
+		]);
+
+		const result = ensureOwnIndexArtifact(tempDir, HOST);
+
+		expect(result.ownPath).toBe(path.join(tempDir, OWN_ARTIFACT));
+		expect(result.imported).toBe(true);
+		expect(result.importedRows).toBe(2);
+		expect(fs.existsSync(path.join(tempDir, OWN_ARTIFACT))).toBe(true);
+		// The CSV is renamed out of the read path after conversion.
+		expect(fs.existsSync(path.join(tempDir, "index.csv"))).toBe(false);
+		expect(fs.existsSync(path.join(tempDir, CONVERTED_LEGACY_NAME))).toBe(true);
+		const rows = readIndexSqliteRows(path.join(tempDir, OWN_ARTIFACT));
+		expect(rows).toEqual([
+			{ filePath: "aaa111.json:prompt", vector: [0.1, 0.2], model: "m1" },
+			{ filePath: "bbb222.json:response", vector: [0.3, 0.4], model: "m1", embeddingInputHash: "assumed-deadbeef" },
+		]);
+	});
+
+	it("imports the host's own CSV-format shard index.<hostId> on first write", () => {
+		touchCsv("index.cowork", [csvLine([0.5, 0.5], "ccc333.json:prompt", "m1")]);
+
+		const result = ensureOwnIndexArtifact(tempDir, HOST);
+
+		expect(result.imported).toBe(true);
+		expect(result.renamedTo).toBe("index.cowork.converted");
+		expect(fs.existsSync(path.join(tempDir, "index.cowork"))).toBe(false);
+		expect(countRows(OWN_ARTIFACT)).toBe(1);
+	});
+
+	it("imports rows equivalent to the CSV reader's parse output for the same file", () => {
+		const lines = [
+			csvLine([0.1, 0.2, 0.3], "aaa111.json:prompt", "text-embedding-3-small"),
+			csvLine([0.4, 0.5], "bbb222.json:response"),
+			csvLine([0.6, 0.7], "ccc333.json:round", "text-embedding-3-small", "stamp-1"),
+			csvLine([-1, 0], "ddd444.json:prompt", "m1", "assumed-cafe"),
+		];
+		const csvPath = touchCsv("index.csv", lines);
+
+		// The CSV reader's output for the same file, captured before conversion
+		// renames the CSV out of the read path.
+		const reference = loadIndexFromPath(csvPath).map(({ filePath, vector, model, embeddingInputHash }) => ({
+			filePath,
+			vector,
+			...(model !== undefined ? { model } : {}),
+			...(embeddingInputHash !== undefined ? { embeddingInputHash } : {}),
+		}));
+
+		ensureOwnIndexArtifact(tempDir, HOST);
+
+		expect(readOwnIndexSqlite(tempDir, HOST)).toEqual(reference);
+	});
+
+	it("skips corrupt lines with a warning, matching the CSV reader's tolerance", () => {
+		const warnings: string[] = [];
+		touchCsv("index.csv", [
+			csvLine([0.1], "aaa111.json:prompt", "m1"),
+			"not-a-valid-line,,,",
+			csvLine([0.2], "bbb222.json:prompt", "m1"),
+		]);
+
+		const result = ensureOwnIndexArtifact(tempDir, HOST, (message) => warnings.push(message));
+
+		expect(result.importedRows).toBe(2);
+		expect(warnings).toHaveLength(1);
+		expect(warnings[0]).toContain("Skipping corrupt index row");
+	});
+
+	it("imports a multi-host CSV without dedupe — read-time dedupe is preserved (OI-4)", () => {
+		// The same round embedded under two models exists as two CSV rows; the
+		// importer keeps both (dedupe is a read-time concern, OI-4).
+		touchCsv("index.csv", [csvLine([0.1], "aaa111.json:prompt", "m1"), csvLine([0.2], "aaa111.json:prompt", "m2")]);
+
+		ensureOwnIndexArtifact(tempDir, HOST);
+
+		expect(countRows(OWN_ARTIFACT)).toBe(2);
+	});
+
+	it("imports nothing and creates an empty artifact when no legacy CSV exists", () => {
+		const result = ensureOwnIndexArtifact(tempDir, HOST);
+
+		expect(result.imported).toBe(false);
+		expect(result.importedRows).toBe(0);
+		expect(fs.existsSync(path.join(tempDir, OWN_ARTIFACT))).toBe(true);
+		expect(countRows(OWN_ARTIFACT)).toBe(0);
+	});
+});
+
+describe("import exactly once (import-once guard)", () => {
+	it("a second ensure after conversion does not re-import or duplicate rows", () => {
+		touchCsv("index.csv", [csvLine([0.1, 0.2], "aaa111.json:prompt", "m1")]);
+		ensureOwnIndexArtifact(tempDir, HOST);
+
+		const second = ensureOwnIndexArtifact(tempDir, HOST);
+
+		expect(second.imported).toBe(false);
+		expect(second.importedRows).toBe(0);
+		expect(countRows(OWN_ARTIFACT)).toBe(1);
+	});
+
+	it("a new row appended after the import coexists with the imported rows", () => {
+		touchCsv("index.csv", [csvLine([0.1], "aaa111.json:prompt", "m1")]);
+		ensureOwnIndexArtifact(tempDir, HOST);
+
+		// The caller's first write continues with its own append after
+		// ensureOwnIndexArtifact returns (flow unit-004).
+		appendIndexRowToSqlite(tempDir, { filePath: "eee555.json:prompt", vector: [0.9], model: "m1" }, HOST);
+
+		expect(countRows(OWN_ARTIFACT)).toBe(2);
+	});
+
+	it("a concurrent second writer that sees the committed artifact skips the import (interleaving 1)", () => {
+		touchCsv("index.csv", [csvLine([0.1], "aaa111.json:prompt", "m1"), csvLine([0.2], "bbb222.json:prompt", "m1")]);
+
+		// Writer A performs the first write: import + marker commit, CSV renamed.
+		const first = ensureOwnIndexArtifact(tempDir, HOST);
+		expect(first.imported).toBe(true);
+
+		// Writer B (the process that saw no artifact a moment earlier) now runs
+		// its own ensure: the artifact exists, so SQLite-wins — no import, no
+		// duplicate rows, no CSV touched.
+		const second = ensureOwnIndexArtifact(tempDir, HOST);
+
+		expect(second.imported).toBe(false);
+		expect(second.importedRows).toBe(0);
+		expect(countRows(OWN_ARTIFACT)).toBe(2);
+	});
+
+	it("an artifact created without an import marker still blocks a later import (SQLite-wins)", () => {
+		// Degenerate state: artifact exists but no marker (e.g. created by a
+		// foreign writer path). SQLite-wins: the CSV is never imported by this
+		// host while the artifact exists.
+		touchCsv("index.csv", [csvLine([0.1], "aaa111.json:prompt", "m1")]);
+		openOwnIndexSqlite(tempDir, HOST);
+
+		const result = ensureOwnIndexArtifact(tempDir, HOST);
+
+		expect(result.imported).toBe(false);
+		expect(countRows(OWN_ARTIFACT)).toBe(0);
+		expect(fs.existsSync(path.join(tempDir, "index.csv"))).toBe(true);
+	});
+});
+
+describe("SQLite artifact wins over legacy CSV (EXT-2)", () => {
+	// claim: sqlite-embedding-index-EXT-2/E1b/sqlite-artifact-wins-and-csv-is-never-read-again
+	// claim text: when both a legacy CSV and a converted SQLite artifact are present, any read or write uses the SQLite artifact and the CSV is never read again by that host
+	it("renames index.csv out of the read path after conversion", () => {
+		touchCsv("index.csv", [csvLine([0.1], "aaa111.json:prompt", "m1")]);
+		ensureOwnIndexArtifact(tempDir, HOST);
+
+		expect(fs.existsSync(path.join(tempDir, "index.csv"))).toBe(false);
+		expect(fs.existsSync(path.join(tempDir, CONVERTED_LEGACY_NAME))).toBe(true);
+	});
+
+	it("a foreign host's ensure imports the shared index.csv and renames it for everyone", () => {
+		// A host with no own shard and no own artifact may claim the shared
+		// index.csv (D-024: only an own shard is never claimed by another
+		// host). After its conversion the CSV is out of the read path.
+		touchCsv("index.csv", [csvLine([0.1], "aaa111.json:prompt", "m1")]);
+
+		const other = ensureOwnIndexArtifact(tempDir, { configuredHostId: "other-host" });
+
+		expect(other.imported).toBe(true);
+		expect(other.renamedTo).toBe(CONVERTED_LEGACY_NAME);
+		expect(fs.existsSync(path.join(tempDir, "index.csv"))).toBe(false);
+		expect(countIndexSqliteRows(path.join(tempDir, "index.other-host.sqlite"))).toBe(1);
+	});
+
+	it("a host with its own CSV shard never imports the shared index.csv (D-024 guard)", () => {
+		touchCsv("index.cowork", [csvLine([0.5], "own.json:prompt", "m1")]);
+		touchCsv("index.csv", [csvLine([0.1], "foreign.json:prompt", "m1")]);
+
+		const result = ensureOwnIndexArtifact(tempDir, HOST);
+
+		expect(result.importedRows).toBe(1);
+		expect(readOwnIndexSqlite(tempDir, HOST)).toEqual([{ filePath: "own.json:prompt", vector: [0.5], model: "m1" }]);
+		// The shared index.csv is not this host's to claim: untouched.
+		expect(fs.existsSync(path.join(tempDir, "index.csv"))).toBe(true);
+		expect(fs.existsSync(path.join(tempDir, CONVERTED_LEGACY_NAME))).toBe(false);
+	});
+
+	it("readOwnIndexSqlite serves the artifact and never the CSV (SQLite-wins)", () => {
+		touchCsv("index.csv", [csvLine([0.1, 0.2], "aaa111.json:prompt", "m1")]);
+		ensureOwnIndexArtifact(tempDir, HOST);
+
+		const rows = readOwnIndexSqlite(tempDir, HOST);
+
+		expect(rows).toEqual([{ filePath: "aaa111.json:prompt", vector: [0.1, 0.2], model: "m1" }]);
+		// The CSV is gone from the read path — a CSV-only read finds nothing.
+		expect(fs.existsSync(path.join(tempDir, "index.csv"))).toBe(false);
+	});
+
+	it("the CSV stays byte-identical until conversion commits", () => {
+		const csvPath = touchCsv("index.csv", [csvLine([0.1], "aaa111.json:prompt", "m1")]);
+		const before = fs.readFileSync(csvPath);
+
+		ensureOwnIndexArtifact(tempDir, HOST);
+
+		// After conversion the original name is gone; the content lives on
+		// under the converted name, byte-identical.
+		expect(fs.existsSync(csvPath)).toBe(false);
+		expect(fs.readFileSync(path.join(tempDir, CONVERTED_LEGACY_NAME))).toEqual(before);
+	});
+});

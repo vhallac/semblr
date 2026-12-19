@@ -1,0 +1,330 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { load } from "sqlite-vec";
+import { forEachIndexLine, INDEX_CHUNK_BYTES, splitVectorIndexMetadata } from "./index-io.ts";
+import { LEGACY_INDEX_FILENAME } from "./index-shards.ts";
+import { ownSqliteArtifactPath } from "./index-sqlite.ts";
+import type { IndexEntry } from "./index-storage.ts";
+
+/**
+ * Legacy CSV adopt-and-convert on first write (issue #158, Story A, unit-004,
+ * decision 024 as amended by the plan): on the first write of a host that has
+ * no SQLite artifact of its own, the legacy CSV (`index.csv` or the
+ * CSV-format `index.<hostId>` shard) is imported into the new
+ * `index.<hostId>.sqlite` artifact — exactly once, race-safe — and the new
+ * row is appended in the same operation.
+ *
+ * Ownership rules (SQLite-wins, D-024 amended — the record amendment itself
+ * lands in unit-012):
+ *
+ * - While a host has NO SQLite artifact, its own CSV shard (`index.<hostId>`)
+ *   is importable; `index.csv` is importable by any host without an own shard
+ *   or own CSV shard (the D-024 guard against clobbering a host's own shard
+ *   carries over: an own CSV shard is never imported by another host).
+ * - Once the host's SQLite artifact exists, it wins unconditionally: the
+ *   write path never looks at any CSV file again for that host, and the CSV
+ *   is renamed out of the read path (`index.csv` -> `index.csv.converted`)
+ *   so no reader can pick it up either. Both renames tolerate loss (another
+ *   writer claimed the file first) and are non-fatal — a stale CSV read
+ *   during the migration window is tolerable, a clobbered shard is not.
+ * - The importer is the sole retained CSV-format parser (assumption A-2);
+ *   the general CSV reader/writer is retired in unit-010.
+ *
+ * Import semantics (EXT-1 / flow unit-004):
+ *
+ * - Import is EXACTLY ONCE: an `import_marker` row inside the own artifact
+ *   records completion. The marker is written in the SAME transaction as the
+ *   imported rows, so a crash mid-import rolls back both — the import is
+ *   retried, never half-applied nor skipped forever.
+ * - Race-safe (shared-state interleaving 1): two processes that both see no
+ *   artifact serialize on `BEGIN IMMEDIATE`; the loser re-checks the marker
+ *   inside the write transaction, sees the committed import, and skips it.
+ * - Equivalence: imported rows equal the CSV reader's parse output for the
+ *   same file — same chunked line iteration, same base64url/JSON metadata
+ *   decoding, same corrupt-line skipping. The importer does NOT dedupe:
+ *   the merged read's read-time dedupe (OI-4) is preserved across the
+ *   conversion; collapsing rows at import would change semantics.
+ * - The CSV stays byte-identical until conversion succeeds; after a
+ *   successful conversion it is renamed, never rewritten in place.
+ */
+
+/** One parsed legacy CSV row (label form, exactly as the CSV reader stores it). */
+interface LegacyCsvRow {
+	filePath: string;
+	vector: number[];
+	model?: string;
+	embeddingInputHash?: string;
+}
+
+/** fs surface for legacy adoption: reads plus existence/rename/unlink. */
+export interface AdoptIndexFs {
+	existsSync(filePath: string): boolean;
+	readdirSync(filePath: string): string[];
+	openSync(filePath: string, flags: string): number;
+	readSync(fd: number, buffer: Buffer, offset: number, length: number, position: number | null): number;
+	closeSync(fd: number): void;
+	renameSync(oldPath: string, newPath: string): void;
+	unlinkSync(filePath: string): void;
+	mkdirSync(filePath: string, options?: { recursive?: boolean }): string | undefined;
+}
+
+/** Options of the adoption path. */
+export interface AdoptAndConvertOptions {
+	/** Host id for own-artifact resolution (SEMBLR_HOST_ID, else hostname). */
+	configuredHostId?: string;
+	/** Hostname override for own-artifact resolution; tests use this. */
+	hostname?: string;
+	/** Chunked read surface for the legacy CSV; defaults to the real fs. */
+	fsImpl?: AdoptIndexFs;
+}
+
+/** Outcome of {@link ensureOwnIndexArtifact}: what happened on this call. */
+export interface AdoptAndConvertResult {
+	/** The host's own artifact path — `index.<hostId>.sqlite`, created here. */
+	ownPath: string;
+	/** Number of rows imported from the legacy CSV (0 when no import ran). */
+	importedRows: number;
+	/** True when this call performed the import (exactly-once guarantee). */
+	imported: boolean;
+	/** Name the legacy CSV was renamed to after conversion, if any. */
+	renamedTo?: string;
+}
+
+const ARTIFACT_SCHEMA = `
+CREATE TABLE IF NOT EXISTS index_rows (
+	file_path TEXT NOT NULL,
+	label TEXT NOT NULL DEFAULT '',
+	model TEXT NOT NULL DEFAULT '',
+	vector TEXT NOT NULL,
+	embedding_input_hash TEXT,
+	PRIMARY KEY (file_path, label, model)
+);
+CREATE TABLE IF NOT EXISTS import_marker (
+	id INTEGER PRIMARY KEY CHECK (id = 1),
+	imported_at TEXT NOT NULL,
+	legacy_name TEXT
+);
+`;
+
+/** Post-conversion marker of a legacy CSV: `index.csv.converted`. */
+export const CONVERTED_LEGACY_NAME = `${LEGACY_INDEX_FILENAME}.converted`;
+
+/**
+ * Parse one legacy CSV vector line exactly like the CSV reader
+ * (`parseIndexLine` in lib/index-storage.ts): base64url vector, then
+ * right-to-left metadata columns. Throws on corrupt lines — the caller
+ * skips them with a warning, matching the reader's behavior.
+ */
+function parseLegacyIndexLine(line: string): LegacyCsvRow {
+	const trimmed = line.trim();
+	const firstComma = trimmed.indexOf(",");
+	const b64 = trimmed.slice(0, firstComma);
+	const decoded = JSON.parse(Buffer.from(b64, "base64url").toString("utf-8"));
+	const { filePath, model, embeddingInputHash } = splitVectorIndexMetadata(trimmed.slice(firstComma + 1));
+	const row: LegacyCsvRow = { filePath, vector: Array.isArray(decoded) ? decoded : [] };
+	if (model !== undefined) row.model = model;
+	if (embeddingInputHash !== undefined) row.embeddingInputHash = embeddingInputHash;
+	return row;
+}
+
+function splitLabel(filePath: string): { label: string; roundFile: string } {
+	const match = /^(.*?)(?::prompt|:response|:round|:summary)$/.exec(filePath);
+	if (match === null) return { label: "", roundFile: filePath };
+	return { label: match[1], roundFile: path.basename(match[1]) };
+}
+
+/**
+ * The legacy CSV files importable by this host, in preference order: its own
+ * CSV-format shard (`index.<hostId>`) first, then the shared `index.csv`.
+ * `index.csv` is importable only when the host had neither its SQLite
+ * artifact nor an own CSV shard BEFORE this call opened the artifact
+ * (D-024 guard: an own shard is never claimed by another host). The state
+ * is captured before the artifact exists — opening the artifact creates it,
+ * so checking existence afterwards would always see it. Non-existent
+ * candidates are skipped.
+ */
+function importableLegacyFiles(roundsDir: string, ownShardName: string, fsImpl: AdoptIndexFs): string[] {
+	const ownCsvPath = path.join(roundsDir, ownShardName);
+	const candidates: string[] = [];
+	if (fsImpl.existsSync(ownCsvPath)) candidates.push(ownCsvPath);
+	const legacyCsvPath = path.join(roundsDir, LEGACY_INDEX_FILENAME);
+	const hasOwnShard = fsImpl.existsSync(ownCsvPath);
+	// The own artifact cannot exist here: ensureOwnIndexArtifact returns early
+	// when it does (SQLite-wins), and this runs only on the first-write path.
+	if (!hasOwnShard && fsImpl.existsSync(legacyCsvPath)) candidates.push(legacyCsvPath);
+	return candidates;
+}
+
+function readLegacyCsvRows(csvPath: string, fsImpl: AdoptIndexFs, warn: (message: string) => void): LegacyCsvRow[] {
+	const rows: LegacyCsvRow[] = [];
+	forEachIndexLine(
+		csvPath,
+		fsImpl,
+		(line) => {
+			try {
+				rows.push(parseLegacyIndexLine(line));
+			} catch (reason) {
+				warn(
+					`Skipping corrupt index row in ${csvPath}: ${reason instanceof Error ? reason.message : String(reason)}`,
+				);
+			}
+		},
+		INDEX_CHUNK_BYTES,
+	);
+	return rows;
+}
+
+/**
+ * Ensure the host's own SQLite embedding-index artifact exists and is
+ * current, converting a legacy CSV on the first write (EXT-1 / E1a):
+ *
+ * 1. Artifact exists → SQLite-wins: return without touching any CSV.
+ * 2. Artifact absent, legacy CSV present → open the artifact (A-1 recipe),
+ *    BEGIN IMMEDIATE, re-check the import marker inside the write
+ *    transaction (race-safe per shared-state interleaving 1), import every
+ *    parsed CSV row (equivalent to the CSV reader's output; corrupt lines
+ *    skipped with a warning), write the marker — one transaction.
+ * 3. After the transaction commits, the legacy CSV is renamed out of the
+ *    read path (`index.csv` → `index.csv.converted`; own CSV shard →
+ *    `index.<hostId>.csv.converted`); the target is removed first so the
+ *    rename never clobbers. The rename failure is non-fatal.
+ * 4. Artifact absent, no legacy CSV → create the empty artifact with its
+ *    marker; nothing to import.
+ *
+ * The new row's append is the caller's job and lands right after this call —
+ * the artifact (and its marker) exists by then, so no second import can run.
+ */
+export function ensureOwnIndexArtifact(
+	roundsDir: string,
+	opts: AdoptAndConvertOptions = {},
+	warn: (message: string) => void = console.warn,
+): AdoptAndConvertResult {
+	const fsImpl = opts.fsImpl ?? fs;
+	fsImpl.mkdirSync(roundsDir, { recursive: true });
+	// ownSqliteArtifactPath resolves the full artifact path (index.<hostId>.sqlite).
+	const ownPath = ownSqliteArtifactPath(roundsDir, opts);
+	// The host's legacy CSV shard carries the same host identity: index.<hostId>.
+	const ownShardName = path.basename(ownPath).replace(/\.sqlite$/, "");
+
+	if (fsImpl.existsSync(ownPath)) {
+		return { ownPath, importedRows: 0, imported: false };
+	}
+
+	const db = new DatabaseSync(ownPath, { allowExtension: true });
+	load(db);
+	try {
+		db.exec(ARTIFACT_SCHEMA);
+		const marker = db.prepare("SELECT 1 AS present FROM import_marker WHERE id = 1").get();
+		if (marker !== undefined) {
+			// Pre-existing artifact (created outside this call) with a marker —
+			// SQLite-wins: never import, never read a CSV again.
+			return { ownPath, importedRows: 0, imported: false };
+		}
+
+		const csvCandidates = importableLegacyFiles(roundsDir, ownShardName, fsImpl);
+		db.exec("BEGIN IMMEDIATE");
+		let importedRows = 0;
+		let imported = false;
+		let convertedName: string | undefined;
+		try {
+			// Re-check INSIDE the write transaction: a concurrent writer that
+			// committed its import while this process was blocked on the lock
+			// is now visible, and this process skips the import (exactly once).
+			const raceMarker = db.prepare("SELECT 1 AS present FROM import_marker WHERE id = 1").get();
+			if (raceMarker === undefined) {
+				for (const csvPath of csvCandidates) {
+					for (const row of readLegacyCsvRows(csvPath, fsImpl, warn)) {
+						const { label } = splitLabel(row.filePath);
+						db.prepare(
+							`INSERT INTO index_rows (file_path, label, model, vector, embedding_input_hash)
+							 VALUES (?, ?, ?, ?, ?)
+							 ON CONFLICT (file_path, label, model) DO UPDATE SET
+							 	vector = excluded.vector,
+							 	embedding_input_hash = excluded.embedding_input_hash`,
+						).run(
+							row.filePath,
+							label,
+							row.model ?? "",
+							JSON.stringify(row.vector),
+							row.embeddingInputHash ?? null,
+						);
+						importedRows++;
+					}
+					convertedName =
+						path.basename(csvPath) === LEGACY_INDEX_FILENAME
+							? CONVERTED_LEGACY_NAME
+							: `${path.basename(csvPath)}.converted`;
+				}
+				db.prepare("INSERT INTO import_marker (id, imported_at, legacy_name) VALUES (1, ?, ?)").run(
+					new Date().toISOString(),
+					convertedName ?? null,
+				);
+				imported = csvCandidates.length > 0;
+			}
+			db.exec("COMMIT");
+		} catch (err) {
+			try {
+				db.exec("ROLLBACK");
+			} catch {
+				/* no open transaction to roll back */
+			}
+			throw err;
+		}
+
+		// Conversion renames happen after commit: the CSV stays byte-identical
+		// until the import is durable, and a failed rename only leaves a stale
+		// (unimportable — the marker now blocks re-import) CSV behind.
+		if (imported) {
+			for (const csvPath of csvCandidates) {
+				const targetName =
+					path.basename(csvPath) === LEGACY_INDEX_FILENAME
+						? CONVERTED_LEGACY_NAME
+						: `${path.basename(csvPath)}.converted`;
+				const targetPath = path.join(roundsDir, targetName);
+				try {
+					if (fsImpl.existsSync(targetPath)) fsImpl.unlinkSync(targetPath);
+					fsImpl.renameSync(csvPath, targetPath);
+				} catch {
+					// Loss is tolerable: the artifact wins and the marker blocks
+					// any future import of the stale CSV.
+				}
+			}
+		}
+		return { ownPath, importedRows, imported, renamedTo: imported ? convertedName : undefined };
+	} finally {
+		db.close();
+	}
+}
+
+/**
+ * Rows of the host's own artifact as `IndexEntry` values — the read surface
+ * of the SQLite-wins rule. Absent artifact = empty list; the legacy CSV is
+ * never consulted here (the caller's artifact resolution owns that decision,
+ * and conversion renames the CSV away once).
+ */
+export function readOwnIndexSqlite(roundsDir: string, opts: AdoptAndConvertOptions = {}): IndexEntry[] {
+	const fsImpl = opts.fsImpl ?? fs;
+	const ownPath = ownSqliteArtifactPath(roundsDir, opts);
+	if (!fsImpl.existsSync(ownPath)) return [];
+	const db = new DatabaseSync(ownPath, { allowExtension: true, readOnly: true });
+	try {
+		const rows = db.prepare("SELECT file_path, model, vector, embedding_input_hash FROM index_rows").all() as Record<
+			string,
+			unknown
+		>[];
+		return rows.map((row) => {
+			const entry: IndexEntry = {
+				filePath: String(row["file_path"]),
+				vector: JSON.parse(String(row["vector"])) as number[],
+			};
+			const model = row["model"];
+			if (typeof model === "string" && model !== "") entry.model = model;
+			const hash = row["embedding_input_hash"];
+			if (typeof hash === "string" && hash !== "") entry.embeddingInputHash = hash;
+			return entry;
+		});
+	} finally {
+		db.close();
+	}
+}
