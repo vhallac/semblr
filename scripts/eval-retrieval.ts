@@ -24,8 +24,10 @@ import {
 	type UncertaintyBlock,
 } from "../lib/eval-metrics.ts";
 import { indexRoundFileFromPath } from "../lib/index-io.ts";
-import { discoverIndexShards, shardNames } from "../lib/index-shards.ts";
-import { type IndexEntry, loadIndexFromShards } from "../lib/index-storage.ts";
+import { shardNames } from "../lib/index-shards.ts";
+import { discoverIndexArtifacts } from "../lib/index-sqlite.ts";
+import { loadIndexSqliteMerged } from "../lib/index-sqlite-query.ts";
+import type { IndexEntry } from "../lib/index-storage.ts";
 import type { RoundData } from "../lib/round-data.ts";
 import { resolveScriptConfig, type ScriptConfigOptions } from "../lib/script-config.ts";
 import { collectSearchRoundScores } from "../lib/search-interactions.ts";
@@ -102,7 +104,7 @@ export interface EvalRetrievalResult {
 	corpus_hash: string;
 	/** The labels artifact's recorded snapshot_hash when supplied by --golden; absent otherwise. */
 	labels_snapshot_hash?: string;
-	/** The shard files the corpus index was read from (issue #149). */
+	/** The embedding-index artifacts the corpus index was read from (issue #158 unit-016; issue #149's shard list, SQLite form). */
 	shards: string[];
 	counts: EvalRetrievalCounts;
 	hit_at_5: number;
@@ -465,10 +467,13 @@ export async function runEvalRetrieval(options: RunEvalRetrievalOptions = {}): P
 		err.error(`Corpus rounds directory does not exist: ${roundsDir}`);
 		return 1;
 	}
-	// Issue #149: the corpus index is a set of per-host shards (`index.<host>`);
-	// the legacy `index.csv` stays part of the read set until it is adopted. An
-	// empty shard set is an empty corpus, not an error.
-	const shards = discoverIndexShards(roundsDir, fsImpl);
+	// Issue #158 unit-016: the corpus index is the SQLite store — the merged
+	// read spans every host's SQLite artifact (`index.<hostId>.sqlite`); legacy
+	// CSV shards are not read (A-2: the first write adopts and converts them).
+	// An empty artifact set is an empty corpus, not an error.
+	const shards = discoverIndexArtifacts(roundsDir, fsImpl)
+		.filter((artifact) => artifact.ownership !== "legacy")
+		.map((artifact) => artifact.path);
 	if (resolvedGoldenFile && !fsImpl.existsSync(resolvedGoldenFile)) {
 		err.error(`Golden labels file does not exist: ${resolvedGoldenFile}`);
 		return 1;
@@ -482,7 +487,7 @@ export async function runEvalRetrieval(options: RunEvalRetrievalOptions = {}): P
 	const result = evaluateRetrieval({
 		corpusDir: resolvedCorpusDir,
 		sessionsDir: resolvedSessionsDir,
-		index: loadIndexFromShards(roundsDir, { shards, fsImpl, warn: (message) => err.error(message) }),
+		index: loadIndexSqliteMerged(roundsDir, { hostname: hostId, warn: (message) => err.error(message) }),
 		shards,
 		rounds: readCorpusRounds(roundsDir, fsImpl),
 		statsPath,

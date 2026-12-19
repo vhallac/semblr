@@ -3,7 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { StatementSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { queryIndexSqlite } from "./index-sqlite-query.ts";
+import { loadIndexSqliteMerged, queryIndexSqlite } from "./index-sqlite-query.ts";
 import { appendIndexRowsToSqlite } from "./index-sqlite-write.ts";
 
 let tempDir: string;
@@ -235,5 +235,63 @@ describe("queryIndexSqlite — merged-read dedupe (issue #149, OI-4)", () => {
 
 		expect(results).toHaveLength(2);
 		expect(new Set(results.map((entry) => entry.model))).toEqual(new Set(["alpha", "beta"]));
+	});
+});
+
+describe("loadIndexSqliteMerged — merged full-row read (unit-016)", () => {
+	it("returns every row across artifacts in sorted order with read-time dedupe (first artifact wins)", () => {
+		appendHost("hosta", [
+			{ filePath: "a1.json:prompt", vector: [1, 0, 0], model: "alpha" },
+			{ filePath: "a2.json:prompt", vector: [0.6, 0.8, 0], model: "alpha" },
+		]);
+		appendHost("hostb", [
+			{ filePath: "a1.json:prompt", vector: [0, 1, 0], model: "alpha" }, // duplicate merge key — loses to hosta
+			{ filePath: "a1.json:prompt", vector: [1, 0, 0], model: "beta" }, // different model — a distinct row
+			{ filePath: "b1.json:prompt", vector: [0, 0, 1] }, // model-less row
+		]);
+
+		const entries = loadIndexSqliteMerged(tempDir, { hostname: "hosta" });
+
+		expect(entries).toEqual([
+			{ filePath: "a1.json:prompt", vector: [1, 0, 0], model: "alpha" },
+			{ filePath: "a2.json:prompt", vector: [0.6, 0.8, 0], model: "alpha" },
+			{ filePath: "a1.json:prompt", vector: [1, 0, 0], model: "beta" },
+			{ filePath: "b1.json:prompt", vector: [0, 0, 1] },
+		]);
+	});
+
+	it("does not read legacy CSV shards (A-2: the first write converts them)", () => {
+		appendHost("hosta", [{ filePath: "a1.json:prompt", vector: [1, 0, 0], model: "alpha" }]);
+		const b64 = Buffer.from(JSON.stringify([0, 1, 0])).toString("base64url");
+		fs.writeFileSync(path.join(tempDir, "index.hostz"), `${b64},z1.json:prompt\n`);
+
+		const entries = loadIndexSqliteMerged(tempDir, { hostname: "hosta" });
+
+		expect(entries.map((entry) => entry.filePath)).toEqual(["a1.json:prompt"]);
+	});
+
+	it("returns [] for an empty or missing rounds directory", () => {
+		expect(loadIndexSqliteMerged(tempDir)).toEqual([]);
+		expect(loadIndexSqliteMerged(path.join(tempDir, "absent"))).toEqual([]);
+	});
+
+	it("skips a corrupt artifact with a warning and still returns the healthy rows", () => {
+		appendHost("hosta", [{ filePath: "a1.json:prompt", vector: [1, 0, 0], model: "alpha" }]);
+		fs.writeFileSync(path.join(tempDir, "index.corrupt.sqlite"), "this is not a sqlite database");
+		const warnings: string[] = [];
+
+		const entries = loadIndexSqliteMerged(tempDir, { hostname: "hosta", warn: (message) => warnings.push(message) });
+
+		expect(entries.map((entry) => entry.filePath)).toEqual(["a1.json:prompt"]);
+		expect(warnings.some((message) => message.includes("index.corrupt.sqlite"))).toBe(true);
+	});
+
+	it("keeps duplicates when dedupe is disabled", () => {
+		appendHost("hosta", [{ filePath: "a1.json:prompt", vector: [1, 0, 0], model: "alpha" }]);
+		appendHost("hostb", [{ filePath: "a1.json:prompt", vector: [0, 1, 0], model: "alpha" }]);
+
+		const entries = loadIndexSqliteMerged(tempDir, { hostname: "hosta", dedupe: false });
+
+		expect(entries).toHaveLength(2);
 	});
 });

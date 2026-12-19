@@ -1,8 +1,9 @@
 import * as fs from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { load } from "sqlite-vec";
-import { indexRowMergeKey } from "./index-io.ts";
+import { dedupeIndexEntries, indexRowMergeKey } from "./index-io.ts";
 import { type IndexSqliteFs, resolveIndexArtifacts } from "./index-sqlite.ts";
+import { readIndexSqliteRows } from "./index-sqlite-write.ts";
 import type { IndexEntry } from "./index-storage.ts";
 
 /**
@@ -225,6 +226,61 @@ export function queryIndexSqlite(
 	} finally {
 		ctx.db.close();
 	}
+}
+
+/** Options of {@link loadIndexSqliteMerged}. */
+export interface LoadIndexSqliteMergedOptions extends QuerySqliteIndexBaseOptions {
+	/**
+	 * When `false`, the read-time dedupe is skipped (mirrors
+	 * `loadIndexFromShards`' `dedupe: false`). Defaults to deduping.
+	 */
+	dedupe?: boolean;
+}
+
+/**
+ * The merged FULL-ROW read surface of the SQLite store (issue #158,
+ * unit-016): every row of every SQLite artifact, in deterministic sorted
+ * artifact order, with the CSV read path's read-time dedupe (OI-4) applied —
+ * the SQLite analogue of `loadIndexFromShards` + `dedupeIndexEntries`.
+ *
+ * Consumers that need the whole candidate set before ranking (the golden
+ * eval's strictly-earlier filter, the pool builder's candidate pool) use
+ * this surface; ranked retrieval with a bounded fetch stays on
+ * {@link queryIndexSqlite} / {@link queryIndexSqliteRounds}.
+ *
+ * Rules mirrored from the CSV merged read:
+ * - SQLite artifacts only. Legacy CSV shards are NOT read here: the
+ *   general CSV reader is retired by the unit-010 teardown (assumption
+ *   A-2), and an unadopted corpus is converted by the first write
+ *   (unit-004's adopt-and-convert importer).
+ * - Sorted artifact order, first artifact wins in the read-time dedupe —
+ *   the same merge-key rule (`indexRowMergeKey`) as the CSV path.
+ * - A corrupt artifact (unreadable file, missing `index_rows` table) is
+ *   skipped with a warning, never fatal — readers must not crash on it
+ *   (recovery is unit-008's concern).
+ *
+ * An empty/missing rounds directory or no SQLite artifacts yields `[]`.
+ */
+export function loadIndexSqliteMerged(roundsDir: string, opts: LoadIndexSqliteMergedOptions = {}): IndexEntry[] {
+	const warn = opts.warn ?? console.warn;
+	const fsImpl = opts.fsImpl ?? fs;
+	const { artifacts } = resolveIndexArtifacts(roundsDir, {
+		configuredHostId: opts.configuredHostId,
+		hostname: opts.hostname,
+		fsImpl,
+	});
+	const queryable = artifacts
+		.filter((artifact) => artifact.ownership !== "legacy" && fsImpl.existsSync(artifact.path))
+		.sort((a, b) => a.name.localeCompare(b.name));
+	const entries: IndexEntry[] = [];
+	for (const artifact of queryable) {
+		try {
+			entries.push(...readIndexSqliteRows(artifact.path));
+		} catch (err) {
+			warn(`Skipping corrupt index artifact ${artifact.path}: ${err instanceof Error ? err.message : String(err)}`);
+		}
+	}
+	return opts.dedupe === false ? entries : dedupeIndexEntries(entries);
 }
 
 /** Similarity-desc merge order with the deterministic (artifact, row) tie-break. */
