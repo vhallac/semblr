@@ -200,10 +200,10 @@ describe("injection per-model query vectors (#153)", () => {
 		});
 		const byFile = new Map(scored.map((result) => [result.fileName, result.bestScore]));
 		// model-a rows against model-a's query [1,0,0]; model-b rows against [0,1,0].
-		expect(byFile.get("rounds/a.json")!).toBeCloseTo(1.0, 5);
-		expect(byFile.get("rounds/d.json")!).toBeCloseTo(0.8, 5); // 0.6 if cross-scored against model-b's query
-		expect(byFile.get("rounds/b.json")!).toBeCloseTo(1.0, 5);
-		expect(byFile.get("rounds/c.json")!).toBeCloseTo(0.8, 5); // 0.6 if cross-scored against model-a's query
+		expect(byFile.get("rounds/a.json")).toBeCloseTo(1.0, 5);
+		expect(byFile.get("rounds/d.json")).toBeCloseTo(0.8, 5); // 0.6 if cross-scored against model-b's query
+		expect(byFile.get("rounds/b.json")).toBeCloseTo(1.0, 5);
+		expect(byFile.get("rounds/c.json")).toBeCloseTo(0.8, 5); // 0.6 if cross-scored against model-a's query
 	});
 
 	// claim: issue-153-BR-2/BR-2/test_caches_query_vectors_per_prompt_and_reuses_them_across_tool_turns
@@ -276,9 +276,9 @@ describe("injection per-model query vectors (#153)", () => {
 		const second = await scoreInjectionRounds(cache, { ...params, index: grownIndex });
 		expect(calls).toEqual(["model-a", "model-b"]);
 		const byFile = new Map(second.map((result) => [result.fileName, result.bestScore]));
-		expect(byFile.get("rounds/a.json")!).toBeCloseTo(1.0, 5);
-		expect(byFile.get("rounds/b.json")!).toBeCloseTo(1.0, 5);
-		expect(byFile.get("rounds/c.json")!).toBeCloseTo(0.8, 5);
+		expect(byFile.get("rounds/a.json")).toBeCloseTo(1.0, 5);
+		expect(byFile.get("rounds/b.json")).toBeCloseTo(1.0, 5);
+		expect(byFile.get("rounds/c.json")).toBeCloseTo(0.8, 5);
 
 		// A third pass keeps the mid-cycle model cached — no new embeddings.
 		await scoreInjectionRounds(cache, { ...params, index: grownIndex });
@@ -307,7 +307,7 @@ describe("injection per-model query vectors (#153)", () => {
 		capturedQueryVectors.current = null;
 		const scored = await scoreInjectionRounds(cache, params);
 		expect(scored).toHaveLength(4);
-		expect(capturedQueryVectors.current!.get("model-a")).toBe(cachedVec);
+		expect((capturedQueryVectors.current as ReadonlyMap<string, number[]> | null)?.get("model-a")).toBe(cachedVec);
 	});
 
 	// claim: issue-153-BR-2/BR-2/test_retries_a_rejected_foreign_embedding_on_the_next_pass_and_scores_its_rows_once_cached
@@ -340,8 +340,8 @@ describe("injection per-model query vectors (#153)", () => {
 		foreignEmbedsFailing = false;
 		const second = await scoreInjectionRounds(cache, params);
 		const byFile = new Map(second.map((result) => [result.fileName, result.bestScore]));
-		expect(byFile.get("rounds/b.json")!).toBeCloseTo(1.0, 5);
-		expect(byFile.get("rounds/c.json")!).toBeCloseTo(0.8, 5);
+		expect(byFile.get("rounds/b.json")).toBeCloseTo(1.0, 5);
+		expect(byFile.get("rounds/c.json")).toBeCloseTo(0.8, 5);
 
 		// Once embedded, the rejected-then-succeeded model is cached like any
 		// other: a third pass scores it without re-embedding.
@@ -376,6 +376,6 @@ describe("injection per-model query vectors (#153)", () => {
 		// mismatched row is skipped — a missing guard would surface a NaN row here.
 		expect(scored.map((result) => result.fileName)).toEqual(["rounds/a.json"]);
 		expect(viaHelper.map((result) => result.fileName)).toEqual(["rounds/a.json"]);
-		expect(scored[0]!.bestScore).toBeCloseTo(0.8, 10);
+		expect(scored[0]?.bestScore).toBeCloseTo(0.8, 10);
 	});
 });

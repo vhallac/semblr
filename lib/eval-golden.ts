@@ -183,13 +183,13 @@ export function selectGoldenQueries(
 	const byStratum = new Map<QueryStratum, GoldenQueryCandidate[]>();
 	for (const stratum of stratumOrder) byStratum.set(stratum, []);
 	for (const candidate of eligible) {
-		byStratum.get(candidate.stratum ?? "similarity")!.push(candidate);
+		byStratum.get(candidate.stratum ?? "similarity")?.push(candidate);
 	}
 	const chosen: GoldenQueryCandidate[] = [];
 	let remaining = count;
 	for (const stratum of stratumOrder) {
 		if (remaining <= 0) break;
-		const pool = byStratum.get(stratum)!;
+		const pool = byStratum.get(stratum) ?? [];
 		const target = STRATUM_TARGETS[stratum];
 		const fill = Math.min(remaining, pool.length, target.min);
 		chosen.push(...pool.slice(0, fill));
@@ -199,7 +199,7 @@ export function selectGoldenQueries(
 	// strata first, text-match last).
 	for (const stratum of extendOrder) {
 		if (remaining <= 0) break;
-		const pool = byStratum.get(stratum)!;
+		const pool = byStratum.get(stratum) ?? [];
 		const target = STRATUM_TARGETS[stratum];
 		const already = chosen.filter((candidate) => (candidate.stratum ?? "similarity") === stratum).length;
 		const extend = Math.min(remaining, pool.length - already, target.max - already);
@@ -515,14 +515,19 @@ export function collectReplayableGoldenUniverse(
 		}
 		if (candidate.stratum === undefined) {
 			const earlierTexts = earlierTextsByQuery?.get(candidate.query);
-			const earlierTextsAvailable = earlierTexts !== undefined && earlierTexts.size > 0;
 			// The anchor is computed once and drives both classifications:
 			// rare anchor + weak cosine ⇒ hybrid-lexical; anchor without the
 			// hybrid conditions ⇒ text-match; no anchor ⇒ similarity.
 			const rareAnchor =
-				earlierTextsAvailable &&
-				findRareLexicalAnchor(candidate.prompt, earlierTexts!, anchorOptions?.corpusDocTerms ?? new Map());
-			if (earlierTextsAvailable && hasWeakCosineForHybrid(candidate.firstHitRank) && rareAnchor) {
+				earlierTexts !== undefined &&
+				earlierTexts.size > 0 &&
+				findRareLexicalAnchor(candidate.prompt, earlierTexts, anchorOptions?.corpusDocTerms ?? new Map());
+			if (
+				earlierTexts !== undefined &&
+				earlierTexts.size > 0 &&
+				hasWeakCosineForHybrid(candidate.firstHitRank) &&
+				rareAnchor
+			) {
 				candidate.stratum = "hybrid-lexical";
 			} else {
 				// fix/strata-tags Unit 2: text-match is reserved for

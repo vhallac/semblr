@@ -10,7 +10,6 @@ import {
 	type LexicalAnchorKind,
 	RARE_ANCHOR_MAX_DOC_FREQ,
 	reportSelectedStrata,
-	STRATUM_TARGETS,
 	selectGoldenQueries,
 	tokenize,
 	type WeakBaselineEntry,
@@ -462,9 +461,9 @@ describe("selectGoldenQueries — stratum-directed selection (R1.F5)", () => {
 		const hyb = chosen.filter((c) => c.stratum === "hybrid-lexical");
 		expect(hyb).toHaveLength(2); // ships 2, never padded to 25
 		const reports = reportSelectedStrata(chosen);
-		const hybReport = reports.find((r) => r.stratum === "hybrid-lexical")!;
-		expect(hybReport.selected).toBe(2);
-		expect(hybReport.shortfall).toBe(true);
+		const hybReport = reports.find((r) => r.stratum === "hybrid-lexical");
+		expect(hybReport?.selected).toBe(2);
+		expect(hybReport?.shortfall).toBe(true);
 	});
 
 	it("caps the chosen set at --count and lets similarity yield on overflow", () => {
@@ -486,9 +485,9 @@ describe("selectGoldenQueries — stratum-directed selection (R1.F5)", () => {
 		const chosen = selectGoldenQueries(candidates, { seed: 1, count: 10 });
 		expect(chosen).toHaveLength(2);
 		const reports = reportSelectedStrata(chosen);
-		const sim = reports.find((r) => r.stratum === "similarity")!;
-		const text = reports.find((r) => r.stratum === "text-match")!;
-		expect(sim.selected).toBe(1);
-		expect(text.selected).toBe(1);
+		const sim = reports.find((r) => r.stratum === "similarity");
+		const text = reports.find((r) => r.stratum === "text-match");
+		expect(sim?.selected).toBe(1);
+		expect(text?.selected).toBe(1);
 	});
 });
