@@ -1,0 +1,239 @@
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { StatementSync } from "node:sqlite";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { queryIndexSqlite } from "./index-sqlite-query.ts";
+import { appendIndexRowsToSqlite } from "./index-sqlite-write.ts";
+
+let tempDir: string;
+
+beforeEach(() => {
+	tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "semblr-sqlite-query-"));
+});
+
+afterEach(() => {
+	fs.rmSync(tempDir, { recursive: true, force: true });
+	vi.restoreAllMocks();
+});
+
+function appendHost(host: string, rows: Array<{ filePath: string; vector: number[]; model?: string }>): void {
+	appendIndexRowsToSqlite(
+		tempDir,
+		rows.map((row) => ({ ...row })),
+		{ hostname: host },
+	);
+}
+
+function readBytes(filePath: string): Buffer {
+	return fs.readFileSync(filePath);
+}
+
+/**
+ * Count every row fetched from SQLite into the process (`StatementSync.all`
+ * results) while `fn` runs — the observable form of SC-3's bounded-fetch
+ * clause: rows fetched are bounded by the query limit, not the store size.
+ */
+function withFetchedRowCount<T>(fn: () => T): { result: T; fetchedRows: number } {
+	const spy = vi.spyOn(StatementSync.prototype, "all");
+	const result = fn();
+	const fetchedRows = spy.mock.results.reduce(
+		(sum, recorded) =>
+			sum + (recorded.type === "return" && Array.isArray(recorded.value) ? recorded.value.length : 0),
+		0,
+	);
+	return { result, fetchedRows };
+}
+
+describe("queryIndexSqlite — retrieval over SQLite (SC-3)", () => {
+	// claim: sqlite-embedding-index-SC-3/3/top-k-under-cosine-ranking-across-artifacts
+	// claim text: a retrieval query with a limit k returns the top-k rows under cosine ranking among the candidates the query admits, merged across own and foreign artifacts
+	it("returns the top-k rows under cosine ranking across own and foreign artifacts", () => {
+		appendHost("hosta", [
+			{ filePath: "a1.json:prompt", vector: [1, 0, 0], model: "alpha" }, // sim 1.0
+			{ filePath: "a2.json:prompt", vector: [0.6, 0.8, 0], model: "alpha" }, // sim 0.6
+			{ filePath: "a3.json:prompt", vector: [0, 1, 0], model: "alpha" }, // sim 0.0
+		]);
+		appendHost("hostb", [{ filePath: "b1.json:prompt", vector: [0.8, 0.6, 0], model: "alpha" }]); // sim 0.8
+
+		const results = queryIndexSqlite(tempDir, new Map([["alpha", [1, 0, 0]]]), {
+			limit: 3,
+			hostname: "hosta",
+		});
+
+		expect(results.map((entry) => entry.filePath)).toEqual(["a1.json:prompt", "b1.json:prompt", "a2.json:prompt"]);
+		expect(results[0]?.similarity).toBeCloseTo(1, 5);
+		expect(results[1]?.similarity).toBeCloseTo(0.8, 5);
+		expect(results[2]?.similarity).toBeCloseTo(0.6, 5);
+	});
+
+	// claim: sqlite-embedding-index-SC-3/3/fetch-is-bounded-by-the-query-limit
+	// claim text: the rows fetched into the process are bounded by the query limit, not the store size
+	it("fetches at most `limit` rows into the process no matter how large the store is", () => {
+		const many = Array.from({ length: 60 }, (_, i) => ({
+			filePath: `filler${String(i).padStart(3, "0")}.json:prompt`,
+			vector: [1, i / 1000, 0],
+			model: "alpha",
+		}));
+		appendHost("hosta", many.slice(0, 40));
+		appendHost("hostb", many.slice(40));
+
+		const limit = 4;
+		const { result, fetchedRows } = withFetchedRowCount(() =>
+			queryIndexSqlite(tempDir, new Map([["alpha", [1, 0, 0]]]), { limit, hostname: "hosta" }),
+		);
+
+		expect(result).toHaveLength(limit);
+		expect(fetchedRows).toBeLessThanOrEqual(limit);
+	});
+
+	it("returns [] for an empty store, zero query vectors, or a non-positive limit", () => {
+		appendHost("hosta", [{ filePath: "a1.json:prompt", vector: [1, 0, 0], model: "alpha" }]);
+		const opts = { limit: 5, hostname: "hosta" };
+		expect(queryIndexSqlite(tempDir, new Map(), opts)).toEqual([]);
+		expect(queryIndexSqlite(tempDir, new Map([["alpha", [1, 0, 0]]]), { ...opts, limit: 0 })).toEqual([]);
+		expect(queryIndexSqlite(path.join(tempDir, "missing"), new Map([["alpha", [1, 0, 0]]]), opts)).toEqual([]);
+	});
+
+	it("skips a corrupt artifact with a warning and still answers from healthy ones", () => {
+		appendHost("hosta", [{ filePath: "a1.json:prompt", vector: [1, 0, 0], model: "alpha" }]);
+		fs.writeFileSync(path.join(tempDir, "index.corrupt.sqlite"), "this is not a sqlite database");
+		const warnings: string[] = [];
+
+		const results = queryIndexSqlite(tempDir, new Map([["alpha", [1, 0, 0]]]), {
+			limit: 5,
+			hostname: "hosta",
+			warn: (message) => warnings.push(message),
+		});
+
+		expect(results.map((entry) => entry.filePath)).toEqual(["a1.json:prompt"]);
+		expect(warnings.some((message) => message.includes("index.corrupt.sqlite"))).toBe(true);
+	});
+
+	it("leaves foreign artifacts byte-identical after a merged read (D-025)", () => {
+		appendHost("hosta", [{ filePath: "a1.json:prompt", vector: [1, 0, 0], model: "alpha" }]);
+		appendHost("hostb", [{ filePath: "b1.json:prompt", vector: [0.6, 0.8, 0], model: "alpha" }]);
+		const foreignPath = path.join(tempDir, "index.hostb.sqlite");
+		const foreignBefore = readBytes(foreignPath);
+
+		queryIndexSqlite(tempDir, new Map([["alpha", [1, 0, 0]]]), { limit: 5, hostname: "hosta" });
+
+		expect(readBytes(foreignPath)).toEqual(foreignBefore);
+	});
+});
+
+describe("queryIndexSqlite — per-model behavior across mismatched shards (EXT-4)", () => {
+	// claim: sqlite-embedding-index-EXT-4/E2b/one-model-query-returns-only-that-model-scored-in-its-space
+	// claim text: shards whose rows carry different embedding models; a query for one index model retrieves only rows of that model, scored in that model's vector space
+	it("scores each model's rows with that model's own query vector, never another's", () => {
+		// bb would score 1.0 if (wrongly) scored with alpha's query vector;
+		// correctly scored with beta's query vector it scores 0.
+		appendHost("hosta", [{ filePath: "aa.json:prompt", vector: [0.6, 0.8, 0], model: "alpha" }]);
+		appendHost("hostb", [{ filePath: "bb.json:prompt", vector: [1, 0, 0], model: "beta" }]);
+
+		const results = queryIndexSqlite(
+			tempDir,
+			new Map([
+				["alpha", [1, 0, 0]],
+				["beta", [0, 1, 0]],
+			]),
+			{ limit: 5, hostname: "hosta" },
+		);
+
+		expect(results.map((entry) => entry.filePath)).toEqual(["aa.json:prompt", "bb.json:prompt"]);
+		expect(results[0]?.model).toBe("alpha");
+		expect(results[0]?.similarity).toBeCloseTo(0.6, 5);
+		expect(results[1]?.model).toBe("beta");
+		expect(results[1]?.similarity).toBeCloseTo(0, 5);
+	});
+
+	it("retrieves only the queried model's rows when a single model is queried", () => {
+		appendHost("hosta", [
+			{ filePath: "a1.json:prompt", vector: [1, 0, 0], model: "alpha" },
+			{ filePath: "a2.json:prompt", vector: [1, 0, 0], model: "beta" },
+		]);
+		appendHost("hostb", [{ filePath: "b1.json:prompt", vector: [1, 0, 0], model: "beta" }]);
+
+		const results = queryIndexSqlite(tempDir, new Map([["alpha", [1, 0, 0]]]), {
+			limit: 5,
+			hostname: "hosta",
+		});
+
+		expect(results.map((entry) => entry.filePath)).toEqual(["a1.json:prompt"]);
+		expect(results.every((entry) => entry.model === "alpha")).toBe(true);
+	});
+
+	it("sees model-less rows only through the fallback model key (D-032)", () => {
+		appendHost("hosta", [
+			{ filePath: "legacy.json:prompt", vector: [1, 0, 0] },
+			{ filePath: "a1.json:prompt", vector: [0.6, 0.8, 0], model: "alpha" },
+		]);
+
+		const withoutFallback = queryIndexSqlite(tempDir, new Map([["alpha", [1, 0, 0]]]), {
+			limit: 5,
+			hostname: "hosta",
+			fallbackModel: "",
+		});
+		expect(withoutFallback.map((entry) => entry.filePath)).toEqual(["a1.json:prompt"]);
+
+		const withFallback = queryIndexSqlite(tempDir, new Map([["", [1, 0, 0]]]), {
+			limit: 5,
+			hostname: "hosta",
+			fallbackModel: "",
+		});
+		expect(withFallback.map((entry) => entry.filePath)).toEqual(["legacy.json:prompt"]);
+	});
+
+	it("skips dimension-mismatched rows instead of scoring them (D-032 NaN guard)", () => {
+		appendHost("hosta", [
+			{ filePath: "ok.json:prompt", vector: [1, 0, 0], model: "alpha" },
+			{ filePath: "wide.json:prompt", vector: [1, 0, 0, 0], model: "alpha" },
+			{ filePath: "empty.json:prompt", vector: [], model: "alpha" },
+		]);
+
+		const results = queryIndexSqlite(tempDir, new Map([["alpha", [1, 0, 0]]]), {
+			limit: 5,
+			hostname: "hosta",
+		});
+
+		expect(results.map((entry) => entry.filePath)).toEqual(["ok.json:prompt"]);
+	});
+});
+
+describe("queryIndexSqlite — merged-read dedupe (issue #149, OI-4)", () => {
+	it("returns a round embedded by two hosts once, first artifact in sorted order winning", () => {
+		// Same labeled row in both artifacts with different vectors; the
+		// artifact sorting first (index.hosta.sqlite) is the winner, exactly
+		// as the CSV path's dedupe-then-score reads the merged shard set.
+		appendHost("hosta", [{ filePath: "dup.json:prompt", vector: [1, 0, 0], model: "alpha" }]);
+		appendHost("hostb", [{ filePath: "dup.json:prompt", vector: [0.6, 0.8, 0], model: "alpha" }]);
+
+		const results = queryIndexSqlite(tempDir, new Map([["alpha", [1, 0, 0]]]), {
+			limit: 5,
+			hostname: "hosta",
+		});
+
+		expect(results).toHaveLength(1);
+		expect(results[0]?.filePath).toBe("dup.json:prompt");
+		expect(results[0]?.vector).toEqual([1, 0, 0]);
+	});
+
+	it("keeps same-round rows of different models distinct (model is part of the merge key)", () => {
+		appendHost("hosta", [
+			{ filePath: "dup.json:prompt", vector: [1, 0, 0], model: "alpha" },
+			{ filePath: "dup.json:prompt", vector: [0, 1, 0], model: "beta" },
+		]);
+
+		const results = queryIndexSqlite(
+			tempDir,
+			new Map([
+				["alpha", [1, 0, 0]],
+				["beta", [0, 1, 0]],
+			]),
+			{ limit: 5, hostname: "hosta" },
+		);
+
+		expect(results).toHaveLength(2);
+		expect(new Set(results.map((entry) => entry.model))).toEqual(new Set(["alpha", "beta"]));
+	});
+});
