@@ -13,6 +13,7 @@ import {
 	tokenize,
 } from "../lib/eval-golden.ts";
 import { createRoundFilePath } from "../lib/hash.ts";
+import { appendIndexRowsToSqlite } from "../lib/index-sqlite-write.ts";
 import type { IndexEntry } from "../lib/index-storage.ts";
 import type { RoundData } from "../lib/round-data.ts";
 import { collectQueryInfo, runBuildGoldenPool } from "./build-golden-pool.ts";
@@ -41,18 +42,30 @@ function line(value: unknown): string {
 	return JSON.stringify(value);
 }
 
-function encodeVector(vector: number[]): string {
-	return Buffer.from(JSON.stringify(vector)).toString("base64url");
-}
-
 // The embedding model column is part of the merged-read dedup key: identical
 // rows under two model names survive dedup as distinct entries (issue #149
 // OI-4, lib/index-io.ts indexRowMergeKey). Fixtures that must guarantee one
 // scored entry per round encode their rows with a model column.
 const TEST_EMBEDDING_MODEL = "test-model";
 
-function encodeVectorRow(vector: number[], filePath: string, model = TEST_EMBEDDING_MODEL): string {
-	return `${encodeVector(vector)},${filePath},${model}`;
+/** Deterministic fixture hostname for the corpus's own SQLite artifact. */
+const TEST_HOST = "test-host";
+
+/**
+ * Write fixture vector rows into the corpus's SQLite artifacts (issue #158
+ * unit-017: build-golden-pool reads `loadIndexSqliteMerged`; legacy CSV
+ * shards are not read).
+ */
+function writeIndexRows(
+	roundsDir: string,
+	rows: readonly { vector: number[]; filePath: string; model?: string }[],
+	hostname: string = TEST_HOST,
+): void {
+	appendIndexRowsToSqlite(
+		roundsDir,
+		rows.map((row) => ({ vector: row.vector, filePath: row.filePath, model: row.model ?? TEST_EMBEDDING_MODEL })),
+		{ hostname },
+	);
 }
 
 interface TwoQueryCorpus {
@@ -139,10 +152,9 @@ function setupTwoQueryCorpus(root: string): TwoQueryCorpus {
 	] as const) {
 		fs.writeFileSync(path.join(roundsDir, file), JSON.stringify(round, null, 2));
 	}
-	fs.writeFileSync(
-		path.join(roundsDir, "index.csv"),
-		[olderFile, queryAFile, queryBFile].map((file) => encodeVectorRow([1, 0, 0, 0], `${file}:prompt`)).join("\n") +
-			"\n",
+	writeIndexRows(
+		roundsDir,
+		[olderFile, queryAFile, queryBFile].map((file) => ({ vector: [1, 0, 0, 0], filePath: `${file}:prompt` })),
 	);
 
 	fs.writeFileSync(
@@ -277,10 +289,10 @@ describe("build-golden-pool script", () => {
 		const queryFile = createRoundFilePath(query.userPrompt, query.responseSequence, query.toolCalls);
 		fs.writeFileSync(path.join(roundsDir, olderFile), JSON.stringify(older, null, 2));
 		fs.writeFileSync(path.join(roundsDir, queryFile), JSON.stringify(query, null, 2));
-		fs.writeFileSync(
-			path.join(roundsDir, "index.csv"),
-			`${Buffer.from(JSON.stringify([1, 0, 0, 0])).toString("base64url")},${olderFile}:prompt\n${Buffer.from(JSON.stringify([1, 0, 0, 0])).toString("base64url")},${queryFile}:prompt\n`,
-		);
+		writeIndexRows(roundsDir, [
+			{ vector: [1, 0, 0, 0], filePath: `${olderFile}:prompt` },
+			{ vector: [1, 0, 0, 0], filePath: `${queryFile}:prompt` },
+		]);
 		fs.writeFileSync(
 			path.join(sessionsDir, "rounds.jsonl"),
 			[
@@ -471,14 +483,15 @@ describe("build-golden-pool script", () => {
 		fs.writeFileSync(path.join(roundsDir, neighborFile), JSON.stringify(neighbor, null, 2));
 		fs.writeFileSync(path.join(roundsDir, queryFile), JSON.stringify(query, null, 2));
 
-		// The query's row lives in one shard, the other rounds' rows in another.
-		fs.writeFileSync(
-			path.join(roundsDir, "index.host-a"),
-			`${encodeVectorRow([1, 0, 0, 0], `${queryFile}:prompt`)}\n`,
-		);
-		fs.writeFileSync(
-			path.join(roundsDir, "index.host-b"),
-			`${encodeVectorRow([1, 0, 0, 0], `${olderFile}:prompt`)}\n${encodeVectorRow([1, 0, 0, 0], `${neighborFile}:prompt`)}\n`,
+		// The query's row lives in one artifact, the other rounds' rows in another.
+		writeIndexRows(roundsDir, [{ vector: [1, 0, 0, 0], filePath: `${queryFile}:prompt` }], "host-a");
+		writeIndexRows(
+			roundsDir,
+			[
+				{ vector: [1, 0, 0, 0], filePath: `${olderFile}:prompt` },
+				{ vector: [1, 0, 0, 0], filePath: `${neighborFile}:prompt` },
+			],
+			"host-b",
 		);
 
 		fs.writeFileSync(
@@ -537,7 +550,7 @@ describe("build-golden-pool script", () => {
 		expect(pool.queries).toHaveLength(1);
 		expect(pool.queries[0].query).toBe(queryFile);
 		expect(pool.queries[0].candidates.map((candidate: { file: string }) => candidate.file)).toContain(neighborFile);
-		expect(stdout.join("\n")).toContain("Corpus shards read: index.host-a, index.host-b");
+		expect(stdout.join("\n")).toContain("Corpus shards read: index.host-a.sqlite, index.host-b.sqlite");
 	});
 
 	it("treats a corpus without any index shard as an empty corpus, not an error (issue #149)", async () => {
@@ -649,10 +662,10 @@ describe("build-golden-pool script", () => {
 		});
 		fs.writeFileSync(path.join(roundsDir, olderFile), JSON.stringify(older, null, 2));
 
-		fs.writeFileSync(
-			path.join(roundsDir, "index.snapshot"),
-			[olderFile, ...correlatedFiles].map((file) => encodeVectorRow([1, 0, 0, 0], `${file}:prompt`)).join("\n") +
-				"\n",
+		writeIndexRows(
+			roundsDir,
+			[olderFile, ...correlatedFiles].map((file) => ({ vector: [1, 0, 0, 0], filePath: `${file}:prompt` })),
+			"snapshot",
 		);
 
 		fs.writeFileSync(
@@ -780,21 +793,20 @@ describe("build-golden-pool script", () => {
 		// distinct cosines (no ties) keep the cosine channel from deciding the
 		// pool order on its own, so the discriminating assertion below tests the
 		// lexical channel only. The balanced cap (20) cannot mask the ranking.
-		fs.writeFileSync(
-			path.join(roundsDir, "index.snapshot"),
-			["query", "candidateA", "candidateB", "candidateC"]
-				.map((name) => {
-					const round =
-						name === "query"
-							? query
-							: name === "candidateA"
-								? candidateA
-								: name === "candidateB"
-									? candidateB
-									: candidateC;
-					return `${encodeVectorRow(round.promptEmbedding, `${files[name]}:prompt`)}\n`;
-				})
-				.join(""),
+		writeIndexRows(
+			roundsDir,
+			["query", "candidateA", "candidateB", "candidateC"].map((name) => {
+				const round =
+					name === "query"
+						? query
+						: name === "candidateA"
+							? candidateA
+							: name === "candidateB"
+								? candidateB
+								: candidateC;
+				return { vector: round.promptEmbedding, filePath: `${files[name]}:prompt` };
+			}),
+			"snapshot",
 		);
 		fs.writeFileSync(
 			baselineFile,
@@ -955,11 +967,10 @@ describe("build-golden-pool script", () => {
 			rounds.set(file, round);
 			fs.writeFileSync(path.join(roundsDir, file), JSON.stringify(round, null, 2));
 		}
-		fs.writeFileSync(
-			path.join(roundsDir, "index.snapshot"),
-			[...rounds.entries()]
-				.map(([file, round]) => encodeVectorRow(round.promptEmbedding!, `${file}:prompt`))
-				.join("\n") + "\n",
+		writeIndexRows(
+			roundsDir,
+			[...rounds.entries()].map(([file, round]) => ({ vector: round.promptEmbedding!, filePath: `${file}:prompt` })),
+			"snapshot",
 		);
 		fs.writeFileSync(
 			baselineFile,
@@ -1081,11 +1092,13 @@ describe("build-golden-pool script", () => {
 			rounds.set(file, round);
 			fs.writeFileSync(path.join(roundsDir, file), JSON.stringify(round, null, 2));
 		}
-		fs.writeFileSync(
-			path.join(roundsDir, "index.snapshot"),
-			`${["anchor", "hybridQuery", "weakCosineOnly", "controlWithAnchor"]
-				.map((name) => encodeVectorRow(rounds.get(files[name])!.promptEmbedding!, `${files[name]}:prompt`))
-				.join("\n")}\n`,
+		writeIndexRows(
+			roundsDir,
+			["anchor", "hybridQuery", "weakCosineOnly", "controlWithAnchor"].map((name) => ({
+				vector: rounds.get(files[name])!.promptEmbedding!,
+				filePath: `${files[name]}:prompt`,
+			})),
+			"snapshot",
 		);
 		fs.writeFileSync(
 			baselineFile,
@@ -1277,11 +1290,10 @@ describe("build-golden-pool script", () => {
 			rounds.set(file, round);
 			fs.writeFileSync(path.join(roundsDir, file), JSON.stringify(round, null, 2));
 		}
-		fs.writeFileSync(
-			path.join(roundsDir, "index.snapshot"),
-			`${[...rounds.entries()]
-				.map(([file, round]) => encodeVectorRow(round.promptEmbedding!, `${file}:prompt`))
-				.join("\n")}\n`,
+		writeIndexRows(
+			roundsDir,
+			[...rounds.entries()].map(([file, round]) => ({ vector: round.promptEmbedding!, filePath: `${file}:prompt` })),
+			"snapshot",
 		);
 		// No entry carries a recorded mode: the causal-tool fallback and the
 		// lexical classification both key on the absent-mode contract.
@@ -1421,11 +1433,10 @@ describe("build-golden-pool script", () => {
 			rounds.set(file, round);
 			fs.writeFileSync(path.join(roundsDir, file), JSON.stringify(round, null, 2));
 		}
-		fs.writeFileSync(
-			path.join(roundsDir, "index.snapshot"),
-			`${[...rounds.entries()]
-				.map(([file, round]) => encodeVectorRow(round.promptEmbedding!, `${file}:prompt`))
-				.join("\n")}\n`,
+		writeIndexRows(
+			roundsDir,
+			[...rounds.entries()].map(([file, round]) => ({ vector: round.promptEmbedding!, filePath: `${file}:prompt` })),
+			"snapshot",
 		);
 		fs.writeFileSync(
 			baselineFile,
@@ -1541,11 +1552,10 @@ describe("build-golden-pool script", () => {
 			fs.writeFileSync(path.join(roundsDir, file), JSON.stringify(round, null, 2));
 			return file;
 		});
-		fs.writeFileSync(
-			path.join(roundsDir, "index.snapshot"),
-			`${[...rounds.entries()]
-				.map(([file, round]) => encodeVectorRow(round.promptEmbedding!, `${file}:prompt`))
-				.join("\n")}\n`,
+		writeIndexRows(
+			roundsDir,
+			[...rounds.entries()].map(([file, round]) => ({ vector: round.promptEmbedding!, filePath: `${file}:prompt` })),
+			"snapshot",
 		);
 
 		fs.writeFileSync(
@@ -1675,11 +1685,10 @@ describe("build-golden-pool script", () => {
 			rounds.set(file, round);
 			fs.writeFileSync(path.join(roundsDir, file), JSON.stringify(round, null, 2));
 		}
-		fs.writeFileSync(
-			path.join(roundsDir, "index.snapshot"),
-			`${[...rounds.entries()]
-				.map(([file, round]) => encodeVectorRow(round.promptEmbedding!, `${file}:prompt`))
-				.join("\n")}\n`,
+		writeIndexRows(
+			roundsDir,
+			[...rounds.entries()].map(([file, round]) => ({ vector: round.promptEmbedding!, filePath: `${file}:prompt` })),
+			"snapshot",
 		);
 
 		fs.writeFileSync(
@@ -1806,9 +1815,10 @@ describe("build-golden-pool script", () => {
 		const earlierFile = createRoundFilePath(earlier.userPrompt, earlier.responseSequence);
 		fs.writeFileSync(path.join(roundsDir, queryFile), JSON.stringify(query, null, 2));
 		fs.writeFileSync(path.join(roundsDir, earlierFile), JSON.stringify(earlier, null, 2));
-		fs.writeFileSync(
-			path.join(roundsDir, "index.snapshot"),
-			`${[queryFile, earlierFile].map((file) => encodeVectorRow([1, 0, 0, 0], `${file}:prompt`)).join("\n")}\n`,
+		writeIndexRows(
+			roundsDir,
+			[queryFile, earlierFile].map((file) => ({ vector: [1, 0, 0, 0], filePath: `${file}:prompt` })),
+			"snapshot",
 		);
 		fs.writeFileSync(
 			baselineFile,

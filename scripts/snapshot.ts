@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
-import { discoverIndexShards } from "../lib/index-shards.ts";
+import { discoverIndexArtifacts } from "../lib/index-sqlite.ts";
 import { resolveScriptConfig, type ScriptConfigOptions } from "../lib/script-config.ts";
 import { createDefaultStatsState } from "../lib/stats.ts";
 
@@ -56,11 +56,16 @@ export async function runSnapshot(options: RunSnapshotOptions = {}): Promise<num
 		err.error(`Source rounds path is not a directory: ${roundsDir}`);
 		return 1;
 	}
-	// Issue #149: the index is a set of per-host shards (`index.<host>`); the
-	// legacy `index.csv` stays part of the set until it is adopted. The
-	// snapshot copies the whole shard set (the rounds dir is copied whole).
-	const shards = discoverIndexShards(roundsDir, fsImpl);
-	if (shards.length === 0) {
+	// Issue #149/#158: the index is a set of per-host SQLite artifacts
+	// (`index.<hostId>.sqlite`); legacy CSV shards are not part of the read
+	// set (A-2). The snapshot copies the whole rounds dir (artifacts included).
+	// The existence check recognizes SQLite artifacts, not only legacy CSV.
+	const artifacts = discoverIndexArtifacts(roundsDir, fsImpl).filter(
+		// The existence check recognizes SQLite artifacts, not legacy CSV shards
+		// (issue #158 unit-017; A-2: legacy shards are not part of the read set).
+		(artifact) => artifact.ownership !== "legacy",
+	);
+	if (artifacts.length === 0) {
 		err.error(`Source index does not exist: ${indexPath}`);
 		return 1;
 	}

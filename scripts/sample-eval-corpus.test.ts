@@ -4,7 +4,8 @@ import * as path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { loadBm25Index } from "../lib/bm25-index.ts";
 import { indexRoundFileFromPath } from "../lib/index-io.ts";
-import { loadIndexFromShards } from "../lib/index-storage.ts";
+import { loadIndexSqliteMerged } from "../lib/index-sqlite-query.ts";
+import { appendIndexRowsToSqlite } from "../lib/index-sqlite-write.ts";
 import type { RoundData } from "../lib/round-data.ts";
 import { loadToolIndex } from "../lib/search-tools.ts";
 import {
@@ -331,31 +332,31 @@ describe("sample-eval-corpus slim snapshot export", () => {
 			toolCalls: [{ index: 0, name: "read", arguments: '{"path":"secrets.env"}', result_summary: "file read" }],
 		});
 
-		const b64 = (vector: number[]) => Buffer.from(JSON.stringify(vector)).toString("base64url");
-		const ownShardPath = path.join(roundsDir, "index.snapshot-host");
-		const foreignShardPath = path.join(roundsDir, "index.foreign-host");
-		fs.writeFileSync(
-			ownShardPath,
-			`${[
-				`${b64([0.1, 0.2])},chain-root.json:prompt`,
-				`${b64([0.3, 0.4])},chain-root.json:response`,
-				`${b64([0.5, 0.6])},chain-child.json:response`,
-				`${b64([0.7, 0.8])},unselected-b.json:prompt`,
-				`${b64([0.9, 0.1])},unselected-b.json:response`,
-			].join("\n")}\n`,
+		// Issue #158 unit-017: the source store is SQLite artifacts, not CSV shards.
+		appendIndexRowsToSqlite(
+			roundsDir,
+			[
+				{ vector: [0.1, 0.2], filePath: "chain-root.json:prompt" },
+				{ vector: [0.3, 0.4], filePath: "chain-root.json:response" },
+				{ vector: [0.5, 0.6], filePath: "chain-child.json:response" },
+				{ vector: [0.7, 0.8], filePath: "unselected-b.json:prompt" },
+				{ vector: [0.9, 0.1], filePath: "unselected-b.json:response" },
+			],
+			{ hostname: "snapshot-host" },
 		);
-		fs.writeFileSync(
-			foreignShardPath,
-			`${[
-				`${b64([0.1, 0.2])},chain-terminal.json:prompt`,
-				`${b64([0.2, 0.3])},unselected-a.json:prompt`,
-				`${b64([0.4, 0.5])},other-root.json:prompt`,
-				`${b64([0.6, 0.7])},unselected-a-root.json:prompt`,
-				`${b64([0.8, 0.9])},unselected-b.json:response`,
-			].join("\n")}\n`,
+		appendIndexRowsToSqlite(
+			roundsDir,
+			[
+				{ vector: [0.1, 0.2], filePath: "chain-terminal.json:prompt" },
+				{ vector: [0.2, 0.3], filePath: "unselected-a.json:prompt" },
+				{ vector: [0.4, 0.5], filePath: "other-root.json:prompt" },
+				{ vector: [0.6, 0.7], filePath: "unselected-a-root.json:prompt" },
+				{ vector: [0.8, 0.9], filePath: "unselected-b.json:response" },
+			],
+			{ hostname: "foreign-host" },
 		);
 		fs.writeFileSync(path.join(roundsDir, "index-tools.snapshot-host.fulltext.csv"), "");
-		return { roundsDir, indexPath: ownShardPath };
+		return { roundsDir, indexPath: path.join(roundsDir, "index.snapshot-host.sqlite") };
 	}
 
 	// claim: golden-165-SC-4/4/slim-subset-artifacts
@@ -395,13 +396,13 @@ describe("sample-eval-corpus slim snapshot export", () => {
 		expect(report.selectedRoundCount).toBe(4);
 		expect(report.insufficient).toBe(false);
 
-		// Channel 1: merged vector shards of the snapshot.
-		const exportedEntries = loadIndexFromShards(snapshotRoundsDir, {
-			fsImpl: fs,
+		// Channel 1: the merged SQLite artifact set of the snapshot, read back
+		// through the store's own merged-read surface.
+		const exportedEntries = loadIndexSqliteMerged(snapshotRoundsDir, {
 			warn: () => {},
 		});
 		const exportedRoundFiles = new Set(exportedEntries.map((entry) => indexRoundFileFromPath(entry.filePath)));
-		// Only selected rounds may appear in the merged shard set of the snapshot.
+		// Only selected rounds may appear in the merged artifact set of the snapshot.
 		// The indexed unselected-a family (foreign shard) and the unselected
 		// chain-* family must be absent even though rows for them exist in the
 		// source shards. unselected-b.json is selected (own-shard row) and

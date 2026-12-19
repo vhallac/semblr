@@ -24,8 +24,9 @@ import {
 } from "../lib/eval-golden.ts";
 import { collectWeakLabelExpansionsFromSessionJsonl } from "../lib/eval-labels.ts";
 import { resolveHostId } from "../lib/host-id.ts";
-import { describeShardSet, discoverIndexShards } from "../lib/index-shards.ts";
-import { loadIndexFromShards } from "../lib/index-storage.ts";
+import { describeShardSet, shardNames } from "../lib/index-shards.ts";
+import { discoverIndexArtifacts } from "../lib/index-sqlite.ts";
+import { loadIndexSqliteMerged } from "../lib/index-sqlite-query.ts";
 import type { RoundData } from "../lib/round-data.ts";
 
 const SEMBLR_ACTIVITY_SIGNALS = [
@@ -229,23 +230,26 @@ export async function runBuildGoldenPool(options: RunBuildGoldenPoolOptions = {}
 		err.error(`Corpus rounds directory does not exist: ${roundsDir}`);
 		return 1;
 	}
-	// Issue #149: the corpus index is a set of per-host shards (`index.<host>`);
-	// the legacy `index.csv` stays part of the read set until it is adopted. An
-	// empty shard set is an empty corpus, not an error.
-	const shards = discoverIndexShards(roundsDir, fsImpl);
+	// Issue #158 unit-017: the corpus index is the SQLite store — the merged
+	// read spans every host's SQLite artifact (`index.<hostId>.sqlite`); legacy
+	// CSV shards are not read (A-2: the first write adopts and converts them).
+	// An empty artifact set is an empty corpus, not an error.
+	const shards = discoverIndexArtifacts(roundsDir, fsImpl)
+		.filter((artifact) => artifact.ownership !== "legacy")
+		.map((artifact) => artifact.path);
 	if (!fsImpl.existsSync(resolvedBaselineFile)) {
 		err.error(`Weak baseline does not exist: ${resolvedBaselineFile}`);
 		return 1;
 	}
 
 	const rounds = readCorpusRounds(roundsDir, fsImpl);
-	const index = loadIndexFromShards(roundsDir, { shards, fsImpl, warn: (message) => err.error(message) });
-	out.log(`Corpus shards read: ${describeShardSet(shards)}`);
+	const hostId = resolveHostId({ warn: (message) => err.error(message) }).hostId;
+	const index = loadIndexSqliteMerged(roundsDir, { hostname: hostId, warn: (message) => err.error(message) });
+	out.log(`Corpus shards read: ${describeShardSet(shardNames(shards))}`);
 	// Issue #165 SC-6: the lexical candidate channel ranks with production BM25.
 	// Prefer the host's own BM25 artifact with a legacy fallback, exactly like
 	// the eval path (eval-retrieval.ts); otherwise rebuild deterministically in
 	// memory from the round files. Nothing is ever written here.
-	const hostId = resolveHostId({ warn: (message) => err.error(message) }).hostId;
 	let bm25Index: Bm25Index | null = null;
 	try {
 		let bm25Path = ownBm25IndexPath(roundsDir, hostId);
