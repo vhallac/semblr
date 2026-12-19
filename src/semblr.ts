@@ -48,6 +48,7 @@ import { embedText, getApiKey } from "../lib/embedding-client.ts";
 import { assignToGroup, formatGroupStats } from "../lib/grouping.ts";
 import { indexRoundFileFromPath, loadShardVectorIndex } from "../lib/index-io.ts";
 import { ownShardPath } from "../lib/index-shards.ts";
+import { queryIndexSqliteRounds } from "../lib/index-sqlite-query.ts";
 import {
 	appendIndexRowToShards,
 	buildSessionStartStatus,
@@ -452,6 +453,22 @@ export interface InjectionScoringParams {
 	readRound: (filePath: string) => RoundData | null;
 	bm25Scores?: ReadonlyMap<string, number>;
 	semanticWeight?: number;
+	/**
+	 * Round-level retrieval (issue #158 unit-015): when set, the injection
+	 * path scores through the SQLite round-level surface — SQL groups by
+	 * round file and the LIMIT counts DISTINCT ROUNDS — instead of scoring
+	 * the materialized `index` in JS. The budget is in rounds, so a round
+	 * carrying many rows cannot eat it. `roundsLimit` is the maximum number
+	 * of retrieved rounds; `scopeRoundFiles` restricts retrieval to those
+	 * round files. When absent, the JS scoring path runs (the pre-#158
+	 * behavior; the #153 test seam drives it).
+	 */
+	retrieval?: {
+		roundsLimit: number;
+		scopeRoundFiles?: ReadonlySet<string>;
+		/** Rounds directory the SQL retrieval reads; defaults to `ROUNDS_DIR` (tests inject a fixture dir). */
+		roundsDir?: string;
+	};
 }
 
 export async function scoreInjectionRounds(
@@ -515,6 +532,37 @@ export async function scoreInjectionRounds(
 	for (const model of foreignModels) {
 		const vec = cache.lastContextForeignVecs.get(model);
 		if (vec) queryVectors.set(model, vec);
+	}
+
+	// Round-level retrieval (issue #158 unit-015): the budget is pushed into
+	// SQL — the store returns at most `retrieval.roundsLimit` DISTINCT ROUNDS
+	// (best row per round), so a round with many rows cannot starve the
+	// injection budget. Without `retrieval`, the JS scoring path over the
+	// materialized index runs (the pre-#158 behavior).
+	if (params.retrieval) {
+		const semanticWeight =
+			params.bm25Scores && params.bm25Scores.size > 0 ? Math.max(0, Math.min(1, params.semanticWeight ?? 0.7)) : 1;
+		const scoredRounds: SearchRoundScore[] = [];
+		for (const round of queryIndexSqliteRounds(params.retrieval.roundsDir ?? ROUNDS_DIR, queryVectors, {
+			limit: params.retrieval.roundsLimit,
+			scopeRoundFiles: params.retrieval.scopeRoundFiles,
+		})) {
+			// The round's content lives at the round FILE (the label-stripped
+			// path), not at the labeled row path.
+			const data = params.readRound(round.roundFile);
+			if (!data) continue;
+			const bm25Score = params.bm25Scores?.get(round.roundFile) ?? 0;
+			const similarity = semanticWeight * round.similarity + (1 - semanticWeight) * bm25Score;
+			scoredRounds.push({
+				fileName: round.roundFile,
+				data,
+				bestScore: similarity,
+				semanticScore: round.similarity,
+				bm25Score,
+			});
+		}
+		scoredRounds.sort((a, b) => b.bestScore - a.bestScore);
+		return scoredRounds;
 	}
 
 	return collectMultiModelSearchRoundScores(params.index, queryVectors, params.configuredModel, params.readRound, {
@@ -901,6 +949,10 @@ export default function (pi: ExtensionAPI) {
 			// stays on the derived prompt text, un-cleaned — only the semantic query goes
 			// through buildPromptEmbeddingInput inside the seam.
 			const bm25Scores = normalizeBm25Scores(scoreBm25Query(loadSearchBm25Index(), userPrompt));
+			// Round-level retrieval (issue #158 unit-015): the injection budget is
+			// enforced in SQL — the store returns at most `contextRelevanceMaxEntries`
+			// DISTINCT ROUNDS, so a round carrying many rows cannot eat the budget.
+			// `index` stays as the empty-store witness for the degraded path below.
 			const scoredRounds = await scoreInjectionRounds(round, {
 				userPrompt,
 				envPreamble,
@@ -910,8 +962,9 @@ export default function (pi: ExtensionAPI) {
 				readRound: readRoundFile,
 				bm25Scores,
 				semanticWeight: SEMBLR_CONFIG.hybridSemanticWeight,
+				retrieval: { roundsLimit: SEMBLR_CONFIG.contextRelevanceMaxEntries },
 			});
-			if (index.length === 0) {
+			if (scoredRounds.length === 0 && index.length === 0) {
 				// Empty index — recency still ships (issue #107 F1).
 				return assembleDegradedContext();
 			}
@@ -1488,6 +1541,35 @@ export default function (pi: ExtensionAPI) {
 						],
 						details: {},
 					};
+				}
+
+				// Round-level retrieval (issue #158 unit-015): similarity/hybrid
+				// searches score through the SQLite round-level surface — the
+				// budget counts DISTINCT ROUNDS in SQL. The render cap is 5
+				// rounds, so the retrieval width only needs to cover it with
+				// headroom; the JS path stays for text-match (BM25-only).
+				if (mode === "similarity" || mode === "hybrid") {
+					const roundsLimit = 50;
+					const scopeRoundFiles = scopeRounds && scopeRounds.length > 0 ? new Set(scopeRounds) : undefined;
+					const semanticWeight = mode === "hybrid" ? alpha : 1;
+					const sorted: SearchRoundScore[] = [];
+					for (const round of queryIndexSqliteRounds(ROUNDS_DIR, queryVectorsByModel, {
+						limit: roundsLimit,
+						scopeRoundFiles,
+					})) {
+						const data = readRoundFile(round.roundFile);
+						if (!data) continue;
+						const bm25Score = mode === "hybrid" ? (bm25Scores.get(round.roundFile) ?? 0) : 0;
+						sorted.push({
+							fileName: round.roundFile,
+							data,
+							bestScore: semanticWeight * round.similarity + (1 - semanticWeight) * bm25Score,
+							semanticScore: round.similarity,
+							bm25Score,
+						});
+					}
+					sorted.sort((a, b) => b.bestScore - a.bestScore);
+					return renderSearchInteractionsToolResult(sorted, threshold, getRoundSize);
 				}
 
 				const sorted = collectMultiModelSearchRoundScores(

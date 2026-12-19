@@ -53,10 +53,25 @@ export interface ScoredIndexEntry extends IndexEntry {
 	similarity: number;
 }
 
-/** Options of {@link queryIndexSqlite}. */
-export interface QuerySqliteIndexOptions {
-	/** Maximum number of scored rows to return across all models. */
-	limit: number;
+/**
+ * One round's best row: the highest-similarity row of that round file
+ * (issue #158 unit-015). `vector`/`model`/`embeddingInputHash`/`similarity`
+ * belong to the winning row (the row the round scored on); `label` is that
+ * row's label suffix (`":prompt"`, `":response"`, …, or `""` when bare).
+ */
+export interface ScoredIndexRound {
+	/** The round file path (`filePath` with the label suffix stripped). */
+	roundFile: string;
+	/** Label suffix of the winning row. */
+	label: string;
+	/** Cosine similarity of the winning row (higher is better). */
+	similarity: number;
+	/** The winning row's vector, model, and hash — an {@link IndexEntry}. */
+	entry: IndexEntry;
+}
+
+/** Options shared by the row-level and round-level query surfaces. */
+interface QuerySqliteIndexBaseOptions {
 	/** Host id for own-artifact resolution; defaults via `resolveHostId` (SEMBLR_HOST_ID, else hostname). */
 	configuredHostId?: string;
 	/** Hostname override for own-artifact resolution; tests use this. */
@@ -73,6 +88,25 @@ export interface QuerySqliteIndexOptions {
 	warn?: (message: string) => void;
 }
 
+/** Options of {@link queryIndexSqlite}. */
+export interface QuerySqliteIndexOptions extends QuerySqliteIndexBaseOptions {
+	/** Maximum number of scored rows to return across all models. */
+	limit: number;
+}
+
+/** Options of {@link queryIndexSqliteRounds}. */
+export interface QuerySqliteRoundsOptions extends QuerySqliteIndexBaseOptions {
+	/** Maximum number of distinct ROUNDS to return (the budget counts rounds, not rows). */
+	limit: number;
+	/**
+	 * Restrict retrieval to these round files (scope, e.g. a search's
+	 * `rounds[]`). Filtered in SQL on the derived round key; the round file
+	 * path is matched as stored (`rounds/x.json`, matching the label-strip
+	 * rule over the row's `file_path`).
+	 */
+	scopeRoundFiles?: ReadonlySet<string>;
+}
+
 interface RawQueryRow {
 	file_path: unknown;
 	model: unknown;
@@ -81,6 +115,11 @@ interface RawQueryRow {
 	dist: unknown;
 	src_order: unknown;
 	src_rowid: unknown;
+}
+
+interface RawRoundRow extends RawQueryRow {
+	round_file: unknown;
+	label: unknown;
 }
 
 interface ScoredQueryRow extends ScoredIndexEntry {
@@ -104,6 +143,48 @@ function readOnlyUri(artifactPath: string): string {
 const DIMENSION_GUARD = `(length(vector) - length(replace(vector, ',', '')) + 1) = ? AND vector <> '[]'`;
 
 /**
+ * Round key of an index row — the row's `file_path` with the label suffix
+ * (`:prompt`/`:response`/`:round`/`:summary`) stripped, the SQL form of
+ * `indexRoundFileFromPath` (lib/index-io.ts). node:sqlite ships no REGEXP
+ * functions, so the suffix is located with `instr` (a negative `substr`
+ * start measures from length+1 and would drop the colon). Rows of the same
+ * round file share this key; the round-level grouping partitions by it.
+ */
+function roundKeySql(col: string): string {
+	return `CASE
+		WHEN instr(${col}, ':response') > 0 THEN substr(${col}, 1, instr(${col}, ':response') - 1)
+		WHEN instr(${col}, ':prompt') > 0 THEN substr(${col}, 1, instr(${col}, ':prompt') - 1)
+		WHEN instr(${col}, ':round') > 0 THEN substr(${col}, 1, instr(${col}, ':round') - 1)
+		WHEN instr(${col}, ':summary') > 0 THEN substr(${col}, 1, instr(${col}, ':summary') - 1)
+		ELSE ${col}
+	END`;
+}
+
+/** The label suffix of an index row (`:prompt`, …, or `''` when bare). */
+function labelSuffixSql(col: string): string {
+	return `CASE
+		WHEN instr(${col}, ':response') > 0 THEN ':response'
+		WHEN instr(${col}, ':prompt') > 0 THEN ':prompt'
+		WHEN instr(${col}, ':round') > 0 THEN ':round'
+		WHEN instr(${col}, ':summary') > 0 THEN ':summary'
+		ELSE ''
+	END`;
+}
+
+/** SQL expression aliasing the round key + label suffix columns. */
+const ROUND_KEY_SELECT = `${roundKeySql("file_path")} AS round_file, ${labelSuffixSql("file_path")} AS label`;
+
+/**
+ * Decision 032's model filter: the queried model's rows, plus the model-less
+ * rows (`''`) when the queried model IS the fallback model.
+ */
+function modelPredicateSql(model: string, fallbackModel: string): { sql: string; args: string[] } {
+	return model === fallbackModel
+		? { sql: "(model = '' OR model = ?)", args: [model] }
+		: { sql: "model = ?", args: [model] };
+}
+
+/**
  * Retrieve the top-`limit` index rows for one query vector per index model,
  * merged across every host's SQLite artifact (own + foreign, read-only).
  *
@@ -124,8 +205,44 @@ export function queryIndexSqlite(
 	queryVectorsByModel: ReadonlyMap<string, number[]>,
 	opts: QuerySqliteIndexOptions,
 ): ScoredIndexEntry[] {
-	const limit = opts.limit;
-	if (limit <= 0 || queryVectorsByModel.size === 0) return [];
+	if (opts.limit <= 0 || queryVectorsByModel.size === 0) return [];
+	const ctx = openQueryableArtifacts(roundsDir, opts);
+	if (ctx === null) return [];
+
+	try {
+		const scored: ScoredQueryRow[] = [];
+		for (const [model, queryVector] of queryVectorsByModel) {
+			scored.push(...queryOneModel(ctx.db, ctx.schemas, model, queryVector, ctx.fallbackModel, opts.limit));
+		}
+
+		scoringSort(scored);
+		return scored.slice(0, opts.limit).map(({ similarity, filePath, vector, model, embeddingInputHash }) => {
+			const entry: ScoredIndexEntry = { filePath, vector, similarity };
+			if (model !== undefined) entry.model = model;
+			if (embeddingInputHash !== undefined) entry.embeddingInputHash = embeddingInputHash;
+			return entry;
+		});
+	} finally {
+		ctx.db.close();
+	}
+}
+
+/** Similarity-desc merge order with the deterministic (artifact, row) tie-break. */
+function scoringSort(rows: Array<{ similarity: number; srcOrder: number; srcRowId: number }>): void {
+	rows.sort((a, b) => b.similarity - a.similarity || a.srcOrder - b.srcOrder || a.srcRowId - b.srcRowId);
+}
+
+/**
+ * The open-artifact context both query surfaces share: in-memory DB with
+ * sqlite-vec loaded, every queryable artifact ATTACHed read-only (decision
+ * 025), corrupt artifacts skipped with a warning, and the merge-key scalar
+ * function registered once. Returns `null` when nothing is queryable (the
+ * caller yields `[]`).
+ */
+function openQueryableArtifacts(
+	roundsDir: string,
+	opts: QuerySqliteIndexBaseOptions,
+): { db: DatabaseSync; schemas: Array<{ name: string; order: number }>; fallbackModel: string } | null {
 	const warn = opts.warn ?? console.warn;
 	const fsImpl = opts.fsImpl ?? fs;
 
@@ -140,7 +257,7 @@ export function queryIndexSqlite(
 	const queryable = artifacts
 		.filter((artifact) => artifact.ownership !== "legacy" && fsImpl.existsSync(artifact.path))
 		.sort((a, b) => a.name.localeCompare(b.name));
-	if (queryable.length === 0) return [];
+	if (queryable.length === 0) return null;
 
 	const db = new DatabaseSync(":memory:", { allowExtension: true });
 	try {
@@ -169,34 +286,144 @@ export function queryIndexSqlite(
 				);
 			}
 		}
-		if (schemas.length === 0) return [];
-
-		const fallbackModel = opts.fallbackModel ?? "";
-		const scored: ScoredQueryRow[] = [];
-		for (const [model, queryVector] of queryVectorsByModel) {
-			scored.push(...queryOneModel(db, schemas, model, queryVector, fallbackModel, limit));
+		if (schemas.length === 0) {
+			db.close();
+			return null;
 		}
-
-		scored.sort((a, b) => b.similarity - a.similarity || a.srcOrder - b.srcOrder || a.srcRowId - b.srcRowId);
-		return scored.slice(0, limit).map(({ similarity, filePath, vector, model, embeddingInputHash }) => {
-			const entry: ScoredIndexEntry = { filePath, vector, similarity };
-			if (model !== undefined) entry.model = model;
-			if (embeddingInputHash !== undefined) entry.embeddingInputHash = embeddingInputHash;
-			return entry;
-		});
-	} finally {
+		return { db, schemas, fallbackModel: opts.fallbackModel ?? "" };
+	} catch (err) {
 		db.close();
+		throw err;
 	}
 }
 
 /**
- * One model's top-`limit` rows: a UNION ALL of per-artifact branches, each
- * branch filtered in SQL (model + dimension guard) and scored in SQL
- * (`vec_distance_cosine` over the JSON-text vector column — A-1's proven
- * binding form). Dedupe by merge key runs as a window function *before*
- * ranking, so the first artifact in sorted order wins a duplicate exactly
- * as the CSV path's dedupe-then-score does.
+ * Retrieve the top-`limit` ROUNDS for one query vector per index model —
+ * issue #158 unit-015's round-level retrieval surface. The budget counts
+ * DISTINCT ROUNDS: SQL groups the deduped candidates by round file (the
+ * `file_path` with the label suffix stripped), keeps the best similarity per
+ * round, and `LIMIT` applies to that grouped result — so a round carrying
+ * many rows (today prompt+response; future: N segment rows once rounds are
+ * chopped into segments and embedded individually) can never eat more than
+ * its share of the budget. The row-level {@link queryIndexSqlite} is
+ * untouched for row-level consumers.
+ *
+ * Same pipeline as the row-level surface (merge order, read-only foreign
+ * artifacts, dedupe-before-rank, per-model query vectors, dimension guard);
+ * the grouping runs per artifact so the LIMIT stays pushed down (heap
+ * O(query result)), then JS merges the per-artifact groups by the same
+ * (similarity desc, artifact order) order and slices to `limit`.
+ *
+ * An empty/missing rounds directory, no SQLite artifacts, or zero query
+ * vectors all yield `[]`; corrupt artifacts are skipped with a warning
+ * exactly as the row-level surface does.
  */
+/** One retrieved round candidate carrying its merge-order tie-break fields. */
+interface RoundCandidate extends ScoredQueryRow {
+	roundFile: string;
+	label: string;
+}
+
+export function queryIndexSqliteRounds(
+	roundsDir: string,
+	queryVectorsByModel: ReadonlyMap<string, number[]>,
+	opts: QuerySqliteRoundsOptions,
+): ScoredIndexRound[] {
+	if (opts.limit <= 0 || queryVectorsByModel.size === 0) return [];
+	const ctx = openQueryableArtifacts(roundsDir, opts);
+	if (ctx === null) return [];
+
+	try {
+		// Per round file: the best row across every model's branch. The JS
+		// merge keeps one round entry per round file (the CSV path's
+		// collectSearchRoundScores collapses rows per round the same way), so
+		// a round retrieved under two models appears once, on its best row.
+		const bestByRound = new Map<string, RoundCandidate>();
+		for (const [model, queryVector] of queryVectorsByModel) {
+			for (const branch of roundGroupBranches(ctx.schemas, ctx.fallbackModel, model, queryVector, opts)) {
+				const rows = ctx.db.prepare(branch.sql).all(...(branch.args as [])) as unknown as RawRoundRow[];
+				for (const row of rows) {
+					const candidate: RoundCandidate = {
+						...toScoredRow(row),
+						roundFile: String(row.round_file),
+						label: typeof row.label === "string" ? row.label : "",
+					};
+					const existing = bestByRound.get(candidate.roundFile);
+					if (!existing || candidate.similarity > existing.similarity)
+						bestByRound.set(candidate.roundFile, candidate);
+				}
+			}
+		}
+
+		const candidates = [...bestByRound.values()];
+		// Same merge order as the row-level surface: similarity desc, then
+		// artifact order, then row order (the winning row's position).
+		scoringSort(candidates);
+		return candidates
+			.slice(0, opts.limit)
+			.map(({ similarity, filePath, vector, model, embeddingInputHash, roundFile, label }) => {
+				const entry: IndexEntry = { filePath, vector };
+				if (model !== undefined) entry.model = model;
+				if (embeddingInputHash !== undefined) entry.embeddingInputHash = embeddingInputHash;
+				return { roundFile, label, similarity, entry } satisfies ScoredIndexRound;
+			});
+	} finally {
+		ctx.db.close();
+	}
+}
+
+/** One model's per-artifact round-grouped branch: dedupe, score in SQL,
+ * GROUP BY round file keeping the best (first) row per round, LIMIT counts
+ * the DISTINCT ROUNDS — the budget is pushed down, never over-fetched. */
+function roundGroupBranches(
+	schemas: ReadonlyArray<{ name: string; order: number }>,
+	fallbackModel: string,
+	model: string,
+	queryVector: number[],
+	opts: QuerySqliteRoundsOptions,
+): Array<{ sql: string; args: unknown[] }> {
+	const { sql: modelPredicate, args: modelArgs } = modelPredicateSql(model, fallbackModel);
+	const scopeArgs = opts.scopeRoundFiles ? [...opts.scopeRoundFiles] : [];
+	// The scope filter runs in the final SELECT (on the derived round key),
+	// never in `cand` — filtering candidates before the merge-key dedupe
+	// would resurrect duplicate rows the dedupe is meant to drop.
+
+	return schemas.map(({ name, order }) => {
+		const sql = `WITH cand AS (
+			SELECT file_path, model, vector, embedding_input_hash, rowid AS src_rowid
+			FROM "${name}".index_rows
+			WHERE ${modelPredicate} AND ${DIMENSION_GUARD}
+		), ranked AS (
+			SELECT *, row_number() OVER (
+				PARTITION BY merge_key(file_path, model) ORDER BY src_rowid
+			) AS rn,
+			row_number() OVER (
+				PARTITION BY ${roundKeySql("file_path")} ORDER BY vec_distance_cosine(?, vector) ASC, src_rowid ASC
+			) AS best_rn
+			FROM cand
+		)
+		SELECT ${ROUND_KEY_SELECT}, file_path, model, vector, embedding_input_hash, dist, ${order} AS src_order, src_rowid
+		FROM (
+			SELECT *, vec_distance_cosine(?, vector) AS dist FROM ranked
+		)
+		WHERE rn = 1 AND best_rn = 1
+			${scopeArgs.length > 0 ? `AND ${roundKeySql("file_path")} IN (${scopeArgs.map(() => "?").join(", ")})` : ""}
+		ORDER BY dist ASC, src_rowid ASC
+		LIMIT ?`;
+		return {
+			sql,
+			args: [
+				...modelArgs,
+				queryVector.length,
+				JSON.stringify(queryVector),
+				JSON.stringify(queryVector),
+				...scopeArgs,
+				opts.limit,
+			],
+		};
+	});
+}
+
 function queryOneModel(
 	db: DatabaseSync,
 	schemas: ReadonlyArray<{ name: string; order: number }>,
@@ -206,11 +433,8 @@ function queryOneModel(
 	limit: number,
 ): ScoredQueryRow[] {
 	const queryVectorJson = JSON.stringify(queryVector);
-	// Decision 032's fallback: model-less rows (`''`) belong to the fallback
-	// model only; every other model query filters them out.
-	const modelPredicate = model === fallbackModel ? "(model = '' OR model = ?)" : "model = ?";
+	const { sql: modelPredicate, args: modelArgs } = modelPredicateSql(model, fallbackModel);
 	const branches = schemas.map(({ name, order }) => {
-		const modelArgs = [queryVectorJson, model, queryVector.length];
 		return {
 			order,
 			sql: `SELECT file_path, model, vector, embedding_input_hash,
@@ -218,7 +442,7 @@ function queryOneModel(
 				${order} AS src_order, rowid AS src_rowid
 				FROM "${name}".index_rows
 				WHERE ${modelPredicate} AND ${DIMENSION_GUARD}`,
-			args: modelArgs,
+			args: [queryVectorJson, ...modelArgs, queryVector.length],
 		};
 	});
 

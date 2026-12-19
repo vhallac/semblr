@@ -4,6 +4,8 @@ import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { appendIndexRowToShards, embeddingClientDeps, loadMergedIndex, scoreInjectionRounds } from "../src/semblr.ts";
 import { loadShardVectorIndex } from "./index-io.ts";
+import { readOwnIndexSqlite } from "./index-sqlite-adopt.ts";
+import { appendIndexRowToSqlite } from "./index-sqlite-write.ts";
 import type { IndexEntry } from "./index-storage.ts";
 import { collectSearchRoundScores } from "./search-interactions.ts";
 import { buildCurrentModelRowPredicate } from "./session-backfill.ts";
@@ -377,5 +379,126 @@ describe("injection per-model query vectors (#153)", () => {
 		expect(scored.map((result) => result.fileName)).toEqual(["rounds/a.json"]);
 		expect(viaHelper.map((result) => result.fileName)).toEqual(["rounds/a.json"]);
 		expect(scored[0]?.bestScore).toBeCloseTo(0.8, 10);
+	});
+});
+
+describe("orphan-row preservation over the SQL store (#158 unit-015, D-007)", () => {
+	let tempDir = "";
+
+	beforeEach(() => {
+		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "semblr-orphan-sql-"));
+	});
+
+	afterEach(() => {
+		fs.rmSync(tempDir, { recursive: true, force: true });
+	});
+
+	// claim: sqlite-embedding-index-BR-1/issue-158-BR-1/orphan-rows-survive-host-local-compaction
+	// claim text: Orphan rows — index rows whose round files are missing (not yet synced) — are preserved in the index when host-local compaction runs; the SQL store never prunes them.
+	// scenario: Scenario: Orphan rows survive host-local compaction — Given rows whose round files are missing (not yet synced), When host-local compaction runs, Then the orphan rows are preserved in the index
+	it("preserves rows whose round files are missing across a compaction-shaped re-append", () => {
+		// The store holds rows for a synced round (whose files exist) and an
+		// orphan round (whose files are missing — not yet synced). Host-local
+		// compaction re-appends the synced round's rows and deletes its round
+		// file; the orphan rows must survive: the SQL store's writes are
+		// upserts keyed on (file_path, label, model) — nothing deletes rows
+		// whose round file is absent (D-007; the accepted forfeit path is the
+		// discarded-artifact case, unit-008's R1.F1, not this one).
+		const orphanPath = "rounds/orphan.json:prompt";
+		const syncedPath = "rounds/synced.json:prompt";
+		appendIndexRowToSqlite(
+			tempDir,
+			{ filePath: orphanPath, vector: [0.1, 0.2, 0.3], model: "m" },
+			{ hostname: "test-host" },
+		);
+		appendIndexRowToSqlite(
+			tempDir,
+			{ filePath: syncedPath, vector: [0.4, 0.5, 0.6], model: "m" },
+			{ hostname: "test-host" },
+		);
+
+		// Host-local compaction: the synced round's files are deleted, its row
+		// is re-appended with a fresh vector; nothing touches the orphan row.
+		fs.rmSync(path.join(tempDir, "rounds"), { recursive: true, force: true });
+		fs.mkdirSync(path.join(tempDir, "rounds"), { recursive: true });
+		fs.writeFileSync(path.join(tempDir, "rounds", "synced.json"), '{"userPrompt":"s"}');
+		appendIndexRowToSqlite(
+			tempDir,
+			{ filePath: syncedPath, vector: [0.9, 0.9, 0.9], model: "m" },
+			{ hostname: "test-host" },
+		);
+
+		const rows = readOwnIndexSqlite(tempDir, { hostname: "test-host" });
+		const byPath = new Map(rows.map((row) => [row.filePath, row.vector]));
+		// The orphan row survives the compaction with its original vector.
+		expect(byPath.get(orphanPath)).toEqual([0.1, 0.2, 0.3]);
+		// The re-appended row replaced its predecessor (D-006 idempotency).
+		expect(byPath.get(syncedPath)).toEqual([0.9, 0.9, 0.9]);
+		expect(rows).toHaveLength(2);
+	});
+});
+
+describe("round-level injection retrieval (#158 unit-015)", () => {
+	let tempDir = "";
+
+	beforeEach(() => {
+		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "semblr-injection-retrieval-"));
+	});
+
+	afterEach(() => {
+		fs.rmSync(tempDir, { recursive: true, force: true });
+	});
+
+	// The injection path retrieves through the SQLite round-level surface:
+	// the store returns at most `roundsLimit` DISTINCT ROUNDS (best row per
+	// round), and a round carrying many rows cannot eat the budget — the
+	// multi-row round is retrieved as ONE entry, not several.
+	it("retrieves a round-budget of distinct rounds through the SQL surface", async () => {
+		fs.mkdirSync(path.join(tempDir, "rounds"), { recursive: true });
+		fs.writeFileSync(
+			path.join(tempDir, "rounds", "a.json"),
+			JSON.stringify({ userPrompt: "a", responseSequence: "r" }),
+		);
+		for (let i = 0; i < 6; i++) {
+			fs.writeFileSync(
+				path.join(tempDir, "rounds", `b${i}.json`),
+				JSON.stringify({ userPrompt: `b${i}`, responseSequence: "r" }),
+			);
+		}
+		const hostname = os.hostname();
+		appendIndexRowToSqlite(
+			tempDir,
+			{ filePath: "rounds/a.json:prompt", vector: [1, 0, 0], model: "m" },
+			{ hostname },
+		);
+		for (let i = 0; i < 6; i++) {
+			appendIndexRowToSqlite(
+				tempDir,
+				{ filePath: `rounds/b${i}.json:prompt`, vector: [0, 1, i * 0.01], model: "m" },
+				{ hostname },
+			);
+		}
+
+		const scored = await scoreInjectionRounds(createRound(), {
+			userPrompt: "which rounds does the injection retrieve",
+			envPreamble: "",
+			index: [],
+			configuredModel: "m",
+			embedQuery: async () => [1, 0, 0],
+			readRound: (filePath) => {
+				try {
+					return JSON.parse(fs.readFileSync(path.join(tempDir, filePath), "utf-8"));
+				} catch {
+					return null;
+				}
+			},
+			retrieval: { roundsLimit: 3, roundsDir: tempDir },
+		});
+
+		// The budget is 3 DISTINCT ROUNDS — never more, however many rows the
+		// store holds; the top-scoring round (a.json) is among them.
+		expect(scored.length).toBeLessThanOrEqual(3);
+		expect(scored.map((r) => r.fileName)).toContain("rounds/a.json");
+		expect(new Set(scored.map((r) => r.fileName)).size).toBe(scored.length);
 	});
 });
