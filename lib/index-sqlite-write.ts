@@ -87,12 +87,12 @@ function splitLabel(filePath: string): { label: string; roundFile: string } {
 
 function rowToEntry(row: Record<string, unknown>): IndexEntry {
 	const entry: IndexEntry = {
-		filePath: String(row["file_path"]),
-		vector: JSON.parse(String(row["vector"])) as number[],
+		filePath: String(row.file_path),
+		vector: JSON.parse(String(row.vector)) as number[],
 	};
-	const model = row["model"];
+	const model = row.model;
 	if (typeof model === "string" && model !== "") entry.model = model;
-	const hash = row["embedding_input_hash"];
+	const hash = row.embedding_input_hash;
 	if (typeof hash === "string" && hash !== "") entry.embeddingInputHash = hash;
 	return entry;
 }
