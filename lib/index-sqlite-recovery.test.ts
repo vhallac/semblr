@@ -233,6 +233,31 @@ describe("rebuildFromScanRegister", () => {
 		expect(ownRows()).toEqual([{ filePath: "scan.json:prompt", vector: [1, 0], model: "alpha" }]);
 	});
 
+	// PR-174 F1 (EXT-1 ordering): the register write can be the host's first
+	// write after a discard — it must adopt a legacy CSV present at rebuild
+	// time instead of stranding it behind a bare artifact.
+	it("routes the recreated artifact through adoption — a legacy CSV at rebuild time is imported, not stranded", () => {
+		fs.writeFileSync(
+			path.join(tempDir, "index.csv"),
+			`${encodeVectorIndexLine([0.9, 0.8], "old.json:prompt", "alpha")}\n`,
+		);
+
+		const result = rebuildFromScanRegister(
+			tempDir,
+			[{ filePath: "scan.json:prompt", vector: [1, 0], model: "alpha" }],
+			HOST,
+		);
+
+		expect(result).toEqual({ state: "absent", rows: 0, writtenRows: 1 });
+		expect(
+			ownRows()
+				.map((row) => row.filePath)
+				.sort(),
+		).toEqual(["old.json:prompt", "scan.json:prompt"]);
+		expect(fs.existsSync(path.join(tempDir, "index.csv"))).toBe(false);
+		expect(fs.existsSync(path.join(tempDir, CONVERTED_LEGACY_NAME))).toBe(true);
+	});
+
 	it("upserts the register rows onto a healthy artifact without discarding it", () => {
 		appendIndexRowsToSqlite(tempDir, [{ filePath: "keep.json:prompt", vector: [1, 0, 0], model: "alpha" }], HOST);
 		appendIndexRowsToSqlite(tempDir, [{ filePath: "dup.json:prompt", vector: [0, 1, 0], model: "alpha" }], HOST);

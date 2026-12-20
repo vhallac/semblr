@@ -48,6 +48,7 @@ import { embedText, getApiKey } from "../lib/embedding-client.ts";
 import { assignToGroup, formatGroupStats } from "../lib/grouping.ts";
 import { indexRoundFileFromPath } from "../lib/index-io.ts";
 import { ownSqliteArtifactPath } from "../lib/index-sqlite.ts";
+import { ensureOwnIndexArtifact } from "../lib/index-sqlite-adopt.ts";
 import { loadIndexSqliteMerged, queryIndexSqliteRounds } from "../lib/index-sqlite-query.ts";
 import { appendIndexRowToSqlite, readIndexSqliteRows } from "../lib/index-sqlite-write.ts";
 import { buildSessionStartStatus, type IndexEntry } from "../lib/index-storage.ts";
@@ -361,11 +362,18 @@ function buildCheckpointContext(fileName: string): string | null {
 // Thread-local pending tool call IDs — cleared per tool call, not per round
 const _agentPendingToolCallIds: Map<string, ToolCallDetail> = new Map(); // toolCallId → partial detail
 
-function appendToIndex(filePath: string, vector: number[], model?: string, embeddingInputHash?: string) {
+// Exported as a test seam: the EXT-1 ordering regression (PR-174 F1) drives
+// the production append — the extension's first write must adopt, not strand.
+export function appendToIndex(filePath: string, vector: number[], model?: string, embeddingInputHash?: string) {
 	// Issue #158 (unit-009): live appends land in the host's own SQLite
 	// artifact (`index.<hostId>.sqlite`) — D-006 upsert idempotency, D-025 (a
 	// foreign artifact is never opened for write). The CSV append path is
 	// retired by the unit-010 teardown.
+	// PR-174 F1: route through the adopt-and-convert importer first — this
+	// append can be the host's first write, and an artifact created bare here
+	// (no import_marker) would strand a legacy CSV corpus forever (EXT-1:
+	// extension-append-first, script-second).
+	ensureOwnIndexArtifact(ROUNDS_DIR, { configuredHostId: SEMBLR_CONFIG.hostId });
 	appendIndexRowToSqlite(
 		ROUNDS_DIR,
 		{ filePath, vector, model, embeddingInputHash },

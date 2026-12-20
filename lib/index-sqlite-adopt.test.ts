@@ -311,3 +311,38 @@ describe("forEachIndexLine chunked reads (importer vocabulary)", () => {
 		]);
 	});
 });
+
+describe("EXT-1 ordering — extension-append-first, script-second (PR-174 F1)", () => {
+	// The review's stranding repro: the extension appends before any script
+	// runs. Before the fix the append created a bare artifact (no
+	// import_marker) and every later ensure hit the SQLite-wins early return —
+	// the legacy corpus was stranded forever. The production append now routes
+	// through ensureOwnIndexArtifact first.
+	it("an extension append as the host's first write adopts the legacy CSV", async () => {
+		touchCsv("index.csv", [csvLine([0.9, 0.8], "oldround.json:prompt", "m1")]);
+		// ROUNDS_DIR and the host id resolve from the env at module load —
+		// pin both before importing the extension (the startup-backfill
+		// pattern). HOST ("cowork") keeps the artifact name stable.
+		process.env.SEMBLR_ROUNDS_DIR = tempDir;
+		process.env.SEMBLR_HOST_ID = HOST.configuredHostId;
+		const { appendToIndex } = await import("../src/semblr.ts");
+
+		// The extension's first write of this host: a completed round appends.
+		appendToIndex("newround.json:prompt", [0.4, 0.5], "m1");
+
+		// The append itself adopted the corpus: both rows are in the own
+		// artifact and the legacy CSV is renamed out of the read path.
+		expect(
+			readIndexSqliteRows(path.join(tempDir, OWN_ARTIFACT))
+				.map((row) => row.filePath)
+				.sort(),
+		).toEqual(["newround.json:prompt", "oldround.json:prompt"]);
+		expect(fs.existsSync(path.join(tempDir, "index.csv"))).toBe(false);
+		expect(fs.existsSync(path.join(tempDir, CONVERTED_LEGACY_NAME))).toBe(true);
+
+		// Script-second: the ensure finds the marker — the import ran exactly once.
+		const result = ensureOwnIndexArtifact(tempDir, HOST);
+		expect(result.imported).toBe(false);
+		expect(result.importedRows).toBe(0);
+	});
+});

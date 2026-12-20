@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { ownSqliteArtifactPath } from "./index-sqlite.ts";
+import { ensureOwnIndexArtifact } from "./index-sqlite-adopt.ts";
 import type { AppendIndexRowsOptions, IndexSqliteWriteRow } from "./index-sqlite-write.ts";
 import { appendIndexRowsToSqlite } from "./index-sqlite-write.ts";
 
@@ -134,6 +135,11 @@ export function recoverOwnIndexSqlite(
  * healthy artifact merely receives the register's upserts on top (the
  * re-embed merge of D-005/D-006).
  *
+ * The register write is routed through {@link ensureOwnIndexArtifact}
+ * (PR-174 F1): a rebuild that recreates the artifact adopts a legacy CSV
+ * present at rebuild time instead of stranding it behind a bare artifact
+ * without import_marker.
+ *
  * `registerRows` are the rows the just-file scan produced (labeled
  * `IndexSqliteWriteRow` values, vectors already embedded by the caller).
  */
@@ -144,6 +150,14 @@ export function rebuildFromScanRegister(
 	warn: (message: string) => void = console.warn,
 ): ScanRegisterRebuildResult {
 	const recovery = recoverOwnIndexSqlite(roundsDir, opts, warn);
-	const writtenRows = registerRows.length > 0 ? appendIndexRowsToSqlite(roundsDir, [...registerRows], opts) : 0;
+	let writtenRows = 0;
+	if (registerRows.length > 0) {
+		// PR-174 F1: this rebuild can recreate the artifact — route the
+		// recreation through the adopt-and-convert importer so a legacy CSV
+		// present at rebuild time is imported instead of stranded (EXT-1:
+		// the first write adopts).
+		ensureOwnIndexArtifact(roundsDir, opts, warn);
+		writtenRows = appendIndexRowsToSqlite(roundsDir, [...registerRows], opts);
+	}
 	return { ...recovery, writtenRows };
 }
