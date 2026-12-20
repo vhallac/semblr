@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { load } from "sqlite-vec";
 import { ownSqliteArtifactPath } from "./index-sqlite.ts";
+import { discardArtifactFiles, isOwnArtifactHealthy } from "./index-sqlite-recovery.ts";
 import type { IndexEntry } from "./index-storage.ts";
 
 /**
@@ -98,10 +99,27 @@ function rowToEntry(row: Record<string, unknown>): IndexEntry {
 }
 
 /**
+ * Open the artifact and ensure its schema. `allowExtension: true` is
+ * mandatory — `load()` throws ERR_INVALID_STATE without it (A-1).
+ */
+function openAndSchema(ownPath: string, opts: AppendIndexRowsOptions = {}): DatabaseSync {
+	const db = new DatabaseSync(ownPath, { allowExtension: true, readOnly: opts.readOnly ?? false });
+	load(db);
+	db.exec(ARTIFACT_SCHEMA);
+	return db;
+}
+
+/**
  * Open (creating if needed) the host's own SQLite embedding-index artifact
  * and ensure its schema. The rounds directory is created when missing.
- * `allowExtension: true` is mandatory — `load()` throws ERR_INVALID_STATE
- * without it (A-1).
+ *
+ * Corrupt-artifact tolerance (issue #158 extension 3.a / unit-008): a
+ * corrupt existing artifact (unreadable file, or no `index_rows` table)
+ * is discarded and the open retried once on a fresh empty store — the
+ * next write starts from an empty store and the forward rebuild is
+ * driven by the scan register (D-010). Read-only opens never mutate:
+ * a corrupt artifact on a read-only open is rethrown (the query surface
+ * owns the tolerant read path).
  */
 export function openOwnIndexSqlite(
 	roundsDir: string,
@@ -109,10 +127,19 @@ export function openOwnIndexSqlite(
 ): { db: DatabaseSync; ownPath: string } {
 	fs.mkdirSync(roundsDir, { recursive: true });
 	const ownPath = ownSqliteArtifactPath(roundsDir, opts);
-	const db = new DatabaseSync(ownPath, { allowExtension: true, readOnly: opts.readOnly ?? false });
-	load(db);
-	db.exec(ARTIFACT_SCHEMA);
-	return { db, ownPath };
+	try {
+		return { db: openAndSchema(ownPath, opts), ownPath };
+	} catch (err) {
+		const readOnly = opts.readOnly ?? false;
+		if (readOnly || !fs.existsSync(ownPath) || isOwnArtifactHealthy(ownPath)) throw err;
+		const reason = err instanceof Error ? err.message : String(err);
+		console.warn(
+			`Discarding corrupt embedding-index artifact ${ownPath}: ${reason} — ` +
+				`treating the store as empty; it will be rebuilt forward from the scan register`,
+		);
+		discardArtifactFiles(ownPath);
+		return { db: openAndSchema(ownPath, opts), ownPath };
+	}
 }
 
 /**

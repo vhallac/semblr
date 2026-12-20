@@ -5,6 +5,7 @@ import { load } from "sqlite-vec";
 import { forEachIndexLine, INDEX_CHUNK_BYTES, splitVectorIndexMetadata } from "./index-io.ts";
 import { LEGACY_INDEX_FILENAME } from "./index-shards.ts";
 import { ownSqliteArtifactPath } from "./index-sqlite.ts";
+import { discardArtifactFiles, isOwnArtifactHealthy } from "./index-sqlite-recovery.ts";
 import type { IndexEntry } from "./index-storage.ts";
 
 /**
@@ -208,7 +209,19 @@ export function ensureOwnIndexArtifact(
 	const ownShardName = path.basename(ownPath).replace(/\.sqlite$/, "");
 
 	if (fsImpl.existsSync(ownPath)) {
-		return { ownPath, importedRows: 0, imported: false };
+		if (isOwnArtifactHealthy(ownPath)) {
+			return { ownPath, importedRows: 0, imported: false };
+		}
+		// Corrupt artifact (extension 3.a / unit-008): discard it and fall
+		// through to the absent path — the store is treated as empty and the
+		// first-write adoption can still import a legacy CSV that was never
+		// converted. Orphan rows in the discarded artifact are forfeited
+		// (R1.F1); the forward rebuild is driven by the scan register (D-010).
+		warn(
+			`Discarding corrupt embedding-index artifact ${ownPath} — ` +
+				`treating the store as empty; it will be rebuilt forward from the scan register`,
+		);
+		discardArtifactFiles(ownPath);
 	}
 
 	const db = new DatabaseSync(ownPath, { allowExtension: true });
