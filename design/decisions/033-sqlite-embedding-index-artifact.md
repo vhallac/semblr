@@ -69,6 +69,20 @@ the shard model (023/024/025 as amended); the artifact format is new:
   `index_rows` table) is discarded and rebuilt forward from the just-file
   scan register (D-010); orphan rows not reproducible from the register are
   forfeited (007 amendment / R1.F1).
+- **Recovery concurrency** (PR-174 F7): the discard is a check-then-act on
+  shared state, so all three discard sites (the write path's corrupt-tolerant
+  open, the first-write importer, and the recovery surface) serialize it on
+  the shared index-writer lockfile `<artifact>.lock` and **re-check artifact
+  health under the lock**: a recovery process whose health check raced a
+  concurrent rebuild discovers the fresh store and discards nothing. A lock
+  that cannot be acquired fails the operation loudly (no unsynchronized
+  discard). `BEGIN IMMEDIATE` on the artifact itself is deliberately **not**
+  the serialization primitive: a genuinely corrupt file (garbage bytes) is
+  not a database, so `BEGIN IMMEDIATE` on it fails with SQLITE_NOTADB and
+  cannot serialize the discard; `BEGIN IMMEDIATE` remains the discipline of
+  the recreate/import transactions that follow a discard. Mutual exclusion
+  with an in-flight append holds because a healthy artifact — the only state
+  a live append can leave — passes the under-lock health re-check.
 
 ## Consequences
 

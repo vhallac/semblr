@@ -5,7 +5,8 @@ import { load } from "sqlite-vec";
 import { splitVectorIndexMetadata } from "./index-io.ts";
 import { LEGACY_INDEX_FILENAME } from "./index-shards.ts";
 import { ownSqliteArtifactPath } from "./index-sqlite.ts";
-import { discardArtifactFiles, isOwnArtifactHealthy } from "./index-sqlite-recovery.ts";
+import type { RecoveryLockAcquire } from "./index-sqlite-recovery.ts";
+import { discardCorruptArtifactGuarded, isOwnArtifactHealthy } from "./index-sqlite-recovery.ts";
 import type { IndexEntry } from "./index-storage.ts";
 
 /**
@@ -78,6 +79,12 @@ export interface AdoptAndConvertOptions {
 	hostname?: string;
 	/** Chunked read surface for the legacy CSV; defaults to the real fs. */
 	fsImpl?: AdoptIndexFs;
+	/**
+	 * Recovery-lock acquisition seam for the PR-174 F7 guarded discard; defaults
+	 * to the shared index-writer lockfile protocol (`<artifact>.lock`). Tests
+	 * inject this to simulate contention or a concurrent rebuild.
+	 */
+	recoveryLockAcquire?: RecoveryLockAcquire;
 }
 
 /** Outcome of {@link ensureOwnIndexArtifact}: what happened on this call. */
@@ -275,11 +282,24 @@ export function ensureOwnIndexArtifact(
 		// first-write adoption can still import a legacy CSV that was never
 		// converted. Orphan rows in the discarded artifact are forfeited
 		// (R1.F1); the forward rebuild is driven by the scan register (D-010).
-		warn(
-			`Discarding corrupt embedding-index artifact ${ownPath} — ` +
-				`treating the store as empty; it will be rebuilt forward from the scan register`,
-		);
-		discardArtifactFiles(ownPath);
+		// PR-174 F7: the discard is serialized under the recovery lock with a
+		// health re-check under it (D-033 recovery concurrency) — a
+		// lock-busy outcome throws (no discard), an already-healthy outcome
+		// means a concurrent recovery rebuilt the store and the create path
+		// below is idempotent (schema exec + marker re-check, BEGIN IMMEDIATE).
+		const outcome = discardCorruptArtifactGuarded(ownPath, opts.recoveryLockAcquire);
+		if (outcome === "lock-busy") {
+			throw new Error(
+				`Own embedding-index artifact ${ownPath} is corrupt but another process holds its recovery lock; ` +
+					`the discard was deferred — retry the write`,
+			);
+		}
+		if (outcome === "discarded") {
+			warn(
+				`Discarding corrupt embedding-index artifact ${ownPath} — ` +
+					`treating the store as empty; it will be rebuilt forward from the scan register`,
+			);
+		}
 	}
 
 	const db = new DatabaseSync(ownPath, { allowExtension: true });

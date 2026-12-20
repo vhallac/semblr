@@ -3,7 +3,11 @@ import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { load } from "sqlite-vec";
 import { ownSqliteArtifactPath } from "./index-sqlite.ts";
-import { discardArtifactFiles, isOwnArtifactHealthy } from "./index-sqlite-recovery.ts";
+import {
+	discardCorruptArtifactGuarded,
+	isOwnArtifactHealthy,
+	type RecoveryLockAcquire,
+} from "./index-sqlite-recovery.ts";
 import type { IndexEntry } from "./index-storage.ts";
 
 /**
@@ -67,6 +71,12 @@ export interface AppendIndexRowsOptions {
 	hostname?: string;
 	/** Open an existing artifact read-only — the read surface of other hosts (D-025 tests). */
 	readOnly?: boolean;
+	/**
+	 * Recovery-lock acquisition seam for the PR-174 F7 guarded discard; defaults
+	 * to the shared index-writer lockfile protocol (`<artifact>.lock`). Tests
+	 * inject this to simulate contention or a concurrent rebuild.
+	 */
+	recoveryLockAcquire?: RecoveryLockAcquire;
 }
 
 const ARTIFACT_SCHEMA = `
@@ -136,11 +146,18 @@ export function openOwnIndexSqlite(
 		const readOnly = opts.readOnly ?? false;
 		if (readOnly || !fs.existsSync(ownPath) || isOwnArtifactHealthy(ownPath)) throw err;
 		const reason = err instanceof Error ? err.message : String(err);
-		console.warn(
-			`Discarding corrupt embedding-index artifact ${ownPath}: ${reason} — ` +
-				`treating the store as empty; it will be rebuilt forward from the scan register`,
-		);
-		discardArtifactFiles(ownPath);
+		// PR-174 F7: serialize the discard under the recovery lock and re-check
+		// health under it (D-033 recovery concurrency) — a lock-busy outcome
+		// rethrows the original open error; an already-healthy outcome opens the
+		// store a concurrent recovery just rebuilt.
+		const outcome = discardCorruptArtifactGuarded(ownPath, opts.recoveryLockAcquire);
+		if (outcome === "lock-busy") throw err;
+		if (outcome === "discarded") {
+			console.warn(
+				`Discarding corrupt embedding-index artifact ${ownPath}: ${reason} — ` +
+					`treating the store as empty; it will be rebuilt forward from the scan register`,
+			);
+		}
 		return { db: openAndSchema(ownPath, opts), ownPath };
 	}
 }

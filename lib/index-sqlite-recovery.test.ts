@@ -13,6 +13,7 @@ import {
 	recoverOwnIndexSqlite,
 } from "./index-sqlite-recovery.ts";
 import { appendIndexRowsToSqlite, appendIndexRowToSqlite, readIndexSqliteRows } from "./index-sqlite-write.ts";
+import { acquireIndexLock } from "./index-storage.ts";
 
 let tempDir: string;
 
@@ -285,5 +286,142 @@ describe("rebuildFromScanRegister", () => {
 		const result = rebuildFromScanRegister(tempDir, [], HOST);
 		expect(result).toEqual({ state: "absent", rows: 0, writtenRows: 0 });
 		expect(fs.existsSync(OWN_PATH())).toBe(false);
+	});
+});
+
+describe("guarded discard under the recovery lock (PR-174 F7, D-033)", () => {
+	// claim: the discard-and-recreate is serialized on <artifact>.lock with a
+	// health re-check under the lock: a late recovery never discards a store a
+	// concurrent process has already rebuilt, and a held lock defers the
+	// discard instead of racing it.
+
+	/** A lock-acquisition stub that rebuilds the artifact when acquired — process A's discard+rebuild, landing inside B's check-then-act window. */
+	function lockThatSimulatesConcurrentRebuild(): (p: string) => { release: () => void } {
+		return (p) => {
+			discardArtifactFiles(p);
+			appendIndexRowsToSqlite(
+				tempDir,
+				[{ filePath: "rebuilt.json:prompt", vector: [1, 0, 0], model: "alpha" }],
+				HOST,
+			);
+			return { release: () => {} };
+		};
+	}
+
+	it("discards a corrupt artifact under the recovery lock and releases the lock", () => {
+		const acquired: string[] = [];
+		let releases = 0;
+		corruptOwnArtifact();
+
+		const recovery = recoverOwnIndexSqlite(
+			tempDir,
+			{
+				...HOST,
+				recoveryLockAcquire: (p) => {
+					acquired.push(p);
+					return { release: () => releases++ };
+				},
+			},
+			() => {},
+		);
+
+		expect(recovery).toEqual({ state: "discarded", rows: 0 });
+		expect(acquired).toEqual([OWN_PATH()]);
+		expect(releases).toBe(1);
+	});
+
+	it("does not discard a corrupt artifact while another process holds the recovery lock", () => {
+		corruptOwnArtifact();
+
+		expect(() => recoverOwnIndexSqlite(tempDir, { ...HOST, recoveryLockAcquire: () => null })).toThrow(
+			/recovery lock/,
+		);
+		// The discard was deferred — the artifact is untouched, not deleted.
+		expect(fs.existsSync(OWN_PATH())).toBe(true);
+	});
+
+	it("does not discard the artifact a concurrent process rebuilt (recovery surface)", () => {
+		// The F7 interleaving: B's health check saw the corrupt artifact, but by
+		// the time B takes the lock, A has discarded and rebuilt it. The
+		// re-check under the lock must find A's fresh store and spare it.
+		corruptOwnArtifact();
+
+		const recovery = recoverOwnIndexSqlite(
+			tempDir,
+			{ ...HOST, recoveryLockAcquire: lockThatSimulatesConcurrentRebuild() },
+			() => {},
+		);
+
+		expect(recovery).toEqual({ state: "healthy", rows: 1 });
+		expect(ownRows()).toContainEqual({ filePath: "rebuilt.json:prompt", vector: [1, 0, 0], model: "alpha" });
+	});
+
+	it("blocks on the real lockfile while held, and discards once it is released", () => {
+		// The real shared index-writer protocol: <artifact>.lock via wx create.
+		corruptOwnArtifact();
+		const lockPath = `${OWN_PATH()}.lock`;
+		const fd = fs.openSync(lockPath, "wx");
+		const realLock = (p: string) => acquireIndexLock(p, { lockRetries: 2, lockBackoffMs: 1, staleLockMs: 60_000 });
+
+		expect(() => recoverOwnIndexSqlite(tempDir, { ...HOST, recoveryLockAcquire: realLock })).toThrow(/recovery lock/);
+		expect(fs.existsSync(OWN_PATH())).toBe(true);
+
+		fs.closeSync(fd);
+		fs.unlinkSync(lockPath);
+
+		expect(recoverOwnIndexSqlite(tempDir, { ...HOST, recoveryLockAcquire: realLock }, () => {})).toEqual({
+			state: "discarded",
+			rows: 0,
+		});
+		// The guarded discard released its own lockfile.
+		expect(fs.existsSync(lockPath)).toBe(false);
+	});
+
+	it("write surface: appends into the store a concurrent recovery rebuilt instead of discarding it", () => {
+		corruptOwnArtifact();
+
+		appendIndexRowsToSqlite(tempDir, [{ filePath: "fresh.json:prompt", vector: [0, 1, 0], model: "alpha" }], {
+			...HOST,
+			recoveryLockAcquire: lockThatSimulatesConcurrentRebuild(),
+		});
+
+		const rows = ownRows();
+		expect(rows).toContainEqual({ filePath: "rebuilt.json:prompt", vector: [1, 0, 0], model: "alpha" });
+		expect(rows).toContainEqual({ filePath: "fresh.json:prompt", vector: [0, 1, 0], model: "alpha" });
+		expect(rows).toHaveLength(2);
+	});
+
+	it("write surface: fails the open while the recovery lock is held, without discarding", () => {
+		corruptOwnArtifact();
+
+		expect(() =>
+			appendIndexRowsToSqlite(tempDir, [{ filePath: "x.json:prompt", vector: [1, 0, 0], model: "alpha" }], {
+				...HOST,
+				recoveryLockAcquire: () => null,
+			}),
+		).toThrow();
+		expect(fs.existsSync(OWN_PATH())).toBe(true);
+	});
+
+	it("adopt surface: does not discard a corrupt artifact while the recovery lock is held", () => {
+		corruptOwnArtifact();
+
+		expect(() => ensureOwnIndexArtifact(tempDir, { ...HOST, recoveryLockAcquire: () => null })).toThrow(
+			/recovery lock/,
+		);
+		expect(fs.existsSync(OWN_PATH())).toBe(true);
+	});
+
+	it("adopt surface: falls through to the create path when a concurrent recovery rebuilt the store", () => {
+		corruptOwnArtifact();
+
+		const result = ensureOwnIndexArtifact(tempDir, {
+			...HOST,
+			recoveryLockAcquire: lockThatSimulatesConcurrentRebuild(),
+		});
+
+		expect(result.ownPath).toBe(OWN_PATH());
+		// A's rebuilt row survives the adopt; nothing was discarded.
+		expect(ownRows()).toContainEqual({ filePath: "rebuilt.json:prompt", vector: [1, 0, 0], model: "alpha" });
 	});
 });

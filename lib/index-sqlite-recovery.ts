@@ -4,6 +4,7 @@ import { ownSqliteArtifactPath } from "./index-sqlite.ts";
 import { ensureOwnIndexArtifact } from "./index-sqlite-adopt.ts";
 import type { AppendIndexRowsOptions, IndexSqliteWriteRow } from "./index-sqlite-write.ts";
 import { appendIndexRowsToSqlite } from "./index-sqlite-write.ts";
+import { acquireIndexLock } from "./index-storage.ts";
 
 /**
  * Absent/corrupt own-artifact recovery (issue #158, Story A, unit-008,
@@ -78,6 +79,52 @@ export function isOwnArtifactHealthy(artifactPath: string): boolean {
 }
 
 /**
+ * Recovery-lock acquisition seam (PR-174 F7): returns a handle whose
+ * `release()` frees the lock, or `null` when the lock could not be acquired.
+ * Defaults to the shared index-writer lockfile protocol
+ * (`acquireIndexLock` — `<artifact>.lock`); tests inject this to simulate
+ * lock contention or a concurrent rebuild.
+ */
+export type RecoveryLockAcquire = (artifactPath: string) => { release: () => void } | null;
+
+/** Outcome of a guarded discard (PR-174 F7): what the re-check under the lock found. */
+export type GuardedDiscardOutcome =
+	/** The artifact was still corrupt under the lock and has been discarded. */
+	| "discarded"
+	/** A concurrent recovery rebuilt the artifact — it is healthy; nothing was discarded. */
+	| "already-healthy"
+	/** Another process holds the recovery lock; the discard was NOT attempted. */
+	| "lock-busy";
+
+/**
+ * Discard a corrupt own artifact under the recovery lock (PR-174 F7): the
+ * check-then-discard is serialized on `<artifact>.lock` and the health check
+ * is REPEATED under the lock, so a process whose earlier check raced a
+ * concurrent rebuild discovers the fresh store and leaves it alone. A lock
+ * that cannot be acquired yields `lock-busy` — callers must not discard.
+ *
+ * The serialization primitive is the lockfile, not `BEGIN IMMEDIATE` on the
+ * artifact itself: a genuinely corrupt file (garbage bytes) is not a
+ * database, so `BEGIN IMMEDIATE` on it fails with SQLITE_NOTADB and cannot
+ * serialize the discard (verified). `BEGIN IMMEDIATE` remains the
+ * discipline of the recreate/import transactions that follow a discard.
+ */
+export function discardCorruptArtifactGuarded(
+	artifactPath: string,
+	acquireLock: RecoveryLockAcquire = (p) => acquireIndexLock(p),
+): GuardedDiscardOutcome {
+	const lock = acquireLock(artifactPath);
+	if (!lock) return "lock-busy";
+	try {
+		if (isOwnArtifactHealthy(artifactPath)) return "already-healthy";
+		discardArtifactFiles(artifactPath);
+		return "discarded";
+	} finally {
+		lock.release();
+	}
+}
+
+/**
  * Remove a corrupt artifact and its WAL/SHM/rollback-journal sidecars. The
  * journal is suffix-based (`<name>-journal`) so it covers extensionless
  * databases as well. Best-effort per file: a sidecar that is already gone is
@@ -100,13 +147,7 @@ export function discardArtifactFiles(artifactPath: string, fsImpl: Pick<typeof f
  * forward rebuild is driven by the scan register (D-010), never by the
  * artifact's content.
  */
-export function recoverOwnIndexSqlite(
-	roundsDir: string,
-	opts: OwnArtifactRecoveryOptions = {},
-	warn: (message: string) => void = console.warn,
-): OwnArtifactRecovery {
-	const ownPath = ownSqliteArtifactPath(roundsDir, opts);
-	if (!fs.existsSync(ownPath)) return { state: "absent", rows: 0 };
+function probeOwnArtifact(ownPath: string): { state: "healthy"; rows: number } | { state: "corrupt"; reason: string } {
 	try {
 		const db = new DatabaseSync(ownPath, { allowExtension: true, readOnly: true });
 		try {
@@ -116,14 +157,45 @@ export function recoverOwnIndexSqlite(
 			db.close();
 		}
 	} catch (err) {
-		const reason = err instanceof Error ? err.message : String(err);
-		warn(
-			`Discarding corrupt embedding-index artifact ${ownPath}: ${reason} — ` +
-				`treating the store as empty; it will be rebuilt forward from the scan register`,
-		);
-		discardArtifactFiles(ownPath);
-		return { state: "discarded", rows: 0 };
+		return { state: "corrupt", reason: err instanceof Error ? err.message : String(err) };
 	}
+}
+
+export function recoverOwnIndexSqlite(
+	roundsDir: string,
+	opts: OwnArtifactRecoveryOptions = {},
+	warn: (message: string) => void = console.warn,
+): OwnArtifactRecovery {
+	const ownPath = ownSqliteArtifactPath(roundsDir, opts);
+	if (!fs.existsSync(ownPath)) return { state: "absent", rows: 0 };
+	let probe = probeOwnArtifact(ownPath);
+	if (probe.state === "corrupt") {
+		// PR-174 F7: serialize the discard under the recovery lock and re-check
+		// health under it, so a second recovery process cannot delete the rows
+		// a concurrent rebuild just committed (D-033 recovery concurrency).
+		const outcome = discardCorruptArtifactGuarded(ownPath, opts.recoveryLockAcquire);
+		if (outcome === "lock-busy") {
+			throw new Error(
+				`Own embedding-index artifact ${ownPath} is corrupt but another process holds its recovery lock; ` +
+					`the discard was deferred — retry`,
+			);
+		}
+		if (outcome === "already-healthy") {
+			// A concurrent recovery discarded and rebuilt while this process's
+			// check was in flight: report the rebuilt store, discard nothing.
+			probe = probeOwnArtifact(ownPath);
+			if (probe.state === "corrupt") {
+				throw new Error(`Own embedding-index artifact ${ownPath} reports corrupt after a concurrent rebuild`);
+			}
+		} else {
+			warn(
+				`Discarding corrupt embedding-index artifact ${ownPath}: ${probe.reason} — ` +
+					`treating the store as empty; it will be rebuilt forward from the scan register`,
+			);
+			return { state: "discarded", rows: 0 };
+		}
+	}
+	return { state: "healthy", rows: probe.rows };
 }
 
 /**
