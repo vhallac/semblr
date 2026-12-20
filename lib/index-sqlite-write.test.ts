@@ -295,7 +295,7 @@ describe("read surface", () => {
 });
 
 describe("wholesale rewrite (issue #158 unit-018)", () => {
-	// claim: sqlite-embedding-index-SC-4/issue-158-unit-018/wholesale-rewrite-preserves-concurrent-appends
+	// claim: sqlite-embedding-index-BR-4/issue-158-BR-4/wholesale-rewrite-preserves-concurrent-appends
 	// claim text: when a row is appended while the rewriter works, the final artifact holds the rewritten rows AND the appended row
 	it("replaces the artifact content with the given entries", () => {
 		const opts = { configuredHostId: "cowork" };
