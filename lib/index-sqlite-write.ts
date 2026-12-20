@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { load } from "sqlite-vec";
-import { labelSuffixSql, ownSqliteArtifactPath } from "./index-sqlite.ts";
+import { ownSqliteArtifactPath } from "./index-sqlite.ts";
 import {
 	discardCorruptArtifactGuarded,
 	isOwnArtifactHealthy,
@@ -112,45 +112,13 @@ function rowToEntry(row: Record<string, unknown>): IndexEntry {
 }
 
 /**
- * Legacy-label backfill (unit-002, decision B): rows written before c72be01
- * stored the label column in full-name form (`<roundFile>:<label>` — same
- * text as `file_path`) instead of the round-kind suffix the D-006 key and
- * the query surface's label derivation expect. One conditional UPDATE
- * normalizes every label to the suffix derived from `file_path` by the same
- * suffix logic the read path uses (`labelSuffixSql`), stripped of its
- * leading colon — the stored form is the bare kind (`prompt`, …, or `''`),
- * matching `splitLabel` so appends and the backfill agree on one form.
- * Idempotent: rows already in suffix form are untouched, so re-opening is
- * a no-op. Runs on every non-read-only open of an existing store — zero
- * cost when no legacy row exists.
- */
-const LABEL_BACKFILL_SQL = `
-UPDATE index_rows
-SET label = replace((${labelSuffixSql("file_path")}), ':', '')
-WHERE label <> replace((${labelSuffixSql("file_path")}), ':', '')
-`;
-
-/**
- * Open the artifact and ensure its schema, then normalize legacy label rows
- * (read-only opens skip the backfill — they never mutate, D-025).
- * `allowExtension: true` is mandatory — `load()` throws ERR_INVALID_STATE
- * without it (A-1).
+ * Open the artifact and ensure its schema. `allowExtension: true` is
+ * mandatory — `load()` throws ERR_INVALID_STATE without it (A-1).
  */
 function openAndSchema(ownPath: string, opts: AppendIndexRowsOptions = {}): DatabaseSync {
 	const db = new DatabaseSync(ownPath, { allowExtension: true, readOnly: opts.readOnly ?? false });
 	load(db);
 	db.exec(ARTIFACT_SCHEMA);
-	if (!(opts.readOnly ?? false)) {
-		// The UPDATE takes the write lock even when it matches zero rows, so a
-		// concurrent writer can make it throw — the open handle must not leak
-		// to the caller's catch (PR-174 F4 handle hygiene).
-		try {
-			db.exec(LABEL_BACKFILL_SQL);
-		} catch (err) {
-			db.close();
-			throw err;
-		}
-	}
 	return db;
 }
 

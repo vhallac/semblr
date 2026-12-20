@@ -29,8 +29,7 @@ import { resolveHostId } from "./host-id.ts";
 /**
  * The label suffix of an index row (`:prompt`, `:response`, `:round`,
  * `:summary`, or `''` when bare) — the SQL form of `splitLabel` in the write
- * path. Shared: the read path derives the scored row's label and the write
- * path's legacy-label backfill (unit-002) normalizes stored labels with it.
+ * path. The read path derives the scored row's label from it.
  */
 export function labelSuffixSql(col: string): string {
 	return `CASE
