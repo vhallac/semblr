@@ -35,6 +35,7 @@ describe("isSqliteArtifactFilename", () => {
 	it("excludes SQLite sidecars, sibling artifacts, backups, locks, and temps", () => {
 		expect(isSqliteArtifactFilename("index.cowork.sqlite-wal")).toBe(false);
 		expect(isSqliteArtifactFilename("index.cowork.sqlite-shm")).toBe(false);
+		expect(isSqliteArtifactFilename("index.cowork.sqlite-journal")).toBe(false);
 		expect(isSqliteArtifactFilename("index-tools.cowork.fulltext.csv")).toBe(false);
 		expect(isSqliteArtifactFilename("index.bm25.cowork.json")).toBe(false);
 		expect(isSqliteArtifactFilename("index.backlog.json")).toBe(false);
@@ -86,6 +87,11 @@ describe("discoverIndexArtifacts", () => {
 		touch("index.cowork.sqlite");
 		touch("index.cowork.sqlite-wal");
 		touch("index.cowork.sqlite-shm");
+		// Rollback-journal sidecars (issue #174 F6 + #176 cluster): the
+		// extensionless `<name>-journal` name of an extensionless database
+		// must also never be discovered as a legacy CSV shard.
+		touch("index.cowork.sqlite-journal");
+		touch("index.cowork-journal");
 		touch("index-tools.cowork.fulltext.csv");
 		touch("index.bm25.cowork.json");
 		touch("index.backlog.json");

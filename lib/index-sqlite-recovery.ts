@@ -77,11 +77,13 @@ export function isOwnArtifactHealthy(artifactPath: string): boolean {
 }
 
 /**
- * Remove a corrupt artifact and its WAL/SHM sidecars. Best-effort per
- * file: a sidecar that is already gone is not an error.
+ * Remove a corrupt artifact and its WAL/SHM/rollback-journal sidecars. The
+ * journal is suffix-based (`<name>-journal`) so it covers extensionless
+ * databases as well. Best-effort per file: a sidecar that is already gone is
+ * not an error.
  */
 export function discardArtifactFiles(artifactPath: string, fsImpl: Pick<typeof fs, "unlinkSync"> = fs): void {
-	for (const candidate of [artifactPath, `${artifactPath}-wal`, `${artifactPath}-shm`]) {
+	for (const candidate of [artifactPath, `${artifactPath}-wal`, `${artifactPath}-shm`, `${artifactPath}-journal`]) {
 		try {
 			fsImpl.unlinkSync(candidate);
 		} catch {

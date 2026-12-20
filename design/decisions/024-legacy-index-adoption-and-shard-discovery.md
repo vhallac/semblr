@@ -46,9 +46,10 @@ The vector index migrated from CSV shards to per-host SQLite artifacts
   another host, and `index.csv` is importable only by a host with neither an
   own SQLite artifact nor an own CSV shard.
 - **Discovery exclusions cover both formats.** SQLite artifacts, their
-  `-wal`/`-shm` sidecars, backups, lockfiles, and atomic-write temps are
-  never classified as legacy CSV shards, and vice versa. The exclusion list
-  grew accordingly (the naming-contract caveat above applies to the SQLite
+  `-wal`/`-shm` sidecars, their extensionless rollback-journal sidecars
+  (`-journal`), backups, lockfiles, and atomic-write temps are never
+  classified as legacy CSV shards, and vice versa. The exclusion list grew
+  accordingly (the naming-contract caveat above applies to the SQLite
   siblings as well).
 - **Migration-window visibility trade.** The general CSV reader is retired
   (assumption A-2 of the plan): the importer is the sole surviving

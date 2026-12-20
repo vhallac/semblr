@@ -35,6 +35,14 @@ const WAL_SUFFIX = "-wal";
 /** SQLite shared-memory sidecar of an artifact — never an artifact itself. */
 const SHM_SUFFIX = "-shm";
 
+/**
+ * SQLite rollback-journal sidecar of an artifact — never an artifact itself.
+ * The journal carries no extension, so it is a suffix-based rule: it covers
+ * both `<name>.sqlite-journal` (SQLite artifact) and `<name>-journal` of an
+ * extensionless database.
+ */
+const JOURNAL_SUFFIX = "-journal";
+
 /** Migration backup artifacts — never a SQLite artifact. */
 const BACKUP_PATTERN = /^index\..*\.bak(?:[.-]|$)/;
 
@@ -158,7 +166,8 @@ export function resolveIndexArtifacts(
 function isLegacyShardFilename(filename: string): boolean {
 	if (!filename.startsWith("index.")) return false;
 	if (isSqliteArtifactFilename(filename)) return false;
-	if (filename.endsWith(WAL_SUFFIX) || filename.endsWith(SHM_SUFFIX)) return false;
+	if (filename.endsWith(WAL_SUFFIX) || filename.endsWith(SHM_SUFFIX) || filename.endsWith(JOURNAL_SUFFIX))
+		return false;
 	// Sibling artifacts of the index (decision 024 exclusions, issue #152):
 	if (/^index-tools(?:\..+)?\.fulltext\.csv$/.test(filename)) return false;
 	if (/^index\.bm25(?:\..+)?\.json$/.test(filename)) return false;

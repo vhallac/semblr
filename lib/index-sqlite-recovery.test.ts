@@ -69,10 +69,11 @@ describe("recoverOwnIndexSqlite", () => {
 		expect(warnings.some((message) => message.includes(OWN_ARTIFACT))).toBe(true);
 	});
 
-	it("discards the WAL and SHM sidecars beside a corrupt artifact", () => {
+	it("discards the WAL, SHM, and rollback-journal sidecars beside a corrupt artifact", () => {
 		corruptOwnArtifact();
 		fs.writeFileSync(`${OWN_PATH()}-wal`, "stale wal bytes");
 		fs.writeFileSync(`${OWN_PATH()}-shm`, "stale shm bytes");
+		fs.writeFileSync(`${OWN_PATH()}-journal`, "stale journal bytes");
 
 		const recovery = recoverOwnIndexSqlite(tempDir, HOST, () => {});
 
@@ -80,6 +81,7 @@ describe("recoverOwnIndexSqlite", () => {
 		expect(fs.existsSync(OWN_PATH())).toBe(false);
 		expect(fs.existsSync(`${OWN_PATH()}-wal`)).toBe(false);
 		expect(fs.existsSync(`${OWN_PATH()}-shm`)).toBe(false);
+		expect(fs.existsSync(`${OWN_PATH()}-journal`)).toBe(false);
 	});
 
 	it("treats a readable artifact without the index_rows table as corrupt", () => {
@@ -105,6 +107,17 @@ describe("recoverOwnIndexSqlite", () => {
 describe("discardArtifactFiles", () => {
 	it("tolerates files that are already gone", () => {
 		expect(() => discardArtifactFiles(path.join(tempDir, "no-such-artifact.sqlite"))).not.toThrow();
+	});
+
+	it("removes the artifact with its WAL, SHM, and rollback-journal sidecars", () => {
+		const artifactPath = path.join(tempDir, OWN_ARTIFACT);
+		for (const suffix of ["", "-wal", "-shm", "-journal"]) fs.writeFileSync(`${artifactPath}${suffix}`, "x");
+
+		discardArtifactFiles(artifactPath);
+
+		for (const suffix of ["", "-wal", "-shm", "-journal"]) {
+			expect(fs.existsSync(`${artifactPath}${suffix}`)).toBe(false);
+		}
 	});
 });
 
