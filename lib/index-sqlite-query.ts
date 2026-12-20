@@ -132,11 +132,16 @@ interface ScoredQueryRow extends ScoredIndexEntry {
 /**
  * SQLite file URI for a read-only open/attach — every segment is
  * percent-encoded so `?`/`#`/spaces in a path cannot break URI parsing.
+ * Single quotes are escaped as `''` (SQL string-literal form): the URI is
+ * interpolated into `ATTACH DATABASE '...'`, and `encodeURIComponent`
+ * deliberately does not escape `'` — a hostile artifact filename would
+ * otherwise terminate the literal early (PR-174 F5). SQLite un-escapes the
+ * pair when parsing the statement, so the URI still carries the real quote.
  */
 function readOnlyUri(artifactPath: string): string {
 	const encoded = artifactPath
 		.split("/")
-		.map((segment) => encodeURIComponent(segment))
+		.map((segment) => encodeURIComponent(segment).replaceAll("'", "''"))
 		.join("/");
 	return `file:${encoded}?mode=ro`;
 }

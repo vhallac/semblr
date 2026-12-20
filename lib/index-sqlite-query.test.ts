@@ -343,3 +343,36 @@ describe("foreign read surface (issue #158 unit-018)", () => {
 		expect(foreignSqliteShardsReferencing(tempDir, "gone.json", { hostname: "hosta" })).toEqual([]);
 	});
 });
+
+describe("hostile artifact filenames cannot break ATTACH (PR-174 F5)", () => {
+	/**
+	 * Both probe shapes from review F5 (comment 7880218470): a single quote
+	 * in an artifact filename reaches `ATTACH DATABASE '${uri}'` on the
+	 * query surfaces. Without `''` escaping, shape 1 breaks the string
+	 * literal (`unrecognized token`) and shape 2 comments out
+	 * `AS "artifact0"` — the artifact is skipped as corrupt or attached
+	 * under a truncated name. With the escaping, both attach as themselves
+	 * and their rows are retrievable. (The merged full-row read surface is
+	 * not exercised here: it opens each artifact directly, no SQL
+	 * interpolation — `readIndexSqliteRows`.)
+	 */
+	it.each([
+		["index.evil'; ATTACH x.sqlite", "quote terminates the literal, leaving bare SQL tokens"],
+		["index.evil'--rest.sqlite", "quote + double-dash comments out the rest of the statement"],
+	])("retrieves rows from %s via the ATTACH query surface (%s)", (hostileName, _rationale) => {
+		appendHost("hosta", [{ filePath: "a1.json:prompt", vector: [1, 0, 0], model: "alpha" }]);
+		// The hostile name is a discovered foreign artifact of the same shape
+		// the sync mechanism can deliver: `index.<hostId>.sqlite`.
+		fs.renameSync(path.join(tempDir, "index.hosta.sqlite"), path.join(tempDir, hostileName));
+		const warnings: string[] = [];
+
+		const results = queryIndexSqlite(tempDir, new Map([["alpha", [1, 0, 0]]]), {
+			limit: 5,
+			hostname: "anotherhost",
+			warn: (message) => warnings.push(message),
+		});
+
+		expect(warnings).toEqual([]);
+		expect(results.map((entry) => entry.filePath)).toEqual(["a1.json:prompt"]);
+	});
+});
