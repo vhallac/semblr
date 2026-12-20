@@ -42,26 +42,6 @@ function stripLabelSuffix(filePath: string): string {
 }
 
 /**
- * The falsifier for the round-grouping mutation: the row-level query fetched
- * at 2x the round budget, grouped in JS — the call-site over-fetch fallback
- * the round-level SQL grouping replaces. On the starved fixture the fetch is
- * filled with one round's rows, so the JS grouping cannot reach the round
- * budget while the SQL grouping still returns the limit in distinct rounds.
- */
-function overFetchMutantGroupsInJs(vectorsByModel: ReadonlyMap<string, number[]>, roundsLimit: number): string[] {
-	const rows = queryIndexSqlite(tempDir, vectorsByModel, {
-		limit: roundsLimit * 2,
-		hostname: HOST,
-		warn,
-	});
-	const seen = new Set<string>();
-	for (const row of rows) {
-		seen.add(stripLabelSuffix(row.filePath));
-	}
-	return [...seen];
-}
-
-/**
  * The round-grouping mutation applied to the row-level surface: fetch the
  * rows, group by round file in JS, slice to the round budget — the
  * call-site fallback the SQL round grouping replaces. This is the mutant

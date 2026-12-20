@@ -3,7 +3,7 @@ import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { load } from "sqlite-vec";
 import { dedupeIndexEntries, indexRoundFileFromPath, indexRowMergeKey } from "./index-io.ts";
-import { type IndexSqliteFs, resolveIndexArtifacts } from "./index-sqlite.ts";
+import { type IndexSqliteFs, labelSuffixSql, resolveIndexArtifacts } from "./index-sqlite.ts";
 import { readIndexSqliteRows } from "./index-sqlite-write.ts";
 import type { IndexEntry } from "./index-storage.ts";
 
@@ -164,17 +164,6 @@ function roundKeySql(col: string): string {
 		WHEN instr(${col}, ':round') > 0 THEN substr(${col}, 1, instr(${col}, ':round') - 1)
 		WHEN instr(${col}, ':summary') > 0 THEN substr(${col}, 1, instr(${col}, ':summary') - 1)
 		ELSE ${col}
-	END`;
-}
-
-/** The label suffix of an index row (`:prompt`, …, or `''` when bare). */
-function labelSuffixSql(col: string): string {
-	return `CASE
-		WHEN instr(${col}, ':response') > 0 THEN ':response'
-		WHEN instr(${col}, ':prompt') > 0 THEN ':prompt'
-		WHEN instr(${col}, ':round') > 0 THEN ':round'
-		WHEN instr(${col}, ':summary') > 0 THEN ':summary'
-		ELSE ''
 	END`;
 }
 

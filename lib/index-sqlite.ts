@@ -26,6 +26,22 @@ import { resolveHostId } from "./host-id.ts";
  *   consumer.
  */
 
+/**
+ * The label suffix of an index row (`:prompt`, `:response`, `:round`,
+ * `:summary`, or `''` when bare) — the SQL form of `splitLabel` in the write
+ * path. Shared: the read path derives the scored row's label and the write
+ * path's legacy-label backfill (unit-002) normalizes stored labels with it.
+ */
+export function labelSuffixSql(col: string): string {
+	return `CASE
+		WHEN instr(${col}, ':response') > 0 THEN ':response'
+		WHEN instr(${col}, ':prompt') > 0 THEN ':prompt'
+		WHEN instr(${col}, ':round') > 0 THEN ':round'
+		WHEN instr(${col}, ':summary') > 0 THEN ':summary'
+		ELSE ''
+	END`;
+}
+
 /** File extension of the per-host SQLite embedding-index artifact. */
 export const SQLITE_ARTIFACT_EXTENSION = ".sqlite";
 
