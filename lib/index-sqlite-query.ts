@@ -289,6 +289,110 @@ export function loadIndexSqliteMerged(roundsDir: string, opts: LoadIndexSqliteMe
 	return opts.dedupe === false ? entries : dedupeIndexEntries(entries);
 }
 
+/** Options of the aggregate query surface (PR-174 F2). */
+export interface AggregateSqliteOptions extends QuerySqliteIndexBaseOptions {
+	/**
+	 * Restrict the aggregate to these round files (the SQL form of the
+	 * JS search path's round scoping): the comparison runs on the derived
+	 * round key, matched as stored.
+	 */
+	scopeRoundFiles?: ReadonlySet<string>;
+}
+
+/** The `WHERE` clause restricting an aggregate to `scopeRoundFiles`, when set. */
+function aggregateScopeFilter(opts: AggregateSqliteOptions): { sql: string; args: string[] } {
+	if (!opts.scopeRoundFiles || opts.scopeRoundFiles.size === 0) return { sql: "", args: [] };
+	const scopeArgs = [...opts.scopeRoundFiles];
+	return {
+		sql: `WHERE ${roundKeySql("file_path")} IN (${scopeArgs.map(() => "?").join(", ")})`,
+		args: scopeArgs,
+	};
+}
+
+/**
+ * The DISTINCT embedding models present in the store (PR-174 F2) — the
+ * aggregate replacement for deriving the model set from a materialized
+ * merged index. Model-less rows (`''`) map to `fallbackModel`, the same
+ * rule `getIndexEmbeddingModels` applies to model-less entries. Models are
+ * collected per artifact in merge order (sorted artifact order); no row is
+ * fetched beyond the distinct model strings.
+ */
+export function distinctIndexModelsSqlite(roundsDir: string, opts: AggregateSqliteOptions = {}): string[] {
+	const ctx = openQueryableArtifacts(roundsDir, opts);
+	if (ctx === null) return [];
+	try {
+		const { sql: scopeSql, args: scopeArgs } = aggregateScopeFilter(opts);
+		const models: string[] = [];
+		const seen = new Set<string>();
+		for (const { name } of ctx.schemas) {
+			const rows = ctx.db
+				.prepare(
+					`SELECT DISTINCT CASE WHEN model <> '' THEN model ELSE ? END AS model
+					 FROM "${name}".index_rows
+					 ${scopeSql}`,
+				)
+				.all(ctx.fallbackModel, ...scopeArgs) as Array<{ model: unknown }>;
+			for (const row of rows) {
+				const model = String(row.model);
+				if (!seen.has(model)) {
+					seen.add(model);
+					models.push(model);
+				}
+			}
+		}
+		return models;
+	} finally {
+		ctx.db.close();
+	}
+}
+
+/**
+ * The number of DISTINCT indexed rounds in the store (PR-174 F2) — the
+ * aggregate replacement for counting distinct round files over a
+ * materialized merged index. `COUNT(DISTINCT round-key)` runs in SQL over
+ * every artifact (UNION ALL of per-artifact key projections); only the
+ * final count is fetched. The count equals `countUniqueIndexedRounds` over
+ * the merged read: read-time dedupe only drops rows whose merge key
+ * survives earlier, and a surviving row carries the same round key.
+ */
+export function countIndexedRoundsSqlite(roundsDir: string, opts: AggregateSqliteOptions = {}): number {
+	const ctx = openQueryableArtifacts(roundsDir, opts);
+	if (ctx === null) return 0;
+	try {
+		const { sql: scopeSql, args: scopeArgs } = aggregateScopeFilter(opts);
+		const parts = ctx.schemas.map(
+			({ name }) => `SELECT ${roundKeySql("file_path")} AS rk FROM "${name}".index_rows ${scopeSql}`,
+		);
+		const row = ctx.db
+			.prepare(`SELECT COUNT(DISTINCT rk) AS rounds FROM (${parts.join(" UNION ALL ")})`)
+			.get(...ctx.schemas.flatMap(() => [...scopeArgs])) as { rounds: number };
+		return Number(row.rounds);
+	} finally {
+		ctx.db.close();
+	}
+}
+
+/**
+ * Emptiness probe (PR-174 F2): does the store hold at least one row —
+ * the `LIMIT 1` replacement for the materialized index's length witness.
+ */
+export function indexStoreHasRowsSqlite(roundsDir: string, opts: AggregateSqliteOptions = {}): boolean {
+	const ctx = openQueryableArtifacts(roundsDir, opts);
+	if (ctx === null) return false;
+	try {
+		const { sql: scopeSql, args: scopeArgs } = aggregateScopeFilter(opts);
+		for (const { name } of ctx.schemas) {
+			const row = ctx.db
+				.prepare(`SELECT 1 AS present FROM "${name}".index_rows ${scopeSql} LIMIT 1`)
+				.get(...scopeArgs);
+			if (row !== undefined) return true;
+		}
+		return false;
+	} finally {
+		ctx.db.close();
+	}
+}
+
 /** One foreign SQLite artifact with its rows (issue #158, unit-018). */
 export interface ForeignIndexArtifact {
 	/** Absolute path of the foreign artifact. */

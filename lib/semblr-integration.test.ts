@@ -492,4 +492,57 @@ describe("round-level injection retrieval (#158 unit-015)", () => {
 		expect(scored.map((r) => r.fileName)).toContain("rounds/a.json");
 		expect(new Set(scored.map((r) => r.fileName)).size).toBe(scored.length);
 	});
+
+	// PR-174 F2: the production injection caller passes no materialized index
+	// at all — the model set arrives from the store's SELECT DISTINCT model
+	// aggregate (indexModels), and retrieval stays on the SQL surface. A
+	// foreign model present only in the store is embedded and scored in its
+	// own vector space from the aggregate-discovered model set.
+	it("scores a foreign model's rows from the indexModels aggregate alone (PR-174 F2)", async () => {
+		fs.mkdirSync(path.join(tempDir, "rounds"), { recursive: true });
+		for (const name of ["own.json", "foreign.json"]) {
+			fs.writeFileSync(
+				path.join(tempDir, "rounds", name),
+				JSON.stringify({ userPrompt: name, responseSequence: "r" }),
+			);
+		}
+		const hostname = os.hostname();
+		appendIndexRowToSqlite(
+			tempDir,
+			{ filePath: "rounds/own.json:prompt", vector: [1, 0, 0], model: "m" },
+			{ hostname },
+		);
+		appendIndexRowToSqlite(
+			tempDir,
+			{ filePath: "rounds/foreign.json:prompt", vector: [0, 1, 0], model: "model-b" },
+			{ hostname },
+		);
+
+		const embedCalls: string[] = [];
+		const scored = await scoreInjectionRounds(createRound(), {
+			userPrompt: "which model's space scores which round",
+			envPreamble: "",
+			indexModels: ["m", "model-b"],
+			configuredModel: "m",
+			embedQuery: async (_input, model) => {
+				embedCalls.push(model);
+				return model === "model-b" ? [0, 1, 0] : [1, 0, 0];
+			},
+			readRound: (filePath) => {
+				try {
+					return JSON.parse(fs.readFileSync(path.join(tempDir, filePath), "utf-8"));
+				} catch {
+					return null;
+				}
+			},
+			retrieval: { roundsLimit: 3, roundsDir: tempDir },
+		});
+
+		expect([...embedCalls].sort()).toEqual(["m", "model-b"]);
+		const byFile = new Map(scored.map((r) => [r.fileName, r.semanticScore]));
+		// own.json scores 1.0 in model m's space; foreign.json scores 1.0 in
+		// model-b's space — each row scored against its own model's query vector.
+		expect(byFile.get("rounds/own.json")).toBeCloseTo(1.0, 5);
+		expect(byFile.get("rounds/foreign.json")).toBeCloseTo(1.0, 5);
+	});
 });

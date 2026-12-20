@@ -4,12 +4,16 @@ import * as path from "node:path";
 import { StatementSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+	countIndexedRoundsSqlite,
+	distinctIndexModelsSqlite,
 	foreignSqliteShardsReferencing,
+	indexStoreHasRowsSqlite,
 	loadForeignIndexSqlite,
 	loadIndexSqliteMerged,
 	queryIndexSqlite,
 } from "./index-sqlite-query.ts";
 import { appendIndexRowsToSqlite } from "./index-sqlite-write.ts";
+import { countUniqueIndexedRounds } from "./index-storage.ts";
 
 let tempDir: string;
 
@@ -374,5 +378,112 @@ describe("hostile artifact filenames cannot break ATTACH (PR-174 F5)", () => {
 
 		expect(warnings).toEqual([]);
 		expect(results.map((entry) => entry.filePath)).toEqual(["a1.json:prompt"]);
+	});
+});
+
+describe("aggregate query surface (PR-174 F2)", () => {
+	// The four full-index load sites of review F2 (comment 7880218470) are
+	// replaced by these aggregates: SELECT DISTINCT model, COUNT(DISTINCT
+	// round key), and a LIMIT 1 emptiness probe. Only the aggregate result
+	// (or a ranked retrieval's top-k) is fetched into the process.
+
+	it("discovers the distinct models across artifacts, mapping model-less rows to the fallback", () => {
+		appendHost("hosta", [
+			{ filePath: "a1.json:prompt", vector: [1, 0, 0], model: "alpha" },
+			{ filePath: "a2.json:response", vector: [1, 0, 0] }, // model-less
+		]);
+		appendHost("hostb", [
+			{ filePath: "b1.json:prompt", vector: [1, 0, 0], model: "beta" },
+			{ filePath: "a2.json:response", vector: [1, 0, 0] }, // same model-less row, foreign copy
+		]);
+
+		const models = distinctIndexModelsSqlite(tempDir, { hostname: "hosta", fallbackModel: "current" });
+
+		expect(models).toEqual(["alpha", "current", "beta"]);
+	});
+
+	it("restricts model discovery to the scoped round files", () => {
+		appendHost("hosta", [
+			{ filePath: "a1.json:prompt", vector: [1, 0, 0], model: "alpha" },
+			{ filePath: "a2.json:prompt", vector: [0, 1, 0], model: "beta" },
+		]);
+
+		const models = distinctIndexModelsSqlite(tempDir, {
+			hostname: "hosta",
+			fallbackModel: "current",
+			scopeRoundFiles: new Set(["a2.json"]),
+		});
+
+		expect(models).toEqual(["beta"]);
+	});
+
+	it("returns no models for an empty or missing store", () => {
+		expect(distinctIndexModelsSqlite(tempDir, { hostname: "hosta" })).toEqual([]);
+	});
+
+	it("counts DISTINCT rounds — labeled rows of one round once, shared rounds across hosts once", () => {
+		appendHost("hosta", [
+			{ filePath: "a1.json:prompt", vector: [1, 0, 0], model: "alpha" },
+			{ filePath: "a1.json:response", vector: [0, 1, 0], model: "alpha" },
+			{ filePath: "a2.json:prompt", vector: [0, 0, 1], model: "alpha" },
+		]);
+		appendHost("hostb", [
+			{ filePath: "b1.json:prompt", vector: [1, 0, 0], model: "beta" },
+			{ filePath: "a1.json:prompt", vector: [1, 0, 0], model: "alpha" }, // dedupes against hosta
+		]);
+
+		const count = countIndexedRoundsSqlite(tempDir, { hostname: "hosta" });
+
+		expect(count).toBe(3); // a1, a2, b1 — not 5 rows
+		// Equivalence anchor: the aggregate count equals the JS distinct-round
+		// count over the merged full-row read it replaces.
+		expect(count).toBe(countUniqueIndexedRounds(loadIndexSqliteMerged(tempDir, { hostname: "hosta" })));
+	});
+
+	it("restricts the round count to the scoped round files", () => {
+		appendHost("hosta", [
+			{ filePath: "a1.json:prompt", vector: [1, 0, 0], model: "alpha" },
+			{ filePath: "a2.json:prompt", vector: [0, 1, 0], model: "alpha" },
+		]);
+
+		expect(countIndexedRoundsSqlite(tempDir, { hostname: "hosta", scopeRoundFiles: new Set(["a2.json"]) })).toBe(1);
+	});
+
+	it("probes emptiness with LIMIT 1 — false for empty, true for any row, scoped for scope presence", () => {
+		expect(indexStoreHasRowsSqlite(tempDir, { hostname: "hosta" })).toBe(false);
+
+		appendHost("hosta", [{ filePath: "a1.json:prompt", vector: [1, 0, 0], model: "alpha" }]);
+
+		expect(indexStoreHasRowsSqlite(tempDir, { hostname: "hosta" })).toBe(true);
+		expect(indexStoreHasRowsSqlite(tempDir, { hostname: "hosta", scopeRoundFiles: new Set(["a1.json"]) })).toBe(true);
+		expect(indexStoreHasRowsSqlite(tempDir, { hostname: "hosta", scopeRoundFiles: new Set(["nope.json"]) })).toBe(
+			false,
+		);
+	});
+
+	it("fetches only the aggregate result regardless of store size", () => {
+		const many = Array.from({ length: 5000 }, (_, i) => ({
+			filePath: `filler${String(i).padStart(4, "0")}.json:prompt`,
+			vector: [1, i / 5000, 0],
+			model: "alpha",
+		}));
+		appendHost("hosta", many);
+
+		const { result: models, fetchedRows: modelRows } = withFetchedRowCount(() =>
+			distinctIndexModelsSqlite(tempDir, { hostname: "hosta" }),
+		);
+		const { result: count, fetchedRows: countRows } = withFetchedRowCount(() =>
+			countIndexedRoundsSqlite(tempDir, { hostname: "hosta" }),
+		);
+		const { result: hasRows, fetchedRows: probeRows } = withFetchedRowCount(() =>
+			indexStoreHasRowsSqlite(tempDir, { hostname: "hosta" }),
+		);
+
+		expect(models).toEqual(["alpha"]);
+		expect(count).toBe(5000);
+		expect(hasRows).toBe(true);
+		// 5000-row store: the DISTINCT probe fetches 1 model, COUNT 1 number,
+		// emptiness 1 row — never the rows themselves.
+		expect(modelRows + countRows + probeRows).toBeLessThanOrEqual(3);
 	});
 });

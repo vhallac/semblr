@@ -59,38 +59,29 @@ export function normalizeSearchInteractionsParams(
 	};
 }
 
-export function filterSearchIndexByRounds(
-	index: readonly IndexEntry[],
-	scopeRounds: readonly string[] | null,
-): IndexEntry[] {
-	if (!scopeRounds || scopeRounds.length === 0) return [...index];
-	const scopeSet = new Set(scopeRounds);
-	return index.filter((entry) => {
-		const roundFile = indexRoundFileFromPath(entry.filePath);
-		return scopeSet.has(roundFile);
-	});
-}
-
 export function getIndexEmbeddingModels(index: readonly IndexEntry[], fallbackModel: string): string[] {
 	return [...new Set(index.map((entry) => entry.model ?? fallbackModel))];
 }
 
 export interface PreparedMultiModelQueryVectors {
-	scopedIndex: IndexEntry[];
 	queryVectorsByModel: Map<string, number[]>;
 	/** Models whose query embedding call rejected, with the reason — never swallowed. */
 	failedModels: Array<{ model: string; reason: string }>;
 }
 
+/**
+ * One normalized query vector per model (PR-174 F2): the model set arrives
+ * pre-discovered — the production caller sources it from the store's
+ * `SELECT DISTINCT model` aggregate surface instead of deriving it from a
+ * materialized index — and the query embedding runs per model. The
+ * failed-model semantics of decision 032 are unchanged: a rejection omits
+ * the model from the map and is surfaced, never swallowed.
+ */
 export async function prepareMultiModelQueryVectors(
-	index: readonly IndexEntry[],
-	scopeRounds: readonly string[] | null,
+	models: readonly string[],
 	query: string,
-	fallbackModel: string,
 	embedQuery: (query: string, model: string) => Promise<number[]>,
 ): Promise<PreparedMultiModelQueryVectors> {
-	const scopedIndex = filterSearchIndexByRounds(index, scopeRounds);
-	const models = getIndexEmbeddingModels(scopedIndex, fallbackModel);
 	const embeddingResults = await Promise.allSettled(
 		models.map(async (model) => [model, normalize(await embedQuery(query, model))] as const),
 	);
@@ -104,7 +95,7 @@ export async function prepareMultiModelQueryVectors(
 			failedModels.push({ model: models[i], reason: embeddingFailureReason(result.reason) });
 		}
 	}
-	return { scopedIndex, queryVectorsByModel, failedModels };
+	return { queryVectorsByModel, failedModels };
 }
 
 function embeddingFailureReason(reason: unknown): string {

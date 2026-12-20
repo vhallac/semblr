@@ -13,8 +13,13 @@ export function countUniqueIndexedRounds(index: readonly { filePath: string }[])
 	return new Set(index.map((e) => indexRoundFileFromPath(e.filePath))).size;
 }
 
-export function buildSessionStartStatus(index: readonly { filePath: string }[]): string {
-	return `🧠 semblr loaded — ${countUniqueIndexedRounds(index)} rounds indexed`;
+/**
+ * The startup status line. PR-174 F2: it takes the ROUND COUNT, not the
+ * index — the caller sources the count from the aggregate query surface
+ * (`countIndexedRoundsSqlite`) instead of materializing the merged index.
+ */
+export function buildSessionStartStatus(roundCount: number): string {
+	return `🧠 semblr loaded — ${roundCount} rounds indexed`;
 }
 
 export type IndexStorageFs = Pick<

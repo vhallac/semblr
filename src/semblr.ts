@@ -46,12 +46,17 @@ import {
 import { embedRound } from "../lib/embed-round.ts";
 import { embedText, getApiKey } from "../lib/embedding-client.ts";
 import { assignToGroup, formatGroupStats } from "../lib/grouping.ts";
-import { indexRoundFileFromPath } from "../lib/index-io.ts";
 import { ownSqliteArtifactPath } from "../lib/index-sqlite.ts";
 import { ensureOwnIndexArtifact } from "../lib/index-sqlite-adopt.ts";
-import { loadIndexSqliteMerged, queryIndexSqliteRounds } from "../lib/index-sqlite-query.ts";
+import {
+	countIndexedRoundsSqlite,
+	distinctIndexModelsSqlite,
+	indexStoreHasRowsSqlite,
+	loadIndexSqliteMerged,
+	queryIndexSqliteRounds,
+} from "../lib/index-sqlite-query.ts";
 import { appendIndexRowToSqlite, readIndexSqliteRows } from "../lib/index-sqlite-write.ts";
-import { buildSessionStartStatus, type IndexEntry } from "../lib/index-storage.ts";
+import { buildSessionStartStatus, countUniqueIndexedRounds, type IndexEntry } from "../lib/index-storage.ts";
 import { createRecoveryIndexDeps } from "../lib/recovery-index-deps.ts";
 import {
 	applyMessageEndToState,
@@ -171,7 +176,6 @@ export {
 export {
 	collectSearchRoundScores,
 	computeContextBudget,
-	filterSearchIndexByRounds,
 	normalizeSearchInteractionsParams,
 	renderSearchInteractionsToolResult,
 	selectContextRounds,
@@ -324,10 +328,6 @@ export function loadMergedIndex(roundsDir: string = ROUNDS_DIR): IndexEntry[] {
 	return loadIndexSqliteMerged(roundsDir, { configuredHostId: SEMBLR_CONFIG.hostId });
 }
 
-function loadIndex(): IndexEntry[] {
-	return loadMergedIndex();
-}
-
 function readRoundFile(filePath: string): RoundData | null {
 	return readRoundFileFromDirLib(filePath, ROUNDS_DIR);
 }
@@ -429,8 +429,19 @@ export interface InjectionScoringParams {
 	userPrompt: string;
 	/** The env preamble the hook added — stripped before deriving the embedding input. */
 	envPreamble: string;
-	/** The merged index rows to score. */
-	index: readonly IndexEntry[];
+	/**
+	 * The merged index rows the JS scoring path scores. Optional: the SQL
+	 * retrieval path never needs materialized rows — PR-174 F2 keeps the
+	 * production caller off this field entirely.
+	 */
+	index?: readonly IndexEntry[];
+	/**
+	 * The embedding models present in the store (PR-174 F2: the
+	 * `SELECT DISTINCT model` aggregate surface). When provided, the model
+	 * set comes from here instead of being derived from materialized
+	 * `index` rows.
+	 */
+	indexModels?: readonly string[];
 	/** The model injection queries with by default. */
 	configuredModel: string;
 	/** Embeds the derived embedding input for one model. */
@@ -460,7 +471,9 @@ export async function scoreInjectionRounds(
 	cache: InjectionQueryCache,
 	params: InjectionScoringParams,
 ): Promise<SearchRoundScore[]> {
-	const models = getIndexEmbeddingModels(params.index, params.configuredModel);
+	const models = params.indexModels
+		? [...params.indexModels]
+		: getIndexEmbeddingModels(params.index ?? [], params.configuredModel);
 	const promptCacheHit = params.userPrompt === cache.lastContextUserPrompt;
 
 	// Derive the embedding input once over the SAME preprocessing domain as the
@@ -550,10 +563,16 @@ export async function scoreInjectionRounds(
 		return scoredRounds;
 	}
 
-	return collectMultiModelSearchRoundScores(params.index, queryVectors, params.configuredModel, params.readRound, {
-		bm25Scores: params.bm25Scores,
-		semanticWeight: params.semanticWeight,
-	});
+	return collectMultiModelSearchRoundScores(
+		params.index ?? [],
+		queryVectors,
+		params.configuredModel,
+		params.readRound,
+		{
+			bm25Scores: params.bm25Scores,
+			semanticWeight: params.semanticWeight,
+		},
+	);
 }
 
 function extensionRoot(): string {
@@ -928,7 +947,15 @@ export default function (pi: ExtensionAPI) {
 			// query is embedded over the SAME preprocessing domain as the stored
 			// :prompt rows (issue #107 F3) inside the seam; the round.promptVec stash
 			// stays hash-gated and exactly reusable.
-			const index = loadIndex();
+			// PR-174 F2: the per-prompt assembly no longer materializes the
+			// merged index — the model set comes from a SELECT DISTINCT model
+			// aggregate and the empty-store witness from a LIMIT 1 probe; row
+			// retrieval stays on queryIndexSqliteRounds inside the seam.
+			const indexModels = distinctIndexModelsSqlite(ROUNDS_DIR, {
+				configuredHostId: SEMBLR_CONFIG.hostId,
+				fallbackModel: SEMBLR_CONFIG.embeddingModel,
+			});
+			const indexIsEmpty = !indexStoreHasRowsSqlite(ROUNDS_DIR, { configuredHostId: SEMBLR_CONFIG.hostId });
 
 			// BM25 deliberately scores the RAW prompt (issue #107 F3): the lexical path
 			// stays on the derived prompt text, un-cleaned — only the semantic query goes
@@ -937,11 +964,12 @@ export default function (pi: ExtensionAPI) {
 			// Round-level retrieval (issue #158 unit-015): the injection budget is
 			// enforced in SQL — the store returns at most `contextRelevanceMaxEntries`
 			// DISTINCT ROUNDS, so a round carrying many rows cannot eat the budget.
-			// `index` stays as the empty-store witness for the degraded path below.
+			// `indexIsEmpty` (the LIMIT 1 probe above) is the empty-store witness
+			// for the degraded path below.
 			const scoredRounds = await scoreInjectionRounds(round, {
 				userPrompt,
 				envPreamble,
-				index,
+				indexModels,
 				configuredModel: SEMBLR_CONFIG.embeddingModel,
 				embedQuery: (embeddingInput, model) => embedText(embeddingInput, apiKey, embeddingClientDeps(ctx, model)),
 				readRound: readRoundFile,
@@ -949,7 +977,7 @@ export default function (pi: ExtensionAPI) {
 				semanticWeight: SEMBLR_CONFIG.hybridSemanticWeight,
 				retrieval: { roundsLimit: SEMBLR_CONFIG.contextRelevanceMaxEntries },
 			});
-			if (scoredRounds.length === 0 && index.length === 0) {
+			if (scoredRounds.length === 0 && indexIsEmpty) {
 				// Empty index — recency still ships (issue #107 F1).
 				return assembleDegradedContext();
 			}
@@ -1003,8 +1031,8 @@ export default function (pi: ExtensionAPI) {
 					recordPresented(statsState, statsPresentedHashes, session.causalChain, TRACK_POSITIONS);
 					round.presentedRecorded = true;
 				}
-				const uniqueRounds = new Set(index.map((e: { filePath: string }) => indexRoundFileFromPath(e.filePath)))
-					.size;
+				// PR-174 F2: the status total is a COUNT(DISTINCT round) aggregate.
+				const uniqueRounds = countIndexedRoundsSqlite(ROUNDS_DIR, { configuredHostId: SEMBLR_CONFIG.hostId });
 				ctx.ui.setStatus(
 					"semblr",
 					`🧠 collapsed: ${selectedRounds.length} matched / ${uniqueRounds} total | ${formatGroupStats(session.roundGroups, SEMBLR_GROUP_THRESHOLD)}`,
@@ -1297,8 +1325,9 @@ export default function (pi: ExtensionAPI) {
 		// Combine chain-read stats with total indexed rounds count.
 		// Issue #149: no existence guard keyed on the legacy index.csv — the
 		// merged shard view tolerates a missing dir / empty shard set.
-		const idx = loadIndex();
-		const totalRounds = new Set(idx.map((e: { filePath: string }) => indexRoundFileFromPath(e.filePath))).size;
+		// PR-174 F2: the total comes from a COUNT(DISTINCT round) aggregate —
+		// no full-index load for a status line.
+		const totalRounds = countIndexedRoundsSqlite(ROUNDS_DIR, { configuredHostId: SEMBLR_CONFIG.hostId });
 		ctx.ui.setStatus(
 			"semblr",
 			`🧠 ${totalRounds} total indexed | ${formatGroupStats(session.roundGroups, SEMBLR_GROUP_THRESHOLD)}`,
@@ -1359,9 +1388,14 @@ export default function (pi: ExtensionAPI) {
 		// when it is still fresh; otherwise one merged read here (issue #149:
 		// the startup status counts rounds across the merged artifact view; an
 		// empty artifact set (fresh machine) reports zero without error).
-		const index =
-			outcome.indexEntries ?? loadIndexSqliteMerged(ROUNDS_DIR, { configuredHostId: SEMBLR_CONFIG.hostId });
-		ctx.ui.setStatus("semblr", buildSessionStartStatus(index));
+		// PR-174 F2: the status counts via the aggregate surface; the pending
+		// scan's already-materialized entries are reused when fresh, otherwise
+		// a COUNT(DISTINCT round) query replaces the full-index load.
+		const totalRounds =
+			outcome.indexEntries !== null
+				? countUniqueIndexedRounds(outcome.indexEntries)
+				: countIndexedRoundsSqlite(ROUNDS_DIR, { configuredHostId: SEMBLR_CONFIG.hostId });
+		ctx.ui.setStatus("semblr", buildSessionStartStatus(totalRounds));
 
 		// Register the search_interactions tool here, not at factory level
 		pi.registerTool({
@@ -1480,9 +1514,15 @@ export default function (pi: ExtensionAPI) {
 					};
 				}
 
-				// Load and scope the index before discovering which query models are needed.
-				const index = loadIndex();
-				if (index.length === 0) {
+				// PR-174 F2: emptiness, scope presence, and the model set come
+				// from aggregate queries (LIMIT 1 probe, scoped probe, SELECT
+				// DISTINCT model) — no full-index load; scoring stays on the
+				// SQL round surface below.
+				const storeOpts = {
+					configuredHostId: SEMBLR_CONFIG.hostId,
+					fallbackModel: SEMBLR_CONFIG.embeddingModel,
+				};
+				if (!indexStoreHasRowsSqlite(ROUNDS_DIR, storeOpts)) {
 					return {
 						content: [{ type: "text", text: "The round index is empty. No conversations have been saved yet." }],
 						details: {},
@@ -1490,14 +1530,12 @@ export default function (pi: ExtensionAPI) {
 				}
 
 				// If rounds[] is provided, scope the search to only those round files
-				const { scopedIndex, queryVectorsByModel, failedModels } = await prepareMultiModelQueryVectors(
-					index,
-					scopeRounds,
-					query,
-					SEMBLR_CONFIG.embeddingModel,
-					(queryText, model) => embedText(queryText, apiKey, embeddingClientDeps(ctx2, model)),
-				);
-				if (scopeRounds && scopeRounds.length > 0 && scopedIndex.length === 0) {
+				const scopeRoundFiles = scopeRounds && scopeRounds.length > 0 ? new Set(scopeRounds) : undefined;
+				if (
+					scopeRoundFiles &&
+					scopeRounds &&
+					!indexStoreHasRowsSqlite(ROUNDS_DIR, { ...storeOpts, scopeRoundFiles })
+				) {
 					return {
 						content: [
 							{
@@ -1508,7 +1546,15 @@ export default function (pi: ExtensionAPI) {
 						details: {},
 					};
 				}
-
+				const indexModels = distinctIndexModelsSqlite(
+					ROUNDS_DIR,
+					scopeRoundFiles ? { ...storeOpts, scopeRoundFiles } : storeOpts,
+				);
+				const { queryVectorsByModel, failedModels } = await prepareMultiModelQueryVectors(
+					indexModels,
+					query,
+					(queryText, model) => embedText(queryText, apiKey, embeddingClientDeps(ctx2, model)),
+				);
 				// All embedding calls rejected (e.g. the embedding service is down, or the
 				// only configured model is unavailable). Degrade gracefully instead of
 				// letting the missing-vector case surface as a hard tool failure, and
@@ -1533,41 +1579,28 @@ export default function (pi: ExtensionAPI) {
 				// searches score through the SQLite round-level surface — the
 				// budget counts DISTINCT ROUNDS in SQL. The render cap is 5
 				// rounds, so the retrieval width only needs to cover it with
-				// headroom; the JS path stays for text-match (BM25-only).
-				if (mode === "similarity" || mode === "hybrid") {
-					const roundsLimit = 50;
-					const scopeRoundFiles = scopeRounds && scopeRounds.length > 0 ? new Set(scopeRounds) : undefined;
-					const semanticWeight = mode === "hybrid" ? alpha : 1;
-					const sorted: SearchRoundScore[] = [];
-					for (const round of queryIndexSqliteRounds(ROUNDS_DIR, queryVectorsByModel, {
-						limit: roundsLimit,
-						scopeRoundFiles,
-					})) {
-						const data = readRoundFile(round.roundFile);
-						if (!data) continue;
-						const bm25Score = mode === "hybrid" ? (bm25Scores.get(round.roundFile) ?? 0) : 0;
-						sorted.push({
-							fileName: round.roundFile,
-							data,
-							bestScore: semanticWeight * round.similarity + (1 - semanticWeight) * bm25Score,
-							semanticScore: round.similarity,
-							bm25Score,
-						});
-					}
-					sorted.sort((a, b) => b.bestScore - a.bestScore);
-					return renderSearchInteractionsToolResult(sorted, threshold, getRoundSize);
+				// headroom. PR-174 F2: tool and text-match return above, so the
+				// SQL surface is the only scoring path left here — no JS
+				// fallback over materialized rows.
+				const roundsLimit = 50;
+				const semanticWeight = mode === "hybrid" ? alpha : 1;
+				const sorted: SearchRoundScore[] = [];
+				for (const round of queryIndexSqliteRounds(ROUNDS_DIR, queryVectorsByModel, {
+					limit: roundsLimit,
+					scopeRoundFiles,
+				})) {
+					const data = readRoundFile(round.roundFile);
+					if (!data) continue;
+					const bm25Score = mode === "hybrid" ? (bm25Scores.get(round.roundFile) ?? 0) : 0;
+					sorted.push({
+						fileName: round.roundFile,
+						data,
+						bestScore: semanticWeight * round.similarity + (1 - semanticWeight) * bm25Score,
+						semanticScore: round.similarity,
+						bm25Score,
+					});
 				}
-
-				const sorted = collectMultiModelSearchRoundScores(
-					scopedIndex,
-					queryVectorsByModel,
-					SEMBLR_CONFIG.embeddingModel,
-					readRoundFile,
-					{
-						bm25Scores: mode === "hybrid" ? bm25Scores : undefined,
-						semanticWeight: alpha,
-					},
-				);
+				sorted.sort((a, b) => b.bestScore - a.bestScore);
 				return renderSearchInteractionsToolResult(sorted, threshold, getRoundSize);
 			},
 		});

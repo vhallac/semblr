@@ -33,12 +33,12 @@ describe("countUniqueIndexedRounds", () => {
 });
 
 describe("buildSessionStartStatus", () => {
-	it("builds status message with unique round count", () => {
-		const entries: IndexEntry[] = [
-			{ filePath: "rounds/abc.json:prompt", vector: [0.1] },
-			{ filePath: "rounds/abc.json:response", vector: [0.2] },
-		];
-		const status = buildSessionStartStatus(entries);
+	// PR-174 F2: the status takes the ROUND COUNT from the aggregate query
+	// surface — the startup path no longer materializes the index to count.
+	it("builds status message from the round count", () => {
+		const status = buildSessionStartStatus(
+			countUniqueIndexedRounds([{ filePath: "rounds/abc.json:prompt" }, { filePath: "rounds/abc.json:response" }]),
+		);
 		expect(status).toBe("🧠 semblr loaded — 1 rounds indexed");
 	});
 });
