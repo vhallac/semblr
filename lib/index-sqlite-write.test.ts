@@ -392,3 +392,44 @@ describe("own-row migration (issue #158 unit-018)", () => {
 		]);
 	});
 });
+
+describe("handle hygiene on error paths (PR-174 F4)", () => {
+	// A DatabaseSync handle keeps its file descriptor until closed; an error
+	// path that skips close leaks the fd for the life of the process. Count
+	// process fds (Linux procfs) around forced failures: stable means closed.
+	function openHandleCount(): number {
+		return fs.readdirSync("/proc/self/fd").length;
+	}
+
+	it("closes the artifact handle when the rewrite fails mid-transaction", () => {
+		const opts = { configuredHostId: "cowork" };
+		appendIndexRowToSqlite(tempDir, { filePath: "abc123.json:prompt", vector: [0.1], model: "m1" }, opts);
+		const before = openHandleCount();
+		// A BigInt in the vector makes JSON.stringify throw inside the upsert
+		// loop — after BEGIN IMMEDIATE, on the error path the handle must close.
+		const poisoned = { filePath: "poison.json:prompt", vector: [1n as unknown as number], model: "m1" };
+		expect(() => rewriteOwnIndexSqlite(tempDir, [poisoned], opts)).toThrow(/BigInt/);
+		expect(openHandleCount()).toBe(before);
+		// The rolled-back transaction left the prior committed state intact.
+		expect(readIndexSqliteRows(path.join(tempDir, "index.cowork.sqlite"))).toEqual([
+			{ filePath: "abc123.json:prompt", vector: [0.1], model: "m1" },
+		]);
+	});
+
+	it("closes the artifact handle when the migration's write lock is held", () => {
+		const opts = { configuredHostId: "cowork" };
+		appendIndexRowToSqlite(tempDir, { filePath: "abc123.json:prompt", vector: [0.1], model: "m1" }, opts);
+		const baseline = openHandleCount();
+		// A second connection holding a write transaction makes the migration's
+		// BEGIN IMMEDIATE fail with SQLITE_BUSY — a realistic contention error
+		// path on which the handle must still close.
+		const blocker = new DatabaseSync(path.join(tempDir, "index.cowork.sqlite"));
+		blocker.exec("BEGIN IMMEDIATE");
+		expect(() => migrateOwnIndexRowsSqlite(tempDir, "abc123.json", "def456.json", opts)).toThrow(
+			/database is locked/,
+		);
+		blocker.exec("ROLLBACK");
+		blocker.close();
+		expect(openHandleCount()).toBe(baseline);
+	});
+});

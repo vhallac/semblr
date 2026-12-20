@@ -284,6 +284,8 @@ export function rewriteOwnIndexSqlite(
 			/* no open transaction to roll back */
 		}
 		throw err;
+	} finally {
+		db.close();
 	}
 }
 
@@ -322,6 +324,8 @@ export function migrateOwnIndexRowsSqlite(
 			/* no open transaction to roll back */
 		}
 		throw err;
+	} finally {
+		db.close();
 	}
 }
 
