@@ -31,9 +31,7 @@ The extension lives at `src/semblr.ts` (moved from `.pi/extensions/semblr.ts` to
 - `scripts/digest-all.ts` — bulk-embed all historical pi sessions
 - `scripts/digest-session.ts` — embed a single session JSONL file
 - `scripts/import-claude-code.ts` — import Claude Code JSONL history
-- `scripts/migrate-content-hash.ts` — content-hash-based round migration
-- `scripts/migrate-rounds.ts` — old round migration (pre-content-hash)
-- `justfile` — command recipes (index, digest-session, query, import-claude, migrate)
+- `justfile` — command recipes (index, digest-session, index-tools, rebuild-bm25, import-claude, snapshot, eval)
 - `rounds/` — round repository (stored outside the project tree, survives moves and clones); the vector index lives there as per-host SQLite artifacts `index.<hostId>.sqlite`
 
 ## Development Methodology

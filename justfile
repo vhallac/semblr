@@ -57,8 +57,8 @@ install:
 uninstall:
     pi remove ./src/semblr.ts
 
-# Erase embeddings for short prompts from index.csv and round JSON files
-# (Idempotent — safe to re-run)
+# Erase embeddings for short prompts from the host's own SQLite artifact
+# (index.<hostId>.sqlite) and round JSON files (Idempotent — safe to re-run)
 erase-short-embeddings *args:
     SEMBLR_ROUNDS_DIR="{{SEMBLR_ROUNDS_DIR}}" \
         npx tsx scripts/erase-short-embeddings.ts {{args}}
