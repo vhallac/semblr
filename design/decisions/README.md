@@ -12,9 +12,10 @@ One indexed line per decision. Newest at the top.
 
 ## Multi-host index layout
 
+- 033 — SQLite per-host embedding-index artifact — proposed
 - 026 — Per-host keyword indexes: BM25 and tool-index shards — accepted
 - 025 — Foreign shards are read-only; shared round files are kept and reported — accepted
-- 024 — Legacy index adoption by rename and shard discovery exclusions — accepted
+- 024 — Legacy index adoption by rename and shard discovery exclusions — accepted (amended by #158: import-on-first-write)
 - 023 — Per-host index shards: own-shard writes, merged reads — accepted
 
 ## Context-provider contract
@@ -33,8 +34,8 @@ One indexed line per decision. Newest at the top.
 ## Performance and correctness invariants
 
 - 032 — Injection scores each row in its own model's vector space — accepted
-- 015 — Atomic file writes: tmp+rename — accepted
-- 014 — Hoist-once artifact loading — accepted
+- 015 — Atomic file writes: tmp+rename — accepted (amended by #158: SQLite journal for the DB artifact)
+- 014 — Hoist-once artifact loading — accepted (amended by #158: open-once DB handle)
 - 013 — Context budget charging: charged == injected — accepted
 - 012 — Depth cap in findMatchingBracket — accepted
 
@@ -47,7 +48,7 @@ One indexed line per decision. Newest at the top.
 
 ## Index consistency and concurrency
 
-- 007 — Orphan index entry preservation — accepted
+- 007 — Orphan index entry preservation — accepted (amended by #158: R1.F1 forfeiture on discarded artifact)
 - 006 — Label-guarded index appends for idempotency — accepted
 - 005 — Short-lock merge model for reindexing — accepted
 
