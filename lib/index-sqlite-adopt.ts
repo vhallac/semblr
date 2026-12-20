@@ -127,10 +127,13 @@ function parseLegacyIndexLine(line: string): LegacyCsvRow {
 	return row;
 }
 
-function splitLabel(filePath: string): { label: string; roundFile: string } {
-	const match = /^(.*?)(?::prompt|:response|:round|:summary)$/.exec(filePath);
-	if (match === null) return { label: "", roundFile: filePath };
-	return { label: match[1], roundFile: path.basename(match[1]) };
+/**
+ * The row's stored label: the round-kind suffix (`prompt | response | round |
+ * summary`, D-033's schema comment) or `''` when the path carries none.
+ */
+function splitLabel(filePath: string): string {
+	const match = /:(prompt|response|round|summary)$/.exec(filePath);
+	return match?.[1] ?? "";
 }
 
 /**
@@ -303,7 +306,7 @@ export function ensureOwnIndexArtifact(
 			if (raceMarker === undefined) {
 				for (const csvPath of csvCandidates) {
 					for (const row of readLegacyCsvRows(csvPath, fsImpl, warn)) {
-						const { label } = splitLabel(row.filePath);
+						const label = splitLabel(row.filePath);
 						db.prepare(
 							`INSERT INTO index_rows (file_path, label, model, vector, embedding_input_hash)
 							 VALUES (?, ?, ?, ?, ?)

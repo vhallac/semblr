@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { encodeVectorIndexLine, splitVectorIndexMetadata } from "./index-io.ts";
@@ -68,6 +69,33 @@ describe("ensureOwnIndexArtifact — first-write import (EXT-1)", () => {
 			{ filePath: "aaa111.json:prompt", vector: [0.1, 0.2], model: "m1" },
 			{ filePath: "bbb222.json:response", vector: [0.3, 0.4], model: "m1", embeddingInputHash: "assumed-deadbeef" },
 		]);
+	});
+
+	it("stores imported rows' labels as the kind suffix (PR-174 F3, D-033)", () => {
+		// anchor: design/decisions/033 — index_rows.label holds
+		// `prompt | response | round | summary | ''`, never the round-file name.
+		touchCsv("index.csv", [
+			csvLine([0.1, 0.2], "aaa111.json:prompt", "m1"),
+			csvLine([0.3, 0.4], "bbb222.json:round", "m1"),
+			csvLine([0.5, 0.6], "ccc333.json", "m1"),
+		]);
+
+		ensureOwnIndexArtifact(tempDir, HOST);
+
+		const db = new DatabaseSync(path.join(tempDir, OWN_ARTIFACT), { allowExtension: true, readOnly: true });
+		try {
+			const rows = db.prepare("SELECT file_path, label FROM index_rows ORDER BY file_path").all() as {
+				file_path: string;
+				label: string;
+			}[];
+			expect(rows.map((row) => [row.file_path, row.label])).toEqual([
+				["aaa111.json:prompt", "prompt"],
+				["bbb222.json:round", "round"],
+				["ccc333.json", ""],
+			]);
+		} finally {
+			db.close();
+		}
 	});
 
 	it("imports the host's own CSV-format shard index.<hostId> on first write", () => {

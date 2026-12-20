@@ -80,10 +80,13 @@ CREATE TABLE IF NOT EXISTS index_rows (
 );
 `;
 
-function splitLabel(filePath: string): { label: string; roundFile: string } {
-	const match = /^(.*?)(?::prompt|:response|:round|:summary)$/.exec(filePath);
-	if (match === null) return { label: "", roundFile: filePath };
-	return { label: match[1], roundFile: path.basename(match[1]) };
+/**
+ * The row's stored label: the round-kind suffix (`prompt | response | round |
+ * summary`, D-033's schema comment) or `''` when the path carries none.
+ */
+function splitLabel(filePath: string): string {
+	const match = /:(prompt|response|round|summary)$/.exec(filePath);
+	return match?.[1] ?? "";
 }
 
 function rowToEntry(row: Record<string, unknown>): IndexEntry {
@@ -181,7 +184,7 @@ export function appendIndexRowsToSqlite(
 			 	embedding_input_hash = excluded.embedding_input_hash`,
 		);
 		for (const row of rows) {
-			const { label } = splitLabel(row.filePath);
+			const label = splitLabel(row.filePath);
 			upsert.run(row.filePath, label, row.model ?? "", JSON.stringify(row.vector), row.embeddingInputHash ?? null);
 		}
 		db.exec("COMMIT");
@@ -272,7 +275,7 @@ export function rewriteOwnIndexSqlite(
 	\t\tembedding_input_hash = excluded.embedding_input_hash`,
 		);
 		for (const row of finalRows) {
-			const { label } = splitLabel(row.filePath);
+			const label = splitLabel(row.filePath);
 			upsert.run(row.filePath, label, row.model ?? "", JSON.stringify(row.vector), row.embeddingInputHash ?? null);
 		}
 		db.exec("COMMIT");

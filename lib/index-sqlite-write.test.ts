@@ -138,6 +138,40 @@ describe("label-guarded idempotency (D-006)", () => {
 	});
 });
 
+describe("stored label is the round-kind suffix (PR-174 F3, D-033)", () => {
+	// anchor: design/decisions/033 — index_rows.label holds
+	// `prompt | response | round | summary | ''`, never the round-file name.
+	it("stores the kind suffix as the label column for every row kind", () => {
+		const opts = { configuredHostId: "cowork" };
+		for (const filePath of [
+			"abc123.json:prompt",
+			"abc123.json:response",
+			"abc123.json:round",
+			"abc123.json:summary",
+			"abc123.json",
+		]) {
+			appendIndexRowToSqlite(tempDir, { filePath, vector: [0.1], model: "m1" }, opts);
+		}
+
+		const db = new DatabaseSync(path.join(tempDir, "index.cowork.sqlite"), { allowExtension: true, readOnly: true });
+		try {
+			const rows = db.prepare("SELECT file_path, label FROM index_rows ORDER BY file_path").all() as {
+				file_path: string;
+				label: string;
+			}[];
+			expect(rows.map((row) => [row.file_path, row.label])).toEqual([
+				["abc123.json", ""],
+				["abc123.json:prompt", "prompt"],
+				["abc123.json:response", "response"],
+				["abc123.json:round", "round"],
+				["abc123.json:summary", "summary"],
+			]);
+		} finally {
+			db.close();
+		}
+	});
+});
+
 describe("interrupted-write integrity (D-015 / EXT-6)", () => {
 	// claim: sqlite-embedding-index-EXT-6/E4a/interrupted-write-leaves-the-artifact-intact
 	// claim text: a write interrupted mid-transaction leaves the store equal to the previous committed state; the partial write is invisible
