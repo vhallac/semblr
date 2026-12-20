@@ -50,13 +50,7 @@ import { indexRoundFileFromPath } from "../lib/index-io.ts";
 import { ownSqliteArtifactPath } from "../lib/index-sqlite.ts";
 import { loadIndexSqliteMerged, queryIndexSqliteRounds } from "../lib/index-sqlite-query.ts";
 import { appendIndexRowToSqlite, readIndexSqliteRows } from "../lib/index-sqlite-write.ts";
-import {
-	buildSessionStartStatus,
-	type IndexEntry,
-	type IndexReadFs,
-	loadIndexFromPath as loadIndexFromPathCore,
-	loadSessionStartIndex as loadSessionStartIndexCore,
-} from "../lib/index-storage.ts";
+import { buildSessionStartStatus, type IndexEntry } from "../lib/index-storage.ts";
 import { createRecoveryIndexDeps } from "../lib/recovery-index-deps.ts";
 import {
 	applyMessageEndToState,
@@ -188,7 +182,6 @@ export {
 
 const SEMBLR_CONFIG = loadSemblrConfig();
 const ROUNDS_DIR = SEMBLR_CONFIG.roundsDir;
-const INDEX_PATH = SEMBLR_CONFIG.indexPath;
 // Issue #152: the extension reads and writes only its own keyword artifacts.
 // The legacy paths are adopted by rename on first write (decision 024).
 const BM25_INDEX_PATH = ownBm25IndexPath(ROUNDS_DIR, SEMBLR_CONFIG.hostId);
@@ -319,17 +312,6 @@ function buildFollowUpContext(fileName: string): string | null {
 	);
 }
 
-// ─────────────────────────────────────────────
-// Index CSV format:
-//   base64url(vector_json),filePath
-//   (no header row)
-//   filePath includes :prompt, :response, or :round suffix
-// ─────────────────────────────────────────────
-
-export function loadIndexFromPath(indexPath: string = INDEX_PATH, fsImpl: IndexReadFs = fs): IndexEntry[] {
-	return loadIndexFromPathCore(indexPath, fsImpl);
-}
-
 /**
  * Issue #149 / #158 (unit-009): the extension's merged index read — startup,
  * TUI counts, and search all see rows from every host's SQLite artifact;
@@ -343,13 +325,6 @@ export function loadMergedIndex(roundsDir: string = ROUNDS_DIR): IndexEntry[] {
 
 function loadIndex(): IndexEntry[] {
 	return loadMergedIndex();
-}
-
-export function loadSessionStartIndex(
-	indexPath: string = INDEX_PATH,
-	deps: { existsSync?: (filePath: string) => boolean; loadIndex?: () => IndexEntry[] } = {},
-): IndexEntry[] {
-	return loadSessionStartIndexCore(indexPath, deps);
 }
 
 function readRoundFile(filePath: string): RoundData | null {

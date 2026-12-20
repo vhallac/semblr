@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { load } from "sqlite-vec";
-import { forEachIndexLine, INDEX_CHUNK_BYTES, splitVectorIndexMetadata } from "./index-io.ts";
+import { splitVectorIndexMetadata } from "./index-io.ts";
 import { LEGACY_INDEX_FILENAME } from "./index-shards.ts";
 import { ownSqliteArtifactPath } from "./index-sqlite.ts";
 import { discardArtifactFiles, isOwnArtifactHealthy } from "./index-sqlite-recovery.ts";
@@ -111,12 +111,10 @@ CREATE TABLE IF NOT EXISTS import_marker (
 /** Post-conversion marker of a legacy CSV: `index.csv.converted`. */
 export const CONVERTED_LEGACY_NAME = `${LEGACY_INDEX_FILENAME}.converted`;
 
-/**
- * Parse one legacy CSV vector line exactly like the CSV reader
- * (`parseIndexLine` in lib/index-storage.ts): base64url vector, then
- * right-to-left metadata columns. Throws on corrupt lines — the caller
- * skips them with a warning, matching the reader's behavior.
- */
+/** Parse one legacy CSV vector line: base64url vector, then right-to-left
+ * metadata columns. Throws on corrupt lines — the caller skips them with a
+ * warning (the general CSV reader this mirrored was removed in the unit-010
+ * teardown; the importer is the sole surviving CSV-format parser, A-2). */
 function parseLegacyIndexLine(line: string): LegacyCsvRow {
 	const trimmed = line.trim();
 	const firstComma = trimmed.indexOf(",");
@@ -155,6 +153,63 @@ function importableLegacyFiles(roundsDir: string, ownShardName: string, fsImpl: 
 	// when it does (SQLite-wins), and this runs only on the first-write path.
 	if (!hasOwnShard && fsImpl.existsSync(legacyCsvPath)) candidates.push(legacyCsvPath);
 	return candidates;
+}
+
+// CSV-format chunked-read vocabulary (moved from lib/index-io.ts in the
+// unit-010 CSV teardown): the A-2 importer is the sole surviving user of the
+// legacy line format — no other code reads or writes CSV shards anymore.
+
+/** fs surface needed for chunked reading of the vector index. */
+export interface IndexReadFs {
+	existsSync(filePath: string): boolean;
+	openSync(filePath: string, flags: string): number;
+	readSync(fd: number, buffer: Buffer, offset: number, length: number, position: number | null): number;
+	closeSync(fd: number): void;
+}
+
+/** Default chunk size for index reads: large enough to be fast, well under the string-length limit. */
+export const INDEX_CHUNK_BYTES = 8 * 1024 * 1024;
+
+/**
+ * Invoke `onLine` for every non-blank line of the vector index using
+ * fixed-size chunked reads instead of a single readFileSync: the file can
+ * exceed Node's ~512MB max string length, which made wholesale loading fail
+ * with ERR_STRING_TOO_LONG.
+ */
+export function forEachIndexLine(
+	indexPath: string,
+	fsImpl: IndexReadFs,
+	onLine: (line: string) => void,
+	chunkSize: number = INDEX_CHUNK_BYTES,
+): void {
+	if (!fsImpl.existsSync(indexPath)) return;
+	const chunk = Buffer.allocUnsafe(chunkSize);
+	let carry: Buffer = Buffer.alloc(0);
+	const fd = fsImpl.openSync(indexPath, "r");
+	try {
+		for (;;) {
+			const bytesRead = fsImpl.readSync(fd, chunk, 0, chunk.length, null);
+			if (bytesRead <= 0) break;
+			const data = bytesRead === chunk.length ? Buffer.from(chunk) : Buffer.from(chunk.subarray(0, bytesRead));
+			const buf = carry.length > 0 ? Buffer.concat([carry, data]) : data;
+			const lastNewline = buf.lastIndexOf(0x0a);
+			if (lastNewline === -1) {
+				carry = buf;
+				continue;
+			}
+			carry = buf.subarray(lastNewline + 1);
+			for (const line of buf.subarray(0, lastNewline).toString("utf-8").split("\n")) {
+				const trimmed = line.trim();
+				if (trimmed) onLine(trimmed);
+			}
+		}
+		if (carry.length > 0) {
+			const trimmed = carry.toString("utf-8").trim();
+			if (trimmed) onLine(trimmed);
+		}
+	} finally {
+		fsImpl.closeSync(fd);
+	}
 }
 
 function readLegacyCsvRows(csvPath: string, fsImpl: AdoptIndexFs, warn: (message: string) => void): LegacyCsvRow[] {

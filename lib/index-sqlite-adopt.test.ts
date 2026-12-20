@@ -3,15 +3,19 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { encodeVectorIndexLine } from "./index-io.ts";
-import { CONVERTED_LEGACY_NAME, ensureOwnIndexArtifact, readOwnIndexSqlite } from "./index-sqlite-adopt.ts";
+import { encodeVectorIndexLine, splitVectorIndexMetadata } from "./index-io.ts";
+import {
+	CONVERTED_LEGACY_NAME,
+	ensureOwnIndexArtifact,
+	forEachIndexLine,
+	readOwnIndexSqlite,
+} from "./index-sqlite-adopt.ts";
 import {
 	appendIndexRowToSqlite,
 	countIndexSqliteRows,
 	openOwnIndexSqlite,
 	readIndexSqliteRows,
 } from "./index-sqlite-write.ts";
-import { loadIndexFromPath } from "./index-storage.ts";
 
 let tempDir: string;
 
@@ -86,14 +90,21 @@ describe("ensureOwnIndexArtifact — first-write import (EXT-1)", () => {
 		];
 		const csvPath = touchCsv("index.csv", lines);
 
-		// The CSV reader's output for the same file, captured before conversion
+		// An independent parse of the documented CSV line format (base64url
+		// vector, then the metadata columns), captured before conversion
 		// renames the CSV out of the read path.
-		const reference = loadIndexFromPath(csvPath).map(({ filePath, vector, model, embeddingInputHash }) => ({
-			filePath,
-			vector,
-			...(model !== undefined ? { model } : {}),
-			...(embeddingInputHash !== undefined ? { embeddingInputHash } : {}),
-		}));
+		const reference: Array<{ filePath: string; vector: number[]; model?: string; embeddingInputHash?: string }> = [];
+		forEachIndexLine(csvPath, fs, (line) => {
+			const comma = line.indexOf(",");
+			const vector = JSON.parse(Buffer.from(line.slice(0, comma), "base64url").toString("utf-8")) as number[];
+			const { filePath, model, embeddingInputHash } = splitVectorIndexMetadata(line.slice(comma + 1));
+			reference.push({
+				filePath,
+				vector,
+				...(model !== undefined ? { model } : {}),
+				...(embeddingInputHash !== undefined ? { embeddingInputHash } : {}),
+			});
+		});
 
 		ensureOwnIndexArtifact(tempDir, HOST);
 
@@ -249,5 +260,26 @@ describe("SQLite artifact wins over legacy CSV (EXT-2)", () => {
 		// under the converted name, byte-identical.
 		expect(fs.existsSync(csvPath)).toBe(false);
 		expect(fs.readFileSync(path.join(tempDir, CONVERTED_LEGACY_NAME))).toEqual(before);
+	});
+});
+
+describe("forEachIndexLine chunked reads (importer vocabulary)", () => {
+	it("yields every line even when chunks split mid-line", () => {
+		const csvPath = touchCsv("index.csv", [
+			csvLine([0.1], "aaa111.json:prompt", "m1"),
+			csvLine([0.2], "bbb222.json:prompt", "m1"),
+			csvLine([0.3], "ccc333.json:prompt", "m1"),
+		]);
+
+		const seen: string[] = [];
+		// A tiny chunk size forces chunk boundaries inside every line.
+		forEachIndexLine(csvPath, fs, (line) => seen.push(line), 8);
+
+		expect(seen).toHaveLength(3);
+		expect(seen.map((line) => splitVectorIndexMetadata(line.slice(line.indexOf(",") + 1)).filePath)).toEqual([
+			"aaa111.json:prompt",
+			"bbb222.json:prompt",
+			"ccc333.json:prompt",
+		]);
 	});
 });

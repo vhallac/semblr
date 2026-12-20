@@ -80,8 +80,8 @@ function spyFs(): {
 			reads.push(String(p));
 			return (fs.readFileSync as (...a: unknown[]) => unknown)(p, opts);
 		}) as typeof fs.readFileSync,
-		// forEachIndexLine reads the vector index with openSync/readSync, not
-		// readFileSync — map the fd back to its path so full-index reads are
+		// The importer's chunked legacy-CSV reader reads with openSync/readSync,
+		// not readFileSync — map the fd back to its path so full-index reads are
 		// observable through the same `reads` list.
 		openSync: ((p: fs.PathLike, flags?: unknown, mode?: unknown) => {
 			const fd = (fs.openSync as (...a: unknown[]) => number)(p, flags, mode);

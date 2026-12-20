@@ -201,7 +201,7 @@ export async function runImportClaudeCode(options: ImportClaudeCodeOptions = {})
 		: 0;
 
 	out.log(`\n✅ Done in ${elapsed}s. ${completed} Claude Code rounds imported, ${errors} errors.`);
-	out.log(`   Index: ${vectors} vectors at ${index.ownShardPath}`);
+	out.log(`   Index: ${vectors} vectors at ${index.ownArtifactPath}`);
 	out.log(`   Rounds: ${roundFiles} files at ${roundsDir}`);
 	return 0;
 }

@@ -3,9 +3,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { forcingReproducibleSuffixes } from "./embed-round.ts";
-import { loadShardVectorIndex } from "./index-io.ts";
-import { ownShardPath } from "./index-shards.ts";
-import { appendIndexRowToShards } from "./index-storage.ts";
+import { ownSqliteArtifactPath } from "./index-sqlite.ts";
+import { loadIndexSqliteMerged } from "./index-sqlite-query.ts";
+import { appendIndexRowToSqlite, readIndexSqliteRows } from "./index-sqlite-write.ts";
 import {
 	backfillMissingRounds,
 	buildCurrentModelRowPredicate,
@@ -65,7 +65,11 @@ function forcingSuffixesFor(roundsDir: string) {
 }
 
 function hasCurrentModelRows(roundsDir: string, fileName: string, forcing: (f: string) => ReadonlySet<string>) {
-	const predicate = buildCurrentModelRowPredicate(loadShardVectorIndex(roundsDir), CURRENT_MODEL, forcing);
+	const predicate = buildCurrentModelRowPredicate(
+		loadIndexSqliteMerged(roundsDir, { hostname: HOST_ID }),
+		CURRENT_MODEL,
+		forcing,
+	);
 	return predicate(fileName);
 }
 
@@ -99,7 +103,7 @@ describe("two-run crash-stranding harness (issue #136 acceptance)", () => {
 		// no vector-index rows, no promptEmbedding marker.
 		const stranded = run1.recoveredFiles[0];
 		expect(fs.existsSync(path.join(roundsDir, stranded))).toBe(true);
-		expect(loadShardVectorIndex(roundsDir)).toEqual([]);
+		expect(loadIndexSqliteMerged(roundsDir, { hostname: HOST_ID })).toEqual([]);
 		expect(JSON.parse(fs.readFileSync(path.join(roundsDir, stranded), "utf-8")).promptEmbedding).toBeUndefined();
 
 		// ── Run 2: session already complete → early exit, pending scan ──
@@ -115,25 +119,30 @@ describe("two-run crash-stranding harness (issue #136 acceptance)", () => {
 
 		// The inline pass runs through the REAL extracted startup arm
 		// (runStartupInlineEmbed — R2.F1 seam), not a re-constructed call site:
-		// rows land in the host's own shard behind the per-run label guard and
+		// rows land in the host's own SQLite artifact behind the per-run label guard and
 		// the marker is written tmp+rename — the live-parity write surface.
 		// R2.F2: the loader is injected and lazy — count that the inline pass
-		// reads the own shard exactly once.
+		// reads the own artifact exactly once.
 		let ownShardReads = 0;
 		const result = await runStartupInlineEmbed({
 			pendingFiles: embedPlan.pendingFiles,
 			roundsDir,
 			loadOwnShardEntries: () => {
 				ownShardReads++;
-				return loadShardVectorIndex(roundsDir, { shards: [ownShardPath(roundsDir, HOST_ID)] });
+				return readIndexSqliteRows(ownSqliteArtifactPath(roundsDir, { hostname: HOST_ID }));
 			},
 			fs,
-			appendToIndex: (label, vec, model) => appendIndexRowToShards(roundsDir, label, vec, {}, model),
+			appendToIndex: (label, vec, model) =>
+				appendIndexRowToSqlite(roundsDir, { filePath: label, vector: vec, model }, { hostname: HOST_ID }),
 			embeddingModel: CURRENT_MODEL,
 			ui: { setStatus: () => undefined },
 			getApiKey: () => Promise.resolve("test-key"),
 			embed: (text) => Promise.resolve([text.length, 1]),
-			hasCurrentModelRows: buildCurrentModelRowPredicate(loadShardVectorIndex(roundsDir), CURRENT_MODEL, forcing),
+			hasCurrentModelRows: buildCurrentModelRowPredicate(
+				loadIndexSqliteMerged(roundsDir, { hostname: HOST_ID }),
+				CURRENT_MODEL,
+				forcing,
+			),
 			embeddingResponseBytes: 64 * 1024,
 			promptNoiseOptions: { fenceMaxChars: 4, jsonMaxChars: 0, repeatMaxChars: 0 },
 			embeddingMaxTokens: 256,
@@ -185,7 +194,12 @@ describe("two-run crash-stranding harness (issue #136 acceptance)", () => {
 		for (const fileName of embedPlan.pendingFiles) {
 			await embedRecoveredRounds([fileName], roundsDir, {
 				embed: (text) => Promise.resolve([text.length, 1]),
-				appendIndexRow: (label, vec) => appendIndexRowToShards(roundsDir, label, vec, {}, CURRENT_MODEL),
+				appendIndexRow: (label, vec) =>
+					appendIndexRowToSqlite(
+						roundsDir,
+						{ filePath: label, vector: vec, model: CURRENT_MODEL },
+						{ hostname: HOST_ID },
+					),
 				writeRoundEmbedding: (name, vec) => {
 					const p = path.join(roundsDir, name);
 					const existing = JSON.parse(fs.readFileSync(p, "utf-8"));

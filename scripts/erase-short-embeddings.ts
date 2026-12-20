@@ -94,7 +94,6 @@ export function runEraseShortEmbeddings(options: EraseShortEmbeddingsOptions = {
 	// a foreign artifact is never rewritten (D-025) and stays byte-identical.
 	const index = resolveScriptIndexContext(config, roundsDir, options.indexPath, {
 		hostname: options.hostname,
-		script: "erase-short-embeddings",
 	});
 	const hostId = options.hostname ?? config.hostId;
 	const minWords = options.minWords ?? MIN_WORDS;

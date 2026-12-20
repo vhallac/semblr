@@ -96,12 +96,9 @@ export async function runDigestSession(options: DigestSessionOptions = {}): Prom
 	const sessionFile = options.sessionFile;
 	const config = resolveScriptConfig(options);
 	const roundsDir = options.roundsDir ?? config.roundsDir;
-	// Issue #149: the index is a set of per-host shards — reads see every
-	// shard, writes land in the host's own shard (`index.<hostname>`).
-	const index = resolveScriptIndexContext(config, roundsDir, options.indexPath, {
-		fsImpl: options.indexFsImpl,
-		script: "digest-session",
-	});
+	// Issue #158: the index is the host's own SQLite artifact — reads see every
+	// host's artifact, writes land in the host's own (`index.<hostId>.sqlite`).
+	const index = resolveScriptIndexContext(config, roundsDir, options.indexPath);
 	// Issue #158 (unit-018): the vector index is the host's own SQLite artifact
 	// (`index.<hostId>.sqlite`); a legacy CSV (the legacy `index.csv` or the
 	// host's own CSV shard) is converted by this first write (A-2), so the

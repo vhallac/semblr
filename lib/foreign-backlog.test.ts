@@ -5,13 +5,10 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
 	clearForeignBacklog,
 	describeForeignIndexArtifacts,
-	describeForeignShards,
 	foreignBacklogPath,
 	readForeignBacklog,
 	recordForeignBacklog,
 } from "./foreign-backlog.ts";
-import { encodeVectorIndexLine } from "./index-io.ts";
-import { discoverIndexShards } from "./index-shards.ts";
 import { appendIndexRowsToSqlite, appendIndexRowToSqlite } from "./index-sqlite-write.ts";
 
 describe("foreign-shard backlog", () => {
@@ -88,29 +85,6 @@ describe("foreign-shard backlog", () => {
 	it("treats a corrupt state file as an empty backlog", () => {
 		fs.writeFileSync(foreignBacklogPath(roundsDir), "not json");
 		expect(readForeignBacklog(roundsDir)).toEqual([]);
-	});
-
-	it("is not discovered as an index shard (nor are its backups and lockfile)", () => {
-		fs.writeFileSync(path.join(roundsDir, "index.alpha"), `${encodeVectorIndexLine([1], "a.json:prompt")}\n`);
-		recordForeignBacklog(roundsDir, "migrate-model-column", [{ shard: "index.beta", rows: 3, roundFiles: [] }]);
-		fs.writeFileSync(path.join(roundsDir, "index.backlog.json.bak.1700000000"), "{}");
-		fs.writeFileSync(path.join(roundsDir, "index.backlog.json.lock"), "");
-
-		const shards = discoverIndexShards(roundsDir).map((shard) => path.basename(shard));
-		expect(shards).toEqual(["index.alpha"]);
-	});
-
-	it("describes the foreign shards with their rows and referenced round files", () => {
-		const own = path.join(roundsDir, "index.alpha");
-		fs.writeFileSync(own, `${encodeVectorIndexLine([1], "a.json:prompt")}\n`);
-		fs.writeFileSync(
-			path.join(roundsDir, "index.beta"),
-			`${encodeVectorIndexLine([2], "b.json:prompt")}\n${encodeVectorIndexLine([3], "c.json:prompt")}\n`,
-		);
-
-		expect(describeForeignShards(roundsDir, [own])).toEqual([
-			{ shard: "index.beta", rows: 2, roundFiles: ["b.json", "c.json"] },
-		]);
 	});
 });
 

@@ -139,7 +139,6 @@ export async function pruneRecoveryDuplicates(options: PruneOptions = {}): Promi
 	// The tools fulltext index and the BM25 index stay single artifacts.
 	const index = resolveScriptIndexContext(config, roundsDir, options.indexPath, {
 		hostname: options.hostname,
-		script: "prune-recovery-duplicates",
 	});
 	// A round file a foreign artifact still references is kept: the foreign row
 	// cannot be rewritten by this host, so deleting the file would leave the

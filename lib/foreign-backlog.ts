@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { indexEntryFilename, indexRoundFileFromPath, readIndexLines } from "./index-io.ts";
-import { discoverIndexShards, FOREIGN_BACKLOG_FILENAME } from "./index-shards.ts";
+import { indexRoundFileFromPath } from "./index-io.ts";
+import { FOREIGN_BACKLOG_FILENAME } from "./index-shards.ts";
 import type { IndexSqliteFs } from "./index-sqlite.ts";
 import { loadForeignIndexSqlite } from "./index-sqlite-query.ts";
 import { acquireIndexLock } from "./index-storage.ts";
@@ -105,34 +105,6 @@ export function writeForeignBacklog(
 		} catch {}
 		throw err;
 	}
-}
-
-/**
- * Describe the foreign shards of a shard root: their row counts and the round
- * files they reference. `excludedPaths` holds the paths that are not foreign
- * (the host's own shard, and the legacy `index.csv` the host can still claim).
- */
-export function describeForeignShards(
-	shardRoot: string,
-	excludedPaths: readonly string[],
-	fsImpl: ForeignBacklogFs = fs,
-): ForeignShardDescription[] {
-	const excluded = new Set(excludedPaths);
-	return discoverIndexShards(shardRoot, fsImpl)
-		.filter((shardPath) => !excluded.has(shardPath))
-		.map((shardPath) => {
-			const lines = readIndexLines(shardPath, fsImpl);
-			const roundFiles = new Set<string>();
-			for (const line of lines) {
-				const entryFile = indexEntryFilename(line);
-				if (entryFile !== null) roundFiles.add(path.basename(entryFile));
-			}
-			return {
-				shard: path.basename(shardPath),
-				rows: lines.length,
-				roundFiles: [...roundFiles].sort(),
-			};
-		});
 }
 
 /** Options of {@link describeForeignIndexArtifacts}. */
