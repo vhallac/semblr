@@ -26,6 +26,15 @@ describe("isIndexShardFilename", () => {
 		expect(isIndexShardFilename("index.csv.bak.20260101")).toBe(false);
 	});
 
+	// claim: hotfix/shard-discovery-narrowed-to-csv/excludes-state-file-extensions
+	// claim text: shard discovery rejects any index.* file whose name carries a known file extension (e.g. sqlite state files), since only CSV shards exist
+	// scenario: index.cowork.sqlite and index.host.db present — discovery excludes both, hostids without extensions still accepted
+	it("excludes non-CSV state files by extension allowlist", () => {
+		expect(isIndexShardFilename("index.cowork.sqlite")).toBe(false);
+		expect(isIndexShardFilename("index.some-host.db")).toBe(false);
+		expect(isIndexShardFilename("index.my-host.name")).toBe(true);
+	});
+
 	// claim: issue-152/discovery-excludes-per-host-keyword-artifacts/excludes-per-host-keyword-artifacts
 	// claim text: shard discovery excludes the per-host keyword artifacts (BM25 and tool index) so they are never read as vector shards
 	// scenario: a rounds dir containing index.bm25.<hostId>.json and index-tools.<hostId>.fulltext.csv — discovery returns only vector shards

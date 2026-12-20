@@ -57,18 +57,43 @@ const LOCK_PATTERN = /^index\..+\.lock$/;
 const TMP_PATTERN = /^index\..+\.tmp\./;
 
 /**
+ * Known file extensions that mark a sibling artifact rather than a shard
+ * (hotfix: discovery is narrowed to CSV index files — `index.csv` and
+ * `index.<hostId>` where no segment is a file extension). Any state file
+ * accidentally named `index.<...>.<ext>` is never read as a shard.
+ */
+const NON_SHARD_EXTENSIONS = new Set([
+	"json",
+	"sqlite",
+	"sqlite3",
+	"db",
+	"fulltext",
+	"lock",
+	"tmp",
+	"bak",
+	"converted",
+]);
+
+/**
  * Classify a rounds-directory filename as an index shard. Shards are
- * `index.<name>` files (`index.csv` = legacy, included for read tolerance);
- * sibling artifacts (legacy and per-host keyword indexes, issue #152),
- * migration backups, lockfiles, and atomic-write temps are explicitly
- * excluded (issue #149 extension 3.a, decision 024 naming contract).
+ * `index.csv` (legacy, included for read tolerance) or `index.<hostId>`
+ * where no dot-separated segment of the host id is a known file extension
+ * (hotfix: discovery narrowed to CSV index files; formats other than CSV
+ * were never written in practice). Sibling artifacts (legacy and per-host
+ * keyword indexes, issue #152), migration backups, lockfiles, and
+ * atomic-write temps are excluded (issue #149 extension 3.a, decision 024
+ * naming contract).
  */
 export function isIndexShardFilename(filename: string): boolean {
 	if (!filename.startsWith("index.")) return false;
+	if (filename === LEGACY_INDEX_FILENAME) return true;
 	if (TOOL_INDEX_PATTERN.test(filename) || BM25_INDEX_PATTERN.test(filename)) return false;
 	if (filename === FOREIGN_BACKLOG_FILENAME) return false;
 	if (BACKUP_PATTERN.test(filename) || LOCK_PATTERN.test(filename) || TMP_PATTERN.test(filename)) return false;
-	return true;
+	// Allowlist: reject any `index.<...>` whose segments include a known
+	// file extension (e.g. `index.cowork.sqlite`, `index.csv.bak.<ts>`).
+	const segments = filename.slice("index.".length).split(".");
+	return !segments.some((segment) => NON_SHARD_EXTENSIONS.has(segment));
 }
 
 /**
