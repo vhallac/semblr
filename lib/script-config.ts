@@ -8,6 +8,7 @@ import {
 } from "./embedding-client.ts";
 import {
 	clearForeignBacklog,
+	describeForeignIndexArtifacts,
 	describeForeignShards,
 	type ForeignShardDescription,
 	recordForeignBacklog,
@@ -351,6 +352,41 @@ export function reportForeignShards(index: ScriptIndexContext, out: Pick<typeof 
 	index.clearOwnBacklog();
 	index.recordForeignBacklog();
 	const notice = foreignShardNotice(index.foreignShards());
+	if (notice) out.log(notice);
+}
+
+/**
+ * SQLite-era foreign backlog report (issue #158, unit-009): the rewrite
+ * touched the host's own artifact (`index.<hostId>.sqlite`), so the
+ * outstanding work is the set of foreign artifacts — each foreign host
+ * updates its own rows when it runs the same script (D-025). Mirrors
+ * {@link reportForeignShards} for the DB artifact store; the legacy CSV
+ * shard description stays with the not-yet-removed maintenance scripts.
+ */
+export function reportForeignArtifacts(
+	shardRoot: string,
+	script: string,
+	ownArtifactName: string,
+	hostId: string,
+	out: Pick<typeof console, "log">,
+): void {
+	// Issue #149 (OI-8): the notice is transient, so the outstanding
+	// foreign-artifact backlog is recorded in the backlog state file. This
+	// host clears its own entry first — it just ran the rewrite the foreign
+	// hosts were waiting for. The backlog is advisory state: a failed record
+	// must never break the rewrite it describes.
+	try {
+		clearForeignBacklog(shardRoot, script, [ownArtifactName]);
+		recordForeignBacklog(shardRoot, script, describeForeignIndexArtifacts(shardRoot, { configuredHostId: hostId }));
+	} catch {
+		// Advisory state.
+	}
+	const notice = foreignShardNotice(
+		describeForeignIndexArtifacts(shardRoot, { configuredHostId: hostId }).map((artifact) => ({
+			shardPath: path.join(shardRoot, artifact.shard),
+			rows: artifact.rows,
+		})),
+	);
 	if (notice) out.log(notice);
 }
 

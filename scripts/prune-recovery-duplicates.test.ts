@@ -2,7 +2,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { encodeVectorIndexLine } from "../lib/index-io.ts";
+import { ownSqliteArtifactPath } from "../lib/index-sqlite.ts";
+import { appendIndexRowToSqlite, readIndexSqliteRows } from "../lib/index-sqlite-write.ts";
 import type { SemblrConfig } from "../lib/semblr-config.ts";
 import {
 	canonicalDuplicateKey,
@@ -142,7 +143,21 @@ describe("pruneRecoveryDuplicates shard awareness (#149)", () => {
 		};
 	}
 
-	const row = (file: string): string => encodeVectorIndexLine([0.1, 0.2], `${file}:prompt`);
+	const row = (file: string): { filePath: string; vector: number[] } => ({
+		filePath: `${file}:prompt`,
+		vector: [0.1, 0.2],
+	});
+
+	function seedArtifactRows(dir: string, host: string, rows: Array<{ filePath: string; vector: number[] }>) {
+		appendIndexRowToSqlite(dir, rows[0], { hostname: host });
+		for (const extra of rows.slice(1)) {
+			appendIndexRowToSqlite(dir, extra, { hostname: host });
+		}
+	}
+
+	function artifactRows(dir: string, host: string): string[] {
+		return readIndexSqliteRows(ownSqliteArtifactPath(dir, { hostname: host })).map((entry) => entry.filePath);
+	}
 
 	it("rewrites the tool index atomically (tmp+rename, decision 015)", async () => {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "prune-tools-"));
@@ -152,8 +167,7 @@ describe("pruneRecoveryDuplicates shard awareness (#149)", () => {
 			path.join(dir, "dup.json"),
 			JSON.stringify({ userPrompt: "q", responseSequence: "a", recovered: true }),
 		);
-		const ownShard = path.join(dir, "index.host-a");
-		fs.writeFileSync(ownShard, `${[row("live.json"), row("dup.json")].join("\n")}\n`);
+		seedArtifactRows(dir, "host-a", [row("live.json"), row("dup.json")]);
 		const toolIndex = path.join(dir, "index-tools.host-a.fulltext.csv");
 		fs.writeFileSync(toolIndex, "live.json,abc,0,bash\ndup.json,def,0,bash\n");
 		// A legacy artifact (adoption is a full-rebuild concern, not the prune's
@@ -185,30 +199,26 @@ describe("pruneRecoveryDuplicates shard awareness (#149)", () => {
 		expect(fs.readFileSync(legacyToolIndex, "utf-8")).toBe(legacyBefore);
 	});
 
-	it("prunes only the duplicates this host owns and cleans its own shard", async () => {
+	it("prunes only the duplicates this host owns and cleans its own artifact", async () => {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "prune-shards-"));
 		dirs.push(dir);
-		// Duplicate pair #1 — a foreign shard still references the recovered twin.
+		// Duplicate pair #1 — a foreign artifact still references the recovered twin.
 		fs.writeFileSync(path.join(dir, "live.json"), JSON.stringify({ userPrompt: "q", responseSequence: "a" }));
 		fs.writeFileSync(
 			path.join(dir, "dup.json"),
 			JSON.stringify({ userPrompt: "q", responseSequence: "a", recovered: true }),
 		);
-		// Duplicate pair #2 — only this host's shard references the twin.
+		// Duplicate pair #2 — only this host's artifact references the twin.
 		fs.writeFileSync(path.join(dir, "live2.json"), JSON.stringify({ userPrompt: "q2", responseSequence: "b" }));
 		fs.writeFileSync(
 			path.join(dir, "dup2.json"),
 			JSON.stringify({ userPrompt: "q2", responseSequence: "b", recovered: true }),
 		);
 
-		const ownShard = path.join(dir, "index.host-a");
-		const foreignShard = path.join(dir, "index.host-b");
-		fs.writeFileSync(
-			ownShard,
-			`${[row("live.json"), row("dup.json"), row("live2.json"), row("dup2.json")].join("\n")}\n`,
-		);
-		fs.writeFileSync(foreignShard, `${row("dup.json")}\n`);
-		const foreignBefore = fs.readFileSync(foreignShard, "utf-8");
+		seedArtifactRows(dir, "host-a", [row("live.json"), row("dup.json"), row("live2.json"), row("dup2.json")]);
+		const foreignArtifact = path.join(dir, "index.host-b.sqlite");
+		appendIndexRowToSqlite(dir, row("dup.json"), { hostname: "host-b" });
+		const foreignBefore = fs.readFileSync(foreignArtifact, "utf-8");
 
 		const lines: string[] = [];
 		await pruneRecoveryDuplicates({
@@ -220,19 +230,19 @@ describe("pruneRecoveryDuplicates shard awareness (#149)", () => {
 			out: (line) => lines.push(line),
 		});
 
-		// The twin a foreign shard references is kept: its row cannot be rewritten here.
+		// The twin a foreign artifact references is kept: its row cannot be rewritten here.
 		expect(fs.existsSync(path.join(dir, "dup.json"))).toBe(true);
-		// The twin only this host's shard references is pruned, and its row is dropped.
+		// The twin only this host's artifact references is pruned, and its row is dropped.
 		expect(fs.existsSync(path.join(dir, "dup2.json"))).toBe(false);
-		const ownAfter = fs.readFileSync(ownShard, "utf-8");
-		expect(ownAfter).toContain("dup.json");
-		expect(ownAfter).toContain("live2.json");
-		expect(ownAfter).not.toContain("dup2.json");
-		// The foreign shard is byte-identical.
-		expect(fs.readFileSync(foreignShard, "utf-8")).toBe(foreignBefore);
+		const ownAfter = artifactRows(dir, "host-a");
+		expect(ownAfter.some((filePath) => filePath.startsWith("dup.json"))).toBe(true);
+		expect(ownAfter.some((filePath) => filePath.startsWith("live2.json"))).toBe(true);
+		expect(ownAfter.some((filePath) => filePath.startsWith("dup2.json"))).toBe(false);
+		// The foreign artifact is byte-identical.
+		expect(fs.readFileSync(foreignArtifact, "utf-8")).toBe(foreignBefore);
 
 		const joined = lines.join("\n");
-		expect(joined).toContain("kept (referenced by a foreign shard): dup.json");
-		expect(joined).toContain("Foreign shards left untouched: index.host-b (1 rows)");
+		expect(joined).toContain("kept (referenced by a foreign artifact): dup.json");
+		expect(joined).toContain("Foreign shards left untouched: index.host-b.sqlite (1 rows)");
 	});
 });

@@ -46,16 +46,15 @@ import {
 import { embedRound } from "../lib/embed-round.ts";
 import { embedText, getApiKey } from "../lib/embedding-client.ts";
 import { assignToGroup, formatGroupStats } from "../lib/grouping.ts";
-import { indexRoundFileFromPath, loadShardVectorIndex } from "../lib/index-io.ts";
-import { ownShardPath } from "../lib/index-shards.ts";
-import { queryIndexSqliteRounds } from "../lib/index-sqlite-query.ts";
+import { indexRoundFileFromPath } from "../lib/index-io.ts";
+import { ownSqliteArtifactPath } from "../lib/index-sqlite.ts";
+import { loadIndexSqliteMerged, queryIndexSqliteRounds } from "../lib/index-sqlite-query.ts";
+import { appendIndexRowToSqlite, readIndexSqliteRows } from "../lib/index-sqlite-write.ts";
 import {
-	appendIndexRowToShards,
 	buildSessionStartStatus,
 	type IndexEntry,
 	type IndexReadFs,
 	loadIndexFromPath as loadIndexFromPathCore,
-	loadIndexFromShards,
 	loadSessionStartIndex as loadSessionStartIndexCore,
 } from "../lib/index-storage.ts";
 import { createRecoveryIndexDeps } from "../lib/recovery-index-deps.ts";
@@ -127,8 +126,6 @@ export {
 } from "../lib/context-messages.ts";
 export { embedText, getApiKey } from "../lib/embedding-client.ts";
 export {
-	type AppendIndexRowToShardsDeps,
-	appendIndexRowToShards,
 	buildSessionStartStatus,
 	countUniqueIndexedRounds,
 } from "../lib/index-storage.ts";
@@ -334,13 +331,14 @@ export function loadIndexFromPath(indexPath: string = INDEX_PATH, fsImpl: IndexR
 }
 
 /**
- * Issue #149: the extension's merged index read — startup, TUI counts, and
- * search all see rows from every host's shard; an empty shard set yields an
- * empty index without error. Exported as the test seam for the extension's
- * read surface (mirrors the appendIndexRowToShards write seam).
+ * Issue #149 / #158 (unit-009): the extension's merged index read — startup,
+ * TUI counts, and search all see rows from every host's SQLite artifact;
+ * an empty artifact set yields an empty index without error. Exported as the
+ * test seam for the extension's read surface (mirrors the appendIndexRowToSqlite
+ * write seam).
  */
 export function loadMergedIndex(roundsDir: string = ROUNDS_DIR): IndexEntry[] {
-	return loadIndexFromShards(roundsDir);
+	return loadIndexSqliteMerged(roundsDir, { configuredHostId: SEMBLR_CONFIG.hostId });
 }
 
 function loadIndex(): IndexEntry[] {
@@ -389,11 +387,15 @@ function buildCheckpointContext(fileName: string): string | null {
 const _agentPendingToolCallIds: Map<string, ToolCallDetail> = new Map(); // toolCallId → partial detail
 
 function appendToIndex(filePath: string, vector: number[], model?: string, embeddingInputHash?: string) {
-	// Issue #149: live appends land in the host's own shard (index.<hostId>),
-	// adopting a legacy index.csv on first write; foreign shards are untouched.
-	// The shard is named after the resolved host id (OI-6), not the raw
-	// machine name.
-	appendIndexRowToShards(ROUNDS_DIR, filePath, vector, { hostname: SEMBLR_CONFIG.hostId }, model, embeddingInputHash);
+	// Issue #158 (unit-009): live appends land in the host's own SQLite
+	// artifact (`index.<hostId>.sqlite`) — D-006 upsert idempotency, D-025 (a
+	// foreign artifact is never opened for write). The CSV append path is
+	// retired by the unit-010 teardown.
+	appendIndexRowToSqlite(
+		ROUNDS_DIR,
+		{ filePath, vector, model, embeddingInputHash },
+		{ configuredHostId: SEMBLR_CONFIG.hostId },
+	);
 }
 
 let searchBm25Index: ReturnType<typeof loadOrRebuildBm25Index> | null = null;
@@ -1360,10 +1362,10 @@ export default function (pi: ExtensionAPI) {
 				loadBm25Index: loadSearchBm25Index,
 			}),
 			appendToIndex,
-			// R2.F2 (PR !160 review): the own shard is read lazily — only when the
+			// R2.F2 (PR !160 review): the own artifact is read lazily — only when the
 			// inline embed pass runs, never on nothing-pending or defer startups.
 			loadOwnShardEntries: () =>
-				loadShardVectorIndex(ROUNDS_DIR, { shards: [ownShardPath(ROUNDS_DIR, SEMBLR_CONFIG.hostId)] }),
+				readIndexSqliteRows(ownSqliteArtifactPath(ROUNDS_DIR, { configuredHostId: SEMBLR_CONFIG.hostId })),
 			ui: ctx.ui,
 			getSessionFile: () => ctx.sessionManager?.getSessionFile?.(),
 			getApiKey: () => getApiKey(ctx, { config: SEMBLR_CONFIG }),
@@ -1372,9 +1374,10 @@ export default function (pi: ExtensionAPI) {
 		});
 		// R1.F2 (PR !160 review): reuse the pending scan's merged index load
 		// when it is still fresh; otherwise one merged read here (issue #149:
-		// the startup status counts rounds across the merged shard view; an
-		// empty shard set (fresh machine) reports zero without error).
-		const index = outcome.indexEntries ?? loadIndexFromShards(ROUNDS_DIR);
+		// the startup status counts rounds across the merged artifact view; an
+		// empty artifact set (fresh machine) reports zero without error).
+		const index =
+			outcome.indexEntries ?? loadIndexSqliteMerged(ROUNDS_DIR, { configuredHostId: SEMBLR_CONFIG.hostId });
 		ctx.ui.setStatus("semblr", buildSessionStartStatus(index));
 
 		// Register the search_interactions tool here, not at factory level

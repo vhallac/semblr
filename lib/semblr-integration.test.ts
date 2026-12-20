@@ -2,9 +2,9 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { appendIndexRowToShards, embeddingClientDeps, loadMergedIndex, scoreInjectionRounds } from "../src/semblr.ts";
-import { loadShardVectorIndex } from "./index-io.ts";
+import { embeddingClientDeps, loadMergedIndex, scoreInjectionRounds } from "../src/semblr.ts";
 import { readOwnIndexSqlite } from "./index-sqlite-adopt.ts";
+import { loadIndexSqliteMerged } from "./index-sqlite-query.ts";
 import { appendIndexRowToSqlite } from "./index-sqlite-write.ts";
 import type { IndexEntry } from "./index-storage.ts";
 import { collectSearchRoundScores } from "./search-interactions.ts";
@@ -53,35 +53,27 @@ describe("live append write surface (#149)", () => {
 		fs.rmSync(tempDir, { recursive: true, force: true });
 	});
 
-	// The extension's appendToIndex routes through this seam: a live embed of a
-	// round must land as a row in the host's own shard (index.<hostname>) and
-	// nowhere else, with the legacy index.csv adopted on first write. Locked
-	// with the shared index-writer protocol (decision 005) using the real fs.
-	it("lands a live row in the host's own shard only (real fs, with lock)", () => {
-		appendIndexRowToShards(
+	// The extension's appendToIndex routes through this seam (issue #158
+	// unit-009): a live embed of a round must land as a row in the host's own
+	// SQLite artifact (index.<hostname>.sqlite) and nowhere else. The append is
+	// one upsert transaction (D-006); a foreign artifact is never opened for
+	// write (D-025).
+	it("lands a live row in the host's own artifact only (real fs)", () => {
+		appendIndexRowToSqlite(
 			tempDir,
-			"rounds/abc.json:prompt",
-			[0.1, 0.2, 0.3],
+			{ filePath: "rounds/abc.json:prompt", vector: [0.1, 0.2, 0.3], model: "test-model" },
 			{ hostname: os.hostname() },
-			"test-model",
 		);
-		appendIndexRowToShards(
+		appendIndexRowToSqlite(
 			tempDir,
-			"rounds/abc.json:response",
-			[0.4, 0.5, 0.6],
+			{ filePath: "rounds/abc.json:response", vector: [0.4, 0.5, 0.6], model: "test-model" },
 			{ hostname: os.hostname() },
-			"test-model",
 		);
 
-		const files = fs.readdirSync(tempDir);
-		expect(files).toEqual([`index.${os.hostname()}`]);
-		const lines = fs
-			.readFileSync(path.join(tempDir, `index.${os.hostname()}`), "utf-8")
-			.trim()
-			.split("\n");
-		expect(lines).toHaveLength(2);
-		expect(lines[0]).toContain("rounds/abc.json:prompt");
-		expect(lines[1]).toContain("rounds/abc.json:response");
+		const files = fs.readdirSync(tempDir).filter((name) => !name.endsWith("-wal") && !name.endsWith("-shm"));
+		expect(files).toEqual([`index.${os.hostname()}.sqlite`]);
+		const rows = readOwnIndexSqlite(tempDir, { hostname: os.hostname() });
+		expect(rows.map((row) => row.filePath).sort()).toEqual(["rounds/abc.json:prompt", "rounds/abc.json:response"]);
 	});
 });
 
@@ -96,17 +88,15 @@ describe("merged index read surface (#149)", () => {
 		fs.rmSync(tempDir, { recursive: true, force: true });
 	});
 
-	// The extension's loadIndex routes through this seam: startup status, TUI
-	// counts, and search must see rows from every host's shard (merged view),
-	// and a missing rounds dir / empty shard set yields an empty index without
-	// error (issue #149 extension 1.b).
-	it("returns rows from all shards over the merged view", () => {
-		appendIndexRowToShards(tempDir, "rounds/a.json:prompt", [0.1], {}, "test-model");
-		// Simulate a foreign host's shard written outside this host's appends.
-		fs.writeFileSync(
-			path.join(tempDir, "index.host-b"),
-			`${Buffer.from(JSON.stringify([0.2])).toString("base64url")},rounds/b.json:prompt\n`,
-		);
+	// The extension's loadIndex routes through this seam (issue #158 unit-009:
+	// the SQLite artifact store): startup status, TUI counts, and search must
+	// see rows from every host's artifact (merged view), and a missing rounds
+	// dir / empty artifact set yields an empty index without error
+	// (issue #149 extension 1.b).
+	it("returns rows from all artifacts over the merged view", () => {
+		appendIndexRowToSqlite(tempDir, { filePath: "rounds/a.json:prompt", vector: [0.1], model: "test-model" }, {});
+		// Simulate a foreign host's artifact written outside this host's appends.
+		appendIndexRowToSqlite(tempDir, { filePath: "rounds/b.json:prompt", vector: [0.2] }, { hostname: "host-b" });
 
 		const index = loadMergedIndex(tempDir);
 		expect(index.map((entry) => entry.filePath).sort()).toEqual(["rounds/a.json:prompt", "rounds/b.json:prompt"]);
@@ -116,7 +106,7 @@ describe("merged index read surface (#149)", () => {
 		expect(loadMergedIndex(path.join(tempDir, "missing"))).toEqual([]);
 	});
 
-	it("returns an empty index without error for an empty shard set", () => {
+	it("returns an empty index without error for an empty artifact set", () => {
 		expect(loadMergedIndex(tempDir)).toEqual([]);
 	});
 });
@@ -132,18 +122,19 @@ describe("startup pending predicate spans shards (D-010, #149)", () => {
 		fs.rmSync(tempDir, { recursive: true, force: true });
 	});
 
-	// The startup embedding predicate is built over the merged shard view (the
-	// same composition semblr.ts wires: loadShardVectorIndex →
+	// The startup embedding predicate is built over the merged artifact view
+	// (the same composition semblr.ts wires: loadIndexSqliteMerged →
 	// buildCurrentModelRowPredicate). A round a foreign host already embedded
-	// with the current model — its rows live only in the foreign shard — must
-	// count as covered, so it is not re-embedded locally on every startup.
-	it("counts a foreign-shard row as covered by the current-model predicate", () => {
-		fs.writeFileSync(
-			path.join(tempDir, "index.host-b"),
-			`${Buffer.from(JSON.stringify([0.2])).toString("base64url")},rounds/foreign.json:prompt,test-model\n`,
+	// with the current model — its rows live only in the foreign artifact —
+	// must count as covered, so it is not re-embedded locally on every startup.
+	it("counts a foreign-artifact row as covered by the current-model predicate", () => {
+		appendIndexRowToSqlite(
+			tempDir,
+			{ filePath: "rounds/foreign.json:prompt", vector: [0.2], model: "test-model" },
+			{ hostname: "host-b" },
 		);
 
-		const indexEntries = loadShardVectorIndex(tempDir);
+		const indexEntries = loadIndexSqliteMerged(tempDir, { hostname: os.hostname() });
 		const hasCurrentModelRows = buildCurrentModelRowPredicate(indexEntries, "test-model");
 		expect(hasCurrentModelRows("foreign.json")).toBe(true);
 	});

@@ -1,10 +1,12 @@
 import type * as fs from "node:fs";
 import * as path from "node:path";
 import { FORCING_INDEX_SUFFIXES, forcingReproducibleSuffixes } from "./embed-round.ts";
-import { loadShardVectorIndex, type VectorIndexEntry } from "./index-io.ts";
+import type { VectorIndexEntry } from "./index-io.ts";
+import { loadIndexSqliteMerged } from "./index-sqlite-query.ts";
+import { recoverOwnIndexSqlite } from "./index-sqlite-recovery.ts";
 import type { PromptNoiseOptions } from "./round-capture.ts";
 import { readRoundJson } from "./round-io.ts";
-import { saveScanCutoff } from "./scan-register.ts";
+import { clearScanCutoff, saveScanCutoff } from "./scan-register.ts";
 import type { SemblrConfig } from "./semblr-config.ts";
 import type { IndexRecoveredRoundsDeps } from "./session-backfill.ts";
 import {
@@ -204,6 +206,17 @@ export async function runStartupBackfill(deps: StartupBackfillDeps): Promise<Sta
 	}
 	const mergedIndexForStatus: { value: VectorIndexEntry[] | null } = { value: null };
 	try {
+		// Issue #158 (unit-008 consumer wiring): an absent or corrupt own artifact
+		// is treated as empty. On a discard the scan register is cleared so the
+		// session scan below runs full — the register drives the re-embedding
+		// (D-010); the artifact is never truth, and the pending scan over the
+		// empty store re-embeds every round file on disk.
+		const recovery = recoverOwnIndexSqlite(roundsDir, { configuredHostId: config.hostId }, (message) => {
+			ui.setStatus("semblr", `\u{1f9e0} ${message}`);
+		});
+		if (recovery.state === "discarded") {
+			clearScanCutoff(semblrDir, path.dirname(sessionFile));
+		}
 		const candidates = buildBackfillCandidates(path.dirname(sessionFile), sessionFile, deps.previousSessionFile, fs, {
 			stateDir: semblrDir,
 		});
@@ -260,7 +273,9 @@ export async function runStartupBackfill(deps: StartupBackfillDeps): Promise<Sta
 			// Issue #149 (D-010): the pending predicate counts rows across ALL
 			// shards — a round a foreign host already embedded with the current
 			// model must not be re-embedded locally on every startup.
-			const indexEntries = loadShardVectorIndex(roundsDir);
+			// Issue #158 (unit-009): the pending predicate is built over the merged
+			// SQLite artifact view — the own artifact plus every foreign artifact.
+			const indexEntries = loadIndexSqliteMerged(roundsDir, { configuredHostId: config.hostId });
 			mergedIndexForStatus.value = indexEntries;
 			// F2 (PR !141 review): the pending count and the `just index` sweep must
 			// classify a recovered round alike. The sweep derives the *forcing*

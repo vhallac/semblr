@@ -33,18 +33,23 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
+import { atomicWriteFileSync } from "../lib/atomic-write.ts";
 import { buildBm25Index, ownBm25IndexPath, roundTextForBm25, writeBm25Index } from "../lib/bm25-index.ts";
+import { describeForeignIndexArtifacts } from "../lib/foreign-backlog.ts";
 // Shared duplicate key lives in lib/hash.ts so the backfill existence check
 // uses the exact same canonicalization as this prune script.
 import { canonicalDuplicateKey } from "../lib/hash.ts";
-import { filterIndexLinesExcludingFilenames, readIndexLines, writeIndexLinesAtomic } from "../lib/index-io.ts";
+import { indexRoundFileFromPath } from "../lib/index-io.ts";
+import { ensureOwnIndexArtifact } from "../lib/index-sqlite-adopt.ts";
+import { type IndexSqliteWriteRow, readIndexSqliteRows, rewriteOwnIndexSqlite } from "../lib/index-sqlite-write.ts";
+import type { IndexEntry } from "../lib/index-storage.ts";
 import {
-	reportForeignShards,
+	reportForeignArtifacts,
 	resolveScriptConfig,
 	resolveScriptIndexContext,
 	type ScriptConfigOptions,
 } from "../lib/script-config.ts";
-import { ownToolIndexPath } from "../lib/search-tools.ts";
+import { ownToolIndexPath, readToolIndexLines } from "../lib/search-tools.ts";
 
 export { canonicalDuplicateKey };
 
@@ -127,17 +132,21 @@ export async function pruneRecoveryDuplicates(options: PruneOptions = {}): Promi
 	// (`index.bm25.<hostId>.json`, `index-tools.<hostId>.fulltext.csv`); the BM25
 	// rewrite adopts a legacy `index.bm25.json` by rename (decision 024).
 	const hostId = options.hostname ?? config.hostId;
-	// Issue #149: the index is a set of per-host shards (`index.<host>`). This
-	// host cleans its own shard only (D-005) — a foreign shard keeps its rows
-	// and is updated when that host runs this script.
+	// Issue #158 (unit-009): the index is the host's own SQLite artifact
+	// (index.<hostId>.sqlite). This host cleans its own artifact only — a
+	// foreign artifact is never rewritten (D-025), and a duplicate round file
+	// a foreign artifact still references is kept (the other host prunes it).
+	// The tools fulltext index and the BM25 index stay single artifacts.
 	const index = resolveScriptIndexContext(config, roundsDir, options.indexPath, {
 		hostname: options.hostname,
 		script: "prune-recovery-duplicates",
 	});
-	// A round file a foreign shard still references is kept: the foreign row
+	// A round file a foreign artifact still references is kept: the foreign row
 	// cannot be rewritten by this host, so deleting the file would leave the
 	// other host's rows dangling. That host prunes it.
-	const foreignReferenced = index.foreignReferencedFiles();
+	const foreignReferenced = new Set(
+		describeForeignIndexArtifacts(index.shardRoot, { configuredHostId: hostId }).flatMap((a) => a.roundFiles),
+	);
 
 	const records: RoundRecord[] = [];
 	for (const entry of fs.readdirSync(roundsDir)) {
@@ -174,7 +183,7 @@ export async function pruneRecoveryDuplicates(options: PruneOptions = {}): Promi
 	out(`Duplicate groups with prunable recovered twins: ${plans.length}`);
 	out(`Rounds to prune: ${allPrunes.size} (cutoff: ${new Date(cutoffMs).toISOString()})`);
 	for (const filename of keptForForeign) {
-		out(`  kept (referenced by a foreign shard): ${filename}`);
+		out(`  kept (referenced by a foreign artifact): ${filename}`);
 	}
 	out(apply ? "Mode: APPLY" : "Mode: DRY RUN (pass --apply to delete)");
 
@@ -189,24 +198,37 @@ export async function pruneRecoveryDuplicates(options: PruneOptions = {}): Promi
 		fs.unlinkSync(path.join(roundsDir, filename));
 	}
 
-	// Issue #149: the index rows of the deleted rounds are dropped from this
-	// host's own shard only (the legacy `index.csv` is claimed by the write);
-	// a foreign shard is never rewritten here (D-005).
-	const ownRows = index.readRewriteRows();
-	index.rewriteOwnRows((freshRows) => filterIndexLinesExcludingFilenames(freshRows, allPrunes));
-	const keptRows = filterIndexLinesExcludingFilenames(ownRows, allPrunes);
+	// Issue #158 (unit-009): the index rows of the deleted rounds are dropped
+	// from this host's own artifact only (a legacy index.csv is imported by
+	// the first write, A-2); a foreign artifact is never rewritten here (D-025).
+	// The wholesale rewrite carries the baseline semantics: rows appended after
+	// the snapshot are preserved by the write transaction's re-read.
+	ensureOwnIndexArtifact(roundsDir, { configuredHostId: hostId });
+	const ownRows = readIndexSqliteRows(index.ownArtifactPath);
+	const roundFileOf = (entry: IndexEntry): string => path.basename(indexRoundFileFromPath(entry.filePath));
+	const keptRows = ownRows.filter((entry) => !allPrunes.has(roundFileOf(entry)));
 	if (keptRows.length !== ownRows.length) {
-		out(`Index cleaned: ${index.ownShardPath} (${ownRows.length - keptRows.length} lines removed)`);
+		const toWriteRow = (entry: IndexEntry): IndexSqliteWriteRow => {
+			const row: IndexSqliteWriteRow = { filePath: entry.filePath, vector: entry.vector };
+			if (entry.model !== undefined) row.model = entry.model;
+			if (entry.embeddingInputHash !== undefined) row.embeddingInputHash = entry.embeddingInputHash;
+			return row;
+		};
+		rewriteOwnIndexSqlite(roundsDir, keptRows.map(toWriteRow), {
+			configuredHostId: hostId,
+			baselineEntries: ownRows.map(toWriteRow),
+		});
+		out(`Index cleaned: ${index.ownArtifactPath} (${ownRows.length - keptRows.length} rows removed)`);
 	}
 
 	// The tools fulltext index stays a single artifact (never a shard).
 	const toolIndexPath = ownToolIndexPath(roundsDir, hostId);
 	if (fs.existsSync(toolIndexPath)) {
-		const lines = readIndexLines(toolIndexPath);
+		const lines = readToolIndexLines(toolIndexPath);
 		const kept = lines.filter((line) => !allPrunes.has(line.slice(0, line.indexOf(","))));
 		if (kept.length !== lines.length) {
-			writeIndexLinesAtomic(toolIndexPath, kept);
-			out(`Index cleaned: ${toolIndexPath} (${lines.length - kept.length} lines removed)`);
+			atomicWriteFileSync(toolIndexPath, kept.length > 0 ? `${kept.join("\n")}\n` : "");
+			out(`Index cleaned: ${toolIndexPath} (${lines.length - kept.length} rows removed)`);
 		}
 	}
 
@@ -221,7 +243,9 @@ export async function pruneRecoveryDuplicates(options: PruneOptions = {}): Promi
 	writeBm25Index(bm25Path, buildBm25Index(documents), fs);
 	out(`BM25 index rebuilt: ${documents.length} rounds at ${bm25Path}`);
 	out(`Pruned ${allPrunes.size} duplicate round files.`);
-	reportForeignShards(index, { log: out });
+	reportForeignArtifacts(index.shardRoot, "prune-recovery-duplicates", path.basename(index.ownArtifactPath), hostId, {
+		log: out,
+	});
 }
 
 const isMain = process.argv[1] !== undefined && pathToFileURL(process.argv[1]).href === import.meta.url;

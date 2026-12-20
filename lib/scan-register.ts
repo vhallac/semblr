@@ -77,3 +77,27 @@ export function saveScanCutoff(
 		);
 	} catch {}
 }
+
+/**
+ * Clear the scan register for this session dir (best-effort) — the next scan
+ * of the dir is a full one. Returns true when a register file was removed.
+ *
+ * Issue #158 (unit-008 consumer wiring): when recovery discards a corrupt
+ * embedding-index artifact, the session scan must not trust the old cutoff —
+ * a full re-scan lets the register-driven re-embedding see every round again
+ * (D-010: the register drives re-embedding; the artifact is never truth).
+ */
+export function clearScanCutoff(
+	stateDir: string,
+	sessionDir: string,
+	fsImpl: Pick<typeof fs, "existsSync" | "unlinkSync"> = fs,
+): boolean {
+	const file = scanRegisterPath(stateDir, sessionDir);
+	if (!fsImpl.existsSync(file)) return false;
+	try {
+		fsImpl.unlinkSync(file);
+		return true;
+	} catch {
+		return false;
+	}
+}
