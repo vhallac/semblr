@@ -411,8 +411,8 @@ describe("marker-based fast path (PR-174 R2.F1)", () => {
 });
 
 describe("ensureOwnIndexArtifact — import-connection serialization (PR-174 R3.F2)", () => {
-	// claim: concurrent writers serialize on BEGIN IMMEDIATE; the loser waits and
-	// reaches the in-transaction marker re-check instead of failing immediately
+	// claim: sqlite-embedding-index-EXT-1/E1a/loser-waits-and-skips-via-in-transaction-marker-recheck
+	// claim text: when two adopters race on the first write, the loser waits on the busy timeout instead of failing immediately, and once it holds the write lock it re-checks the import marker inside its transaction and skips the import — the legacy corpus is imported exactly once
 	it("waits on a held write lock instead of failing immediately with database-is-locked", () => {
 		const ownPath = path.join(tempDir, OWN_ARTIFACT);
 		const holder = new DatabaseSync(ownPath, { allowExtension: true });
@@ -437,5 +437,63 @@ describe("ensureOwnIndexArtifact — import-connection serialization (PR-174 R3.
 			holder.exec("ROLLBACK");
 			holder.close();
 		}
+	});
+
+	it("skips the import when the winner's marker lands between the pre-check and BEGIN IMMEDIATE", () => {
+		// Deterministic interleaving of the race's loser-skips half (PR-174 R4.F2):
+		// ensureOwnIndexArtifact probes the CSV candidates through fsImpl between
+		// its pre-transaction marker check and BEGIN IMMEDIATE. Inject the winner's
+		// commit into exactly that window — when the legacy CSV path is probed, a
+		// second connection writes the marker and the imported row in one
+		// transaction and renames the CSV, what a winner committing while this
+		// process was en route to BEGIN IMMEDIATE would have left behind. The
+		// loser's in-transaction re-check must then skip the import: no second
+		// import, no duplicate row, no rename of its own.
+		touchCsv("index.csv", [csvLine([0.1], "aaa111.json:prompt", "m1")]);
+		const legacyCsv = path.join(tempDir, "index.csv");
+		let winnerCommitted = false;
+		const fsImpl = {
+			...fs,
+			existsSync: (p: string) => {
+				if (!winnerCommitted && p === legacyCsv) {
+					winnerCommitted = true;
+					const winner = new DatabaseSync(path.join(tempDir, OWN_ARTIFACT), { allowExtension: true });
+					try {
+						winner.exec("BEGIN IMMEDIATE");
+						winner
+							.prepare(
+								`INSERT INTO index_rows (file_path, label, model, vector, embedding_input_hash)
+								 VALUES (?, ?, ?, ?, ?)`,
+							)
+							.run("aaa111.json:prompt", "prompt", "m1", JSON.stringify([0.1]), null);
+						winner
+							.prepare("INSERT INTO import_marker (id, imported_at, legacy_name) VALUES (1, ?, ?)")
+							.run(new Date().toISOString(), CONVERTED_LEGACY_NAME);
+						winner.exec("COMMIT");
+					} finally {
+						winner.close();
+					}
+					// The winner's post-commit step: the CSV leaves the read path.
+					fs.renameSync(legacyCsv, path.join(tempDir, CONVERTED_LEGACY_NAME));
+					return fs.existsSync(p);
+				}
+				return fs.existsSync(p);
+			},
+		};
+
+		const result = ensureOwnIndexArtifact(tempDir, { ...HOST, fsImpl });
+
+		// The interleaving actually fired — without this guard the test could pass
+		// vacuously if the fsImpl call order changed.
+		expect(winnerCommitted).toBe(true);
+		expect(result.imported).toBe(false);
+		expect(result.importedRows).toBe(0);
+		// Exactly once: only the winner's row, no loser duplicate.
+		expect(readOwnIndexSqlite(tempDir, HOST)).toEqual([
+			{ filePath: "aaa111.json:prompt", vector: [0.1], model: "m1" },
+		]);
+		// The skipped import renames nothing itself — the winner owns the rename.
+		expect(fs.existsSync(legacyCsv)).toBe(false);
+		expect(fs.existsSync(path.join(tempDir, CONVERTED_LEGACY_NAME))).toBe(true);
 	});
 });
