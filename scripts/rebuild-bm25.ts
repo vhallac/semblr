@@ -8,7 +8,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
-import { buildBm25Index, ownBm25IndexPath, roundTextForBm25, writeBm25Index } from "../lib/bm25-index.ts";
+import { openBm25Store, ownBm25SqlitePath, rebuildBm25StoreFromRounds } from "../lib/bm25-store.ts";
 import { resolveScriptConfig, type ScriptConfigOptions } from "../lib/script-config.ts";
 
 export interface RebuildBm25Options extends ScriptConfigOptions {
@@ -26,10 +26,12 @@ export interface RebuildBm25Options extends ScriptConfigOptions {
 export async function runRebuildBm25(options: RebuildBm25Options = {}): Promise<number> {
 	const config = resolveScriptConfig(options);
 	const roundsDir = options.roundsDir ?? config.roundsDir;
-	// Issue #152: the BM25 artifact is the host's own (`index.bm25.<hostId>.json`);
-	// a legacy `index.bm25.json` is adopted by rename on this write (decision 024).
+	// Issue #159 (unit-003): the rebuild targets the host's own SQLite store
+	// (`index.bm25.<hostId>.sqlite`) and is driven by the round files alone
+	// (D-010: the DB is a derived cache, never the source of truth). The whole
+	// document set is replaced in one transaction; no legacy JSON is parsed —
+	// the JSON artifact stays on disk untouched (D-b).
 	const hostId = options.hostname ?? config.hostId;
-	const bm25IndexPath = ownBm25IndexPath(roundsDir, hostId);
 	const out = options.stdout ?? console;
 	const err = options.stderr ?? console;
 	const f = options.fsImpl ?? fs;
@@ -39,20 +41,9 @@ export async function runRebuildBm25(options: RebuildBm25Options = {}): Promise<
 		return 1;
 	}
 
-	const documents = [];
-	for (const fileName of f
-		.readdirSync(roundsDir)
-		.filter((file) => file.endsWith(".json") && !file.startsWith("index"))) {
-		try {
-			const round = JSON.parse(f.readFileSync(path.join(roundsDir, fileName), "utf-8"));
-			documents.push({ fileName, text: roundTextForBm25(round) });
-		} catch (error) {
-			err.error(`Skipping unreadable round ${fileName}: ${error instanceof Error ? error.message : String(error)}`);
-		}
-	}
-
-	writeBm25Index(bm25IndexPath, buildBm25Index(documents), f);
-	out.log(`Rebuilt BM25 index: ${documents.length} rounds at ${bm25IndexPath}`);
+	const store = openBm25Store(roundsDir, { configuredHostId: hostId, fsImpl: f });
+	const rebuilt = rebuildBm25StoreFromRounds(store, roundsDir, { fsImpl: f });
+	out.log(`Rebuilt BM25 index: ${rebuilt} rounds at ${ownBm25SqlitePath(roundsDir, { configuredHostId: hostId })}`);
 	return 0;
 }
 

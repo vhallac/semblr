@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { loadBm25Index, ownBm25IndexPath } from "../lib/bm25-index.ts";
+import { openBm25Store } from "../lib/bm25-store.ts";
 import { computeContentHash } from "../lib/hash.ts";
 import { encodeVectorIndexLine } from "../lib/index-io.ts";
 import { ownSqliteArtifactPath } from "../lib/index-sqlite.ts";
@@ -340,17 +341,16 @@ describe("digest-session script", () => {
 
 		const legacyPath = path.join(roundsDir, "index.bm25.json");
 		expect(fs.existsSync(legacyPath)).toBe(false);
-		const ownPath = ownBm25IndexPath(roundsDir, os.hostname());
-		expect(fs.existsSync(ownPath)).toBe(true);
+		// Issue #159 (unit-003): the own artifact is the host's SQLite store.
+		const store = openBm25Store(roundsDir, { hostname: os.hostname() });
 		const roundFile = `${computeContentHash(userPrompt, responseSequence, [])}.json`;
-		const index = loadBm25Index(ownPath);
-		expect(Object.keys(index.documents)).toContain(roundFile);
+		expect(store.document(roundFile)).toBeDefined();
 	});
 
 	// claim: issue-152/scripts-seed-bm25-from-legacy-in-digest-session/legacy-rows-outside-the-session-survive-the-adopt-on-flush
-	// claim text: on a legacy-only store, digest-session's flushed own BM25 artifact is a superset of the legacy rows — rows for rounds not in the session survive
-	// scenario: a legacy index.bm25.json holds a foreign round row; digest-session ingests a different session — the foreign row exists in the own artifact afterwards and the legacy path is gone
-	it("seeds bm25 from the legacy artifact so foreign rows survive the flush", async () => {
+	// claim text: on a legacy-only store, digest-session's BM25 store carries the legacy rows — rows for rounds not in the session survive the one-time import
+	// scenario: a legacy index.bm25.json holds a foreign round row; digest-session ingests a different session — the foreign row exists in the store afterwards and the legacy file stays on disk (D-b)
+	it("imports the legacy artifact so foreign rows survive into the store", async () => {
 		const root = tmpDir();
 		const sessionFile = path.join(root, "session.jsonl");
 		const roundsDir = path.join(root, "rounds");
@@ -378,12 +378,14 @@ describe("digest-session script", () => {
 			runDigestSession({ sessionFile, roundsDir, apiKey: "key", fetchImpl, stdout: logs.out, stderr: logs.err }),
 		).resolves.toBe(0);
 
-		expect(fs.existsSync(path.join(roundsDir, "index.bm25.json"))).toBe(false);
-		const ownPath = ownBm25IndexPath(roundsDir, os.hostname());
-		const index = loadBm25Index(ownPath);
-		expect(Object.keys(index.documents)).toContain(foreignRoundFile);
+		// The legacy JSON is imported once into the store and left on disk
+		// (D-b: on-disk data files are an operator action); the store carries
+		// every legacy row plus the session's round.
+		expect(fs.existsSync(path.join(roundsDir, "index.bm25.json"))).toBe(true);
+		const store = openBm25Store(roundsDir, { hostname: os.hostname() });
+		expect(store.document(foreignRoundFile)).toBeDefined();
 		const roundFile = `${computeContentHash("bm25 seed legacy", "bm25 seed response", [])}.json`;
-		expect(Object.keys(index.documents)).toContain(roundFile);
+		expect(store.document(roundFile)).toBeDefined();
 	});
 
 	it("leaves round files byte-identical when the atomic write fails", async () => {

@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadOrRebuildBm25Index, ownBm25IndexPath } from "./bm25-index.ts";
+import { openBm25Store, openBm25StoreWithImport } from "./bm25-store.ts";
 import { createRoundFilePath } from "./hash.ts";
 import { ownSqliteArtifactPath } from "./index-sqlite.ts";
 import { loadIndexSqliteMerged } from "./index-sqlite-query.ts";
@@ -474,29 +475,25 @@ describe("runStartupBackfill own-shard read cost (R2.F2, issue #136)", () => {
 		if (!recovered) throw new Error("expected one recovered round");
 		fs.rmSync(path.join(roundsDir, recovered), { force: true });
 		const probe = newProbe();
-		// Real production recovery deps: bm25 upserts against a memoized loader,
-		// one flush per batch, tool-index rows appended per recovered round.
-		const bm25IndexPath = ownBm25IndexPath(roundsDir, HOST_ID);
+		// Real production recovery deps (issue #159 unit-003): bm25 upserts land
+		// in the host's own SQLite store via the lazy shared opener, tool-index
+		// rows are appended per recovered round. The recovery branch's
+		// attribution here is the tool-index row (only indexRecoveredRounds
+		// appends tool rows) plus the recovered status line; the store carrying
+		// the recovered file is asserted as the persisted outcome.
 		const toolIndexPath = ownToolIndexPath(roundsDir, HOST_ID);
-		let cachedBm25: ReturnType<typeof loadOrRebuildBm25Index> | null = null;
+		let cachedStore: ReturnType<typeof openBm25Store> | null = null;
 		const recoveryIndexDeps = createRecoveryIndexDeps({
 			roundsDir,
-			bm25IndexPath,
 			toolIndexPath,
-			// Memoized loader (production shape, issue #137): reads the sidecar
-			// when present and consistent, else rebuilds from the round files on
-			// disk. The recovery branch's attribution here is the tool-index row
-			// (only indexRecoveredRounds appends tool rows) plus the recovered
-			// status line; the bm25 sidecar containing the recovered file is
-			// asserted as the outcome the flush persists.
-			loadBm25Index: () => (cachedBm25 ??= loadOrRebuildBm25Index(bm25IndexPath, roundsDir)),
+			getBm25Store: () => (cachedStore ??= openBm25StoreWithImport(roundsDir, { hostname: HOST_ID })),
 		});
 		await runStartup(probe, sessionDir, { recoveryIndexDeps });
 		// Recovery branch: the recovered-round status fires…
 		expect(probe.statuses).toContainEqual("\u{1f9e0} backfill: recovered 1 round(s) from previous session");
-		// …bm25 carries the recovered file…
-		const bm25Sidecar = JSON.parse(fs.readFileSync(bm25IndexPath, "utf-8"));
-		expect(Object.keys(bm25Sidecar.documents)).toContain(recovered);
+		// …the BM25 store carries the recovered file…
+		const store = openBm25Store(roundsDir, { hostname: HOST_ID });
+		expect(store.document(recovered)).toBeDefined();
 		expect(fs.existsSync(path.join(roundsDir, recovered))).toBe(true);
 		// …and the tool index carries a row for the recovered round's tool call —
 		// tool rows are appended ONLY by the recovery indexing branch (and the
@@ -548,17 +545,15 @@ describe("runStartupBackfill own-shard read cost (R2.F2, issue #136)", () => {
 		const ownArtifact = ownSqliteArtifactPath(roundsDir, { hostname: HOST_ID });
 		fs.writeFileSync(ownArtifact, "this is not a sqlite database\u0000");
 		const probe = newProbe();
-		// Real recovery deps: the recoveredFiles>0 branch indexes the recovered
-		// round (bm25 upsert + flush) like production.
-		const bm25IndexPath = ownBm25IndexPath(roundsDir, HOST_ID);
+		// Real recovery deps (issue #159 unit-003): the recoveredFiles>0 branch
+		// indexes the recovered round into the BM25 store like production.
 		const toolIndexPath = ownToolIndexPath(roundsDir, HOST_ID);
-		let cachedBm25: ReturnType<typeof loadOrRebuildBm25Index> | null = null;
+		let cachedStore: ReturnType<typeof openBm25Store> | null = null;
 		await runStartup(probe, sessionDir, {
 			recoveryIndexDeps: createRecoveryIndexDeps({
 				roundsDir,
-				bm25IndexPath,
 				toolIndexPath,
-				loadBm25Index: () => (cachedBm25 ??= loadOrRebuildBm25Index(bm25IndexPath, roundsDir)),
+				getBm25Store: () => (cachedStore ??= openBm25StoreWithImport(roundsDir, { hostname: HOST_ID })),
 			}),
 		});
 		// The discard was surfaced, the session scan ran full (the old session's

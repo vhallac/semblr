@@ -57,6 +57,10 @@ describe("isSqliteArtifactFilename", () => {
 		expect(isSqliteArtifactFilename("index.cowork.sqlite-journal")).toBe(false);
 		expect(isSqliteArtifactFilename("index-tools.cowork.fulltext.csv")).toBe(false);
 		expect(isSqliteArtifactFilename("index.bm25.cowork.json")).toBe(false);
+		// Issue #159: the BM25 keyword store's SQLite artifact is never an
+		// embedding-index artifact — discovery must not treat it as a foreign
+		// vector shard (it carries a different schema, not index_rows).
+		expect(isSqliteArtifactFilename("index.bm25.cowork.sqlite")).toBe(false);
 		expect(isSqliteArtifactFilename("index.backlog.json")).toBe(false);
 		expect(isSqliteArtifactFilename("index.cowork.sqlite.bak.20260101")).toBe(false);
 		expect(isSqliteArtifactFilename("index.cowork.sqlite.lock")).toBe(false);

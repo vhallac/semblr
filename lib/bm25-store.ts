@@ -405,7 +405,7 @@ const LEGACY_IMPORT_MARKER = "legacyImported";
 /** fs surface needed by the BM25 migration paths. */
 export interface Bm25MigrationFs {
 	existsSync(filePath: string): boolean;
-	readFileSync(filePath: string, encoding: string): string;
+	readFileSync(filePath: string, encoding: BufferEncoding): string;
 	readdirSync(dirPath: string): string[];
 }
 
@@ -485,4 +485,21 @@ export function rebuildBm25StoreFromRounds(
 	}
 	store.rebuild(docs);
 	return docs.length;
+}
+
+/**
+ * Consumer entry for the BM25 write paths (unit-003): open the host's own
+ * store and run the one-time legacy JSON import as part of the first write.
+ * Every BM25 write consumer routes through this — the import marker makes
+ * later calls a no-op, so a host with no legacy JSON pays only the open.
+ * Own-artifact only by construction (D-025): the argument is the rounds
+ * directory, never an artifact path.
+ */
+export function openBm25StoreWithImport(
+	roundsDir: string,
+	opts: OpenBm25StoreOptions & { fsImpl?: Pick<typeof fs, "existsSync" | "mkdirSync" | "readFileSync"> } = {},
+): Bm25Store {
+	const store = openBm25Store(roundsDir, opts);
+	importLegacyBm25Json(store, roundsDir, opts);
+	return store;
 }

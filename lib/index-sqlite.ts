@@ -94,6 +94,10 @@ export interface IndexSqliteFs {
  */
 export function isSqliteArtifactFilename(filename: string): boolean {
 	if (!filename.startsWith("index.") || !filename.endsWith(SQLITE_ARTIFACT_EXTENSION)) return false;
+	// Issue #159: `index.bm25.<hostId>.sqlite` is the BM25 keyword store's
+	// artifact (a different schema, never vector rows) — it is never an
+	// embedding-index artifact of any host, own or foreign.
+	if (filename.startsWith("index.bm25.")) return false;
 	if (filename.endsWith(WAL_SUFFIX) || filename.endsWith(SHM_SUFFIX)) return false;
 	if (BACKUP_PATTERN.test(filename) || LOCK_PATTERN.test(filename) || TMP_PATTERN.test(filename)) return false;
 	return true;

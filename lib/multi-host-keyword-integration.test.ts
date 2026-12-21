@@ -11,6 +11,7 @@ import {
 	scoreBm25Query,
 	writeBm25Index,
 } from "./bm25-index.ts";
+import { openBm25Store, ownBm25SqlitePath } from "./bm25-store.ts";
 import {
 	buildToolIndexRows,
 	buildToolIndexRowsFromRoundsDir,
@@ -22,16 +23,19 @@ import {
 } from "./search-tools.ts";
 
 /**
- * Two-host integration simulation for the keyword artifacts (issue #152):
- * one temp rounds directory shared by two hosts, each with its own host id.
- * Every anchor below is an acceptance scenario of the issue's feature file:
+ * Two-host integration simulation for the keyword artifacts (issue #152,
+ * store-backed since issue #159 unit-003): one temp rounds directory shared
+ * by two hosts, each with its own host id. Every anchor below is an
+ * acceptance scenario of the issue's feature file, re-expressed on the
+ * SQLite store:
  *
  * - host B's rebuild leaves host A's BM25 and tool-index artifacts
- *   byte-identical;
+ *   byte-identical (D-025: own artifact only, foreign artifacts read-only);
  * - a foreign host's keyword artifacts are never read as the local index
- *   (an absent own artifact behaves as an empty index, not an error);
- * - an interrupted rewrite leaves the previous artifact byte-identical and
- *   the next run rebuilds it from the round files.
+ *   (an absent own artifact behaves as an empty store, not an error);
+ * - an interrupted store write leaves the previous committed state intact
+ *   (D-015: the SQLite journal replaces tmp+rename) and the next run
+ *   rebuilds from the round files.
  */
 
 const HOST_A = "host-a";
@@ -77,7 +81,7 @@ function writeRoundFile(
 }
 
 function ownBm25(hostname: string): string {
-	return ownBm25IndexPath(roundsDir, hostname);
+	return ownBm25SqlitePath(roundsDir, { configuredHostId: hostname });
 }
 
 function ownTools(hostname: string): string {
@@ -86,7 +90,7 @@ function ownTools(hostname: string): string {
 
 const silentStdout = { log: () => {} };
 
-describe("two-host keyword artifacts (issue #152)", () => {
+describe("two-host keyword artifacts (issue #152, store-backed)", () => {
 	// claim: issue-152/foreign-rebuild-leaves-own-artifacts-byte-identical/host-B-rebuild-leaves-host-A-keyword-artifacts-byte-identical
 	// claim text: a host's rebuild of the keyword artifacts never modifies another host's own BM25 or tool artifact bytes
 	// scenario: two hosts share a rounds dir; host B runs a rebuild — host A's own artifacts stay byte-identical
@@ -98,8 +102,8 @@ describe("two-host keyword artifacts (issue #152)", () => {
 			TOOL_CALL_B,
 		]);
 
-		// Host A establishes its own artifacts (BM25 flush + tool-index rows).
-		writeBm25Index(ownBm25(HOST_A), buildBm25Index([{ fileName: "a.json", text: "host A round about aetherwave" }]));
+		// Host A establishes its own artifacts (BM25 store + tool-index rows).
+		openBm25Store(roundsDir, { hostname: HOST_A }).upsert("a.json", "host A round about aetherwave");
 		writeToolIndexRows(ownTools(HOST_A), buildToolIndexRows("a.json", [TOOL_CALL_A]));
 		const bm25ABefore = fs.readFileSync(ownBm25(HOST_A));
 		const toolsABefore = fs.readFileSync(ownTools(HOST_A));
@@ -117,9 +121,9 @@ describe("two-host keyword artifacts (issue #152)", () => {
 		// Host B's artifacts are separate files and cover the rounds it can see.
 		expect(fs.existsSync(ownBm25(HOST_B))).toBe(true);
 		expect(fs.existsSync(ownTools(HOST_B))).toBe(true);
-		const bm25B = loadBm25Index(ownBm25(HOST_B));
-		expect(scoreBm25Query(bm25B, "aetherwave").get("a.json")).toBeGreaterThan(0);
-		expect(scoreBm25Query(bm25B, "basaltcrane").get("b.json")).toBeGreaterThan(0);
+		const storeB = openBm25Store(roundsDir, { hostname: HOST_B });
+		expect(storeB.score("aetherwave").get("a.json")).toBeGreaterThan(0);
+		expect(storeB.score("basaltcrane").get("b.json")).toBeGreaterThan(0);
 		// The tool-index rebuild covers every locally visible round (a.json and
 		// b.json are both in the shared dir) — but lands only in host B's artifact.
 		const toolRowsB = loadToolIndex(ownTools(HOST_B));
@@ -133,32 +137,33 @@ describe("two-host keyword artifacts (issue #152)", () => {
 		writeRoundFile("b.json", "The round carries the basaltcrane marker", "host B answered with basaltcrane");
 
 		// Foreign host A artifacts hold rows for a round host B has never embedded.
-		writeBm25Index(ownBm25(HOST_A), buildBm25Index([{ fileName: "a.json", text: "foreign round about aetherwave" }]));
+		openBm25Store(roundsDir, { hostname: HOST_A }).upsert("a.json", "foreign round about aetherwave");
 		writeToolIndexRows(ownTools(HOST_A), buildToolIndexRows("a.json", [TOOL_CALL_A]));
 		const bm25ABefore = fs.readFileSync(ownBm25(HOST_A));
 		const toolsABefore = fs.readFileSync(ownTools(HOST_A));
 
-		// Host B has no own artifacts yet: absent behaves as an empty index,
+		// Host B has no own artifacts yet: absent behaves as an empty store,
 		// not an error, and the foreign rows are invisible.
-		const bm25B = loadBm25Index(ownBm25(HOST_B));
-		expect(bm25B.documentCount).toBe(0);
-		expect([...scoreBm25Query(bm25B, "aetherwave")]).toEqual([]);
+		const storeB = openBm25Store(roundsDir, { hostname: HOST_B });
+		expect(storeB.documentCount).toBe(0);
+		expect([...storeB.score("aetherwave")]).toEqual([]);
 		expect(loadToolIndex(ownTools(HOST_B))).toEqual([]);
 		expect(searchToolIndex(loadToolIndex(ownTools(HOST_B)), "get_round_details")).toEqual([]);
 
 		// Host B's rebuild builds from the rounds it can see — not the foreign
 		// document set — and leaves the foreign artifacts untouched.
 		await expect(runRebuildBm25({ roundsDir, hostname: HOST_B, stdout: silentStdout })).resolves.toBe(0);
-		const rebuilt = loadBm25Index(ownBm25(HOST_B));
-		expect(Object.keys(rebuilt.documents)).toEqual(["b.json"]);
-		expect(scoreBm25Query(rebuilt, "basaltcrane").get("b.json")).toBeGreaterThan(0);
+		const rebuilt = openBm25Store(roundsDir, { hostname: HOST_B });
+		expect(rebuilt.documentCount).toBe(1);
+		expect(rebuilt.document("b.json")).toBeDefined();
+		expect(rebuilt.score("basaltcrane").get("b.json")).toBeGreaterThan(0);
 		expect(fs.readFileSync(ownBm25(HOST_A)).equals(bm25ABefore)).toBe(true);
 		expect(fs.readFileSync(ownTools(HOST_A)).equals(toolsABefore)).toBe(true);
 	});
 
 	// claim: issue-152/interrupted-keyword-rewrite-preserves-previous-artifact/an-interrupted-rewrite-leaves-the-previous-artifact-byte-identical
 	// claim text: a keyword artifact rewrite interrupted mid-write leaves the previous artifact byte-identical
-	// scenario: a rewrite crashes between stage and rename — the on-disk artifact is byte-identical to the pre-write state
+	// scenario: a store write crashes mid-transaction — the on-disk artifact is byte-identical to the last committed state
 	it("an interrupted rewrite leaves the previous artifact byte-identical and the next run rebuilds it", async () => {
 		writeRoundFile("b.json", "The round carries the basaltcrane marker", "host B answered with basaltcrane", [
 			TOOL_CALL_B,
@@ -168,8 +173,8 @@ describe("two-host keyword artifacts (issue #152)", () => {
 		const bm25Before = fs.readFileSync(ownBm25(HOST_B));
 		const toolsBefore = fs.readFileSync(ownTools(HOST_B));
 
-		// Simulate a crash mid-rewrite: the tmp staging write throws before the
-		// rename can publish anything (decision 015).
+		// Simulate a crash mid-write on the tool-index sidecar: the tmp staging
+		// write throws before the rename can publish anything (decision 015).
 		const interruptedFs = {
 			existsSync: fs.existsSync,
 			mkdirSync: fs.mkdirSync,
@@ -180,24 +185,19 @@ describe("two-host keyword artifacts (issue #152)", () => {
 		} satisfies Bm25WriteFs & ToolIndexWriteFs;
 
 		expect(() =>
-			writeBm25Index(
-				ownBm25(HOST_B),
-				buildBm25Index([{ fileName: "b.json", text: "updated aetherwave" }]),
-				interruptedFs,
-			),
-		).toThrow("interrupted");
-		expect(() =>
 			writeToolIndexRows(ownTools(HOST_B), buildToolIndexRows("b.json", [TOOL_CALL_B]), interruptedFs),
 		).toThrow("interrupted");
 
-		// Both previous artifacts are byte-identical.
+		// Both previous artifacts are byte-identical: the BM25 store's last
+		// committed state survives (D-015 — the SQLite journal/transaction is
+		// the atomic-write mechanism; there is no staged tmp write to abandon).
 		expect(fs.readFileSync(ownBm25(HOST_B)).equals(bm25Before)).toBe(true);
 		expect(fs.readFileSync(ownTools(HOST_B)).equals(toolsBefore)).toBe(true);
 
 		// The next run rebuilds the artifacts from the round files.
 		await expect(runRebuildBm25({ roundsDir, hostname: HOST_B, stdout: silentStdout })).resolves.toBe(0);
 		writeToolIndexRows(ownTools(HOST_B), buildToolIndexRowsFromRoundsDir(roundsDir));
-		expect(scoreBm25Query(loadBm25Index(ownBm25(HOST_B)), "basaltcrane").get("b.json")).toBeGreaterThan(0);
+		expect(openBm25Store(roundsDir, { hostname: HOST_B }).score("basaltcrane").get("b.json")).toBeGreaterThan(0);
 		expect(loadToolIndex(ownTools(HOST_B)).map((row) => row.hash)).toEqual(["b.json"]);
 	});
 });

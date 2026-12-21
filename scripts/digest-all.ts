@@ -15,15 +15,8 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
-import {
-	deleteBm25Round,
-	LEGACY_BM25_FILENAME,
-	loadBm25Index,
-	ownBm25IndexPath,
-	roundTextForBm25,
-	upsertBm25Round,
-	writeBm25Index,
-} from "../lib/bm25-index.ts";
+import { roundTextForBm25 } from "../lib/bm25-index.ts";
+import { type Bm25Store, openBm25StoreWithImport } from "../lib/bm25-store.ts";
 import { type EmbeddingModelRegistry, embedText } from "../lib/embed.ts";
 import {
 	classifyRoundCoverage,
@@ -266,11 +259,15 @@ export async function runDigestAll(options: DigestAllOptions = {}): Promise<numb
 	// sweep reads the merged view of every artifact but writes only its own artifact.
 	// Issue #149 (OI-6): the own shard is named after the resolved host id.
 	const hostId = options.hostname ?? config.hostId;
-	// Issue #152: the keyword artifacts are the host's own
-	// (`index.bm25.<hostId>.json`, `index-tools.<hostId>.fulltext.csv`); a legacy
-	// artifact is adopted by rename on the first rewrite (decision 024).
-	const bm25IndexPath = ownBm25IndexPath(roundsDir, hostId);
-	const bm25LegacyPath = path.join(roundsDir, LEGACY_BM25_FILENAME);
+	// Issue #159 (unit-003): the BM25 artifact is the host's own SQLite store
+	// (`index.bm25.<hostId>.sqlite`), opened lazily at the first mutated round —
+	// which also triggers the one-time legacy-JSON import. The JSON writer is
+	// never called from this path, and a no-op run never creates the artifact.
+	let bm25Store: Bm25Store | null = null;
+	const getBm25Store = (): Bm25Store => {
+		bm25Store ??= openBm25StoreWithImport(roundsDir, { configuredHostId: hostId });
+		return bm25Store;
+	};
 	const out = options.stdout ?? console;
 	const err = options.stderr ?? console;
 	const f = options.fsImpl ?? fs;
@@ -481,21 +478,11 @@ export async function runDigestAll(options: DigestAllOptions = {}): Promise<numb
 	for (const target of queuedFiles) {
 		for (const stale of staleMatchesByTarget.get(target) ?? []) staleFilesForQueued.add(stale);
 	}
-	// Issue #139: hoist the derived-index state the per-round path used to reload.
-	// BM25 is loaded once here, upserted in memory inside processRound, and
-	// flushed exactly once after the batch (mirroring indexRecoveredRounds'
-	// flushBm25 seam, lib/session-backfill.ts). The tool-index and vector-index
-	// sets are seeded once and updated in memory as rows are appended/replaced,
-	// so processRound never re-parses the SQLite artifacts or the tool index per round.
-	let bm25Index = loadBm25Index(bm25IndexPath, f);
-	// Issue #152 F2: seed-from-legacy — when the host has no own BM25 artifact
-	// yet but a legacy `index.bm25.json` exists, load the legacy content into
-	// memory before any upserts so the flushed artifact is a superset of the
-	// legacy content (the adopt-on-flush rename is then immediately followed
-	// by a publishing write that keeps every legacy row, even on a no-op run).
-	if (!f.existsSync(bm25IndexPath) && f.existsSync(bm25LegacyPath)) {
-		bm25Index = loadBm25Index(bm25LegacyPath, f);
-	}
+	// Issue #139: the derived-index state the per-round path used to reload.
+	// The tool-index and vector-index sets are seeded once and updated in memory
+	// as rows are appended/replaced, so processRound never re-parses index.csv
+	// or the tool index per round. BM25 (issue #159 unit-003) needs no seed:
+	// the store is the durable artifact, opened lazily by getBm25Store.
 	const toolIndexPath = ownToolIndexPath(roundsDir, hostId);
 	const toolIndexedRounds = loadToolIndexedRoundFiles(toolIndexPath, f);
 	// Seed the in-memory indexed/mismatched sets from the one index load and
@@ -662,12 +649,13 @@ export async function runDigestAll(options: DigestAllOptions = {}): Promise<numb
 		const roundTmpPath = `${roundPath}.tmp.${process.pid}`;
 		f.writeFileSync(roundTmpPath, JSON.stringify(round, null, 2));
 		f.renameSync(roundTmpPath, roundPath);
-		// Issue #139: BM25 is loaded once at run start and mutated in memory here;
-		// the file is flushed exactly once after the batch (below), mirroring the
-		// flushBm25 seam of indexRecoveredRounds (lib/session-backfill.ts).
-		upsertBm25Round(bm25Index, roundFile, roundTextForBm25(round));
+		// Issue #159 (unit-003): BM25 upserts land in the host's own SQLite
+		// store — one short transaction per round (D-015), no in-memory index
+		// and no batch flush; the JSON writer is never called from this path.
+		const store = getBm25Store();
+		store.upsert(roundFile, roundTextForBm25(round));
 		for (const staleFile of staleFiles) {
-			deleteBm25Round(bm25Index, staleFile);
+			store.delete(staleFile);
 		}
 		for (const staleFile of staleFiles) {
 			f.unlinkSync(path.join(roundsDir, staleFile));
@@ -844,11 +832,10 @@ export async function runDigestAll(options: DigestAllOptions = {}): Promise<numb
 	await Promise.all(workers);
 	const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
 
-	// Issue #139: flush the in-memory BM25 index once for the whole batch,
-	// mirroring the flushBm25 seam of indexRecoveredRounds (lib/session-backfill.ts).
-	// A crash before this write self-heals on the next run: the load path is
-	// non-writing (PR #138) and round files are the source of truth.
-	writeBm25Index(bm25IndexPath, bm25Index, f);
+	// Issue #159 (unit-003): no BM25 flush — every store upsert/delete above is
+	// already committed (D-015). Round files remain the source of truth (D-010):
+	// a crash mid-batch leaves committed store state consistent, and the next
+	// run re-derives anything missing.
 
 	// Issue #158 (unit-018): flush the buffered rows once for the whole batch —
 	// one wholesale rewrite of the own SQLite artifact per run, mirroring the

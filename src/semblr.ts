@@ -21,9 +21,8 @@ import {
 	ownBm25IndexPath,
 	roundTextForBm25,
 	scoreBm25Query,
-	upsertBm25Round,
-	writeBm25Index,
 } from "../lib/bm25-index.ts";
+import { type Bm25Store, openBm25StoreWithImport } from "../lib/bm25-store.ts";
 import {
 	buildCheckpointSectionContent,
 	buildContextPreamble,
@@ -382,11 +381,19 @@ export function appendToIndex(filePath: string, vector: number[], model?: string
 }
 
 let searchBm25Index: ReturnType<typeof loadOrRebuildBm25Index> | null = null;
+// Issue #159 (unit-003): BM25 writes go through the host's own SQLite store —
+// the lazy handle doubles as the one-time legacy-JSON import trigger (the
+// host's first round write runs it). The read path below still serves the
+// legacy JSON index; read-side routing is unit-004.
+let bm25Store: Bm25Store | null = null;
+
+function getBm25Store(): Bm25Store {
+	bm25Store ??= openBm25StoreWithImport(ROUNDS_DIR, { configuredHostId: SEMBLR_CONFIG.hostId });
+	return bm25Store;
+}
 
 function upsertRoundInBm25Index(fileName: string, roundData: RoundData): void {
-	const index = loadSearchBm25Index();
-	upsertBm25Round(index, fileName, roundTextForBm25(roundData));
-	writeBm25Index(BM25_INDEX_PATH, index);
+	getBm25Store().upsert(fileName, roundTextForBm25(roundData));
 }
 
 function loadSearchBm25Index() {
@@ -1369,9 +1376,8 @@ export default function (pi: ExtensionAPI) {
 			promptNoiseOptions: PROMPT_NOISE_CLEANUP,
 			recoveryIndexDeps: createRecoveryIndexDeps({
 				roundsDir: ROUNDS_DIR,
-				bm25IndexPath: BM25_INDEX_PATH,
 				toolIndexPath: TOOLS_INDEX_PATH,
-				loadBm25Index: loadSearchBm25Index,
+				getBm25Store,
 			}),
 			appendToIndex,
 			// R2.F2 (PR !160 review): the own artifact is read lazily — only when the
