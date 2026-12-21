@@ -11,7 +11,7 @@ jobs:
           fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "24"
       # Biome is an external dependency: it is not installed from npm.
       # The version is derived from biome.json's $schema so there is a single
       # place to change it (run `biome migrate` there after upgrading).
