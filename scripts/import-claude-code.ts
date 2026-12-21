@@ -21,6 +21,7 @@ import { atomicWriteFileSync } from "../lib/atomic-write.ts";
 import { type ClaudeRound, claudeRoundFileName, parseClaudeCodeJsonl } from "../lib/claude-code.ts";
 import { type EmbeddingModelRegistry, embedText, normalize } from "../lib/embed.ts";
 import { indexRoundFileFromPath } from "../lib/index-io.ts";
+import { ensureOwnIndexArtifact } from "../lib/index-sqlite-adopt.ts";
 import { loadIndexSqliteMerged } from "../lib/index-sqlite-query.ts";
 import {
 	resolveScriptApiKey,
@@ -28,6 +29,7 @@ import {
 	resolveScriptIndexContext,
 	resolveScriptModelRegistry,
 	type ScriptConfigOptions,
+	type ScriptIndexFs,
 	scriptEmbeddingConfig,
 } from "../lib/script-config.ts";
 
@@ -75,6 +77,8 @@ export interface ImportClaudeCodeOptions extends ScriptConfigOptions {
 	stdout?: Pick<typeof console, "log">;
 	stderr?: Pick<typeof console, "error">;
 	fsImpl?: typeof fs;
+	/** fs seam for the shard reads/writes and the shard lock (tests). */
+	indexFsImpl?: ScriptIndexFs;
 }
 
 export async function runImportClaudeCode(options: ImportClaudeCodeOptions = {}): Promise<number> {
@@ -153,6 +157,14 @@ export async function runImportClaudeCode(options: ImportClaudeCodeOptions = {})
 	);
 
 	if (dryRun || newRounds.length === 0) return 0;
+
+	// PR-174 R2.F1: the script's first write must not create a bare artifact.
+	// Mirrors scripts/digest-session.ts — ensureOwnIndexArtifact runs before the
+	// first appendRow, so the own artifact carries its import_marker (and any
+	// legacy CSV is adopted). Without it, every later ensureOwnIndexArtifact
+	// call hits the healthy-artifact early return and the legacy corpus is
+	// stranded forever.
+	ensureOwnIndexArtifact(index.shardRoot, { configuredHostId: config.hostId, fsImpl: options.indexFsImpl });
 
 	f.mkdirSync(roundsDir, { recursive: true });
 	let completed = 0;

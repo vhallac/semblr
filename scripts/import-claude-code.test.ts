@@ -1,9 +1,12 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { claudeRoundFileName } from "../lib/claude-code.ts";
+import { encodeVectorIndexLine } from "../lib/index-io.ts";
 import { ownSqliteArtifactPath } from "../lib/index-sqlite.ts";
+import { CONVERTED_LEGACY_NAME } from "../lib/index-sqlite-adopt.ts";
 import { readIndexSqliteRows } from "../lib/index-sqlite-write.ts";
 import { isMainModule, runImportClaudeCode } from "./import-claude-code.ts";
 
@@ -210,6 +213,58 @@ describe("import-claude-code script", () => {
 		expect(logs.stdout.join("\n")).toContain("📂 Found 1 Claude Code JSONL files");
 		expect(logs.stdout.join("\n")).toContain("📊 Parsed rounds: 1");
 		expect(logs.stdout.join("\n")).toContain("✅ Done");
+	});
+
+	it("first write creates the own artifact with its import marker and adopts a legacy CSV (PR-174 R2.F1)", async () => {
+		const root = tmpDir();
+		const projectsDir = path.join(root, "projects");
+		fs.mkdirSync(projectsDir, { recursive: true });
+		const roundsDir = path.join(root, "rounds");
+		fs.mkdirSync(roundsDir, { recursive: true });
+		const logs = logger();
+
+		// A legacy corpus the script's first write must never strand: before the
+		// fix, the first appendRow created a bare artifact (no import_marker) and
+		// every later ensureOwnIndexArtifact early-returned on the healthy check.
+		fs.writeFileSync(
+			path.join(roundsDir, "index.csv"),
+			`${encodeVectorIndexLine([0.9, 0.8], "oldround.json:prompt", "m1")}\n`,
+		);
+
+		writeClaudeJsonl(path.join(projectsDir, "session.jsonl"), [validUserEntry(), validAssistantEntry()]);
+
+		await expect(
+			runImportClaudeCode({
+				projectsDir,
+				roundsDir,
+				apiKey: "key",
+				fetchImpl: embeddingFetch([
+					[0.1, 0.2],
+					[0.3, 0.4],
+				]),
+				concurrency: 1,
+				stdout: logs.out,
+				stderr: logs.err,
+			}),
+		).resolves.toBe(0);
+
+		// The artifact the script created carries the import marker — not a bare
+		// artifact.
+		const db = new DatabaseSync(ownSqliteArtifactPath(roundsDir), { readOnly: true });
+		try {
+			expect(db.prepare("SELECT 1 AS present FROM import_marker WHERE id = 1").get()).toBeDefined();
+		} finally {
+			db.close();
+		}
+
+		// The legacy corpus was imported (its row is visible) and renamed out of
+		// the read path.
+		const filePaths = readIndexSqliteRows(ownSqliteArtifactPath(roundsDir))
+			.map((row) => row.filePath)
+			.sort();
+		expect(filePaths).toContain("oldround.json:prompt");
+		expect(fs.existsSync(path.join(roundsDir, "index.csv"))).toBe(false);
+		expect(fs.existsSync(path.join(roundsDir, CONVERTED_LEGACY_NAME))).toBe(true);
 	});
 
 	it("respects limit option", async () => {
