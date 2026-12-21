@@ -22,7 +22,7 @@ The guard lives at the call site in `scripts/digest-all.ts`, not inside `lib/ind
 
 **Orphan preservation does not survive a discarded artifact.** The SQLite
 migration added an absent/corrupt own-artifact recovery path: a corrupt store
-is discarded outright (file plus `-wal`/`-shm` sidecars removed, no salvage,
+is discarded outright (file plus `-wal`/`-shm`/`-journal` sidecars removed, no salvage,
 no quarantine) and treated as empty, then rebuilt forward from the just-file
 scan register (D-010). Orphan rows that are not reproducible from the scan
 register are **forfeited** — there is no recovery source for them once the

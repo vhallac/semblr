@@ -34,9 +34,10 @@ tmp+rename is replaced by SQLite's transactional journal for the
 - **The lockfile protocol goes with it.** The CSV-era `appendLineWithLock`
   (lockfile + tmp+rename per append) is retired for the DB artifact; SQLite
   serializes writers itself.
-- **Sidecars are recognized, never written as artifacts.** The `-wal` and
-  `-shm` files SQLite may produce beside the database are excluded from
-  artifact discovery and removed together with the artifact on discard.
+- **Sidecars are recognized, never written as artifacts.** The `-wal`,
+  `-shm`, and `-journal` files SQLite may produce beside the database are
+  excluded from artifact discovery and removed together with the artifact
+  on discard.
 
 The rule stands unchanged for every non-DB file: BM25 sidecar writes, tool-index
 writes, round-file writes, and stats flushes still use tmp+rename (or their

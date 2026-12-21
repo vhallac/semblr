@@ -1,6 +1,6 @@
 # 033 — SQLite per-host embedding-index artifact
 
-**Status:** proposed
+**Status:** accepted
 
 ## Context
 
@@ -63,8 +63,8 @@ the shard model (023/024/025 as amended); the artifact format is new:
   once via the `import_marker` in the same transaction; the CSV is renamed
   to `*.converted` after commit.
 - **Durability is the database's** (015 amendment): transactions replace
-  tmp+rename and the CSV lockfile for this artifact; `-wal`/`-shm` sidecars
-  are excluded from discovery and removed on discard.
+  tmp+rename and the CSV lockfile for this artifact; `-wal`/`-shm`/`-journal`
+  sidecars are excluded from discovery and removed on discard.
 - **Recovery:** absent/corrupt own artifact (unreadable file, or no
   `index_rows` table) is discarded and rebuilt forward from the just-file
   scan register (D-010); orphan rows not reproducible from the register are

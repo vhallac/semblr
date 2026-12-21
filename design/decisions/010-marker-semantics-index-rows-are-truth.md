@@ -1,6 +1,6 @@
 # 010 — Marker semantics: index rows are retrieval truth
 
-**Status:** accepted
+**Status:** accepted (amended for SQLite — PR #174 R5.F1: rows-are-truth redefined to SQLite store rows; see Amendment)
 
 ## Context
 The `promptEmbedding` field in round JSON files was historically treated as a "done" signal — both the startup pending count and embed-deferral logic keyed on its absence. However, this field is derived state written after index rows are appended. A crash between row append and marker write leaves a round with current-model index rows but no marker; a marker written without rows (impossible under normal ordering, but possible if a path writes the marker without writing rows) would look "done" while lacking retrieval data.
@@ -22,3 +22,20 @@ Both startup backfill (`planStartupPendingScan` + `embedRecoveredRounds`) and th
 - Rounds with mixed rows (some current, some mismatched) are treated as not covered — matching the sweep's reindex-on-any-mismatch behavior.
 - A marker present with rows missing or stale is a real retrieval gap: the round is pending, embedded or deferred like any uncovered round. The marker is never read as a done-signal.
 - The inline embed pass's per-run label-guard snapshot counts only current-model rows (legacy model-less rows count as current): a stale-model row does not suppress the current-model row the scan says is missing (decision 006 same-model idempotence is preserved).
+
+## Amendment (issue #158 — SQLite artifact; PR #174 R5.F1)
+
+**"Rows" means SQLite store rows.** Retrieval truth is the `index_rows`
+rows of the per-host artifact set — `index.<hostId>.sqlite`, read as the
+merged set across every discovered artifact (decisions 023/033) — not
+`index.csv` lines. The predicates keep their shape:
+
+- A round covered by current-model store rows is **not counted pending**
+  even when the marker is missing.
+- A marker present with rows missing is a real gap and is re-embedded.
+- Only a missing marker (with rows present) is healed from the `:response`
+  row vector — zero API calls.
+
+The accepted invariants are preserved verbatim: the rows are the truth and
+the `promptEmbedding` marker is derived state, never a done-signal; startup
+backfill and the sweep agree by construction on the row-based predicate.
