@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe, expect, it } from "vitest";
-import { LEGACY_BM25_FILENAME, ownBm25IndexPath } from "./bm25-index.ts";
+import { LEGACY_BM25_FILENAME } from "./bm25-index.ts";
 import { openBm25Store, openBm25StoreWithImport } from "./bm25-store.ts";
 import { createRecoveryIndexDeps } from "./recovery-index-deps.ts";
 import { loadToolIndex, toolIndexPathForRoundsDir } from "./search-tools.ts";
@@ -49,7 +49,7 @@ describe("createRecoveryIndexDeps (issue #159 unit-003: store-backed wiring)", (
 		// The JSON writer is never called from a recovery path: no legacy or
 		// own JSON artifact exists after the batch.
 		expect(fs.existsSync(path.join(roundsDir, LEGACY_BM25_FILENAME))).toBe(false);
-		expect(fs.existsSync(ownBm25IndexPath(roundsDir, "test-host"))).toBe(false);
+		expect(fs.existsSync(path.join(roundsDir, "index.bm25.test-host.json"))).toBe(false);
 		expect(fs.readdirSync(roundsDir).filter((file) => file.endsWith(".json") && file.startsWith("index"))).toEqual(
 			[],
 		);
@@ -71,6 +71,6 @@ describe("createRecoveryIndexDeps (issue #159 unit-003: store-backed wiring)", (
 
 		expect(report.bm25Indexed).toBe(0);
 		expect(opens).toBe(0);
-		expect(fs.existsSync(ownBm25IndexPath(roundsDir, "test-host"))).toBe(false);
+		expect(fs.existsSync(path.join(roundsDir, "index.bm25.test-host.json"))).toBe(false);
 	});
 });

@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { buildBm25Index, writeBm25Index } from "./bm25-index.ts";
+import { buildBm25Index } from "./bm25-index.ts";
 import { type Bm25Store, importLegacyBm25Json, openBm25Store, rebuildBm25StoreFromRounds } from "./bm25-store.ts";
 
 let tempDir: string;
@@ -39,7 +39,7 @@ describe("one-time legacy JSON import (extension 5.a)", () => {
 	//   Then the legacy content is imported into the SQLite store
 	//   And a second BM25 write does not import again
 	it("imports the legacy JSON index on the first write and never parses it again", () => {
-		writeBm25Index(path.join(tempDir, "index.bm25.json"), buildBm25Index(LEGACY_DOCS));
+		fs.writeFileSync(path.join(tempDir, "index.bm25.json"), JSON.stringify(buildBm25Index(LEGACY_DOCS)));
 
 		const store = openStore("cowork");
 		// First BM25 write: the legacy content is imported into the store...
@@ -64,9 +64,12 @@ describe("one-time legacy JSON import (extension 5.a)", () => {
 	});
 
 	it("imports from the per-host JSON artifact when present (D-c)", () => {
-		writeBm25Index(path.join(tempDir, "index.bm25.cowork.json"), buildBm25Index(LEGACY_DOCS));
+		fs.writeFileSync(path.join(tempDir, "index.bm25.cowork.json"), JSON.stringify(buildBm25Index(LEGACY_DOCS)));
 		// The pre-host-era legacy file must not shadow the per-host artifact.
-		writeBm25Index(path.join(tempDir, "index.bm25.json"), buildBm25Index([{ fileName: "old.json", text: "stale" }]));
+		fs.writeFileSync(
+			path.join(tempDir, "index.bm25.json"),
+			JSON.stringify(buildBm25Index([{ fileName: "old.json", text: "stale" }])),
+		);
 
 		const store = openStore("cowork");
 		expect(importLegacyBm25Json(store, tempDir, { configuredHostId: "cowork" })).toBe(true);

@@ -94,7 +94,9 @@ it("bounds query heap growth across corpus sizes", () => {
 	};
 
 	const gcMock = vi.fn();
-	Object.defineProperty(globalThis, "gc", { value: gcMock, configurable: true });
+	if (typeof (globalThis as { gc?: unknown }).gc !== "function") {
+		Object.defineProperty(globalThis, "gc", { value: gcMock, configurable: true });
+	}
 
 	let growthSmall = 0;
 	let growthLarge = 0;
@@ -103,7 +105,9 @@ it("bounds query heap growth across corpus sizes", () => {
 		growthSmall = measureHeapGrowth();
 		growthLarge = measureHeapGrowth();
 	} finally {
-		delete (globalThis as { gc?: unknown }).gc;
+		if (typeof (globalThis as { gc?: unknown }).gc === "function" && (globalThis as { gc?: unknown }).gc === gcMock) {
+			delete (globalThis as { gc?: unknown }).gc;
+		}
 	}
 
 	if (growthSmall < 0) {

@@ -1,6 +1,4 @@
 import * as fs from "node:fs";
-import * as path from "node:path";
-import { atomicWriteFileSync } from "./atomic-write.ts";
 import type { RoundData } from "./round-data.ts";
 
 const BM25_VERSION = 1;
@@ -19,26 +17,13 @@ export interface Bm25Index {
 	documents: Record<string, Bm25Document>;
 }
 
-/** Legacy BM25 artifact name, adopted by rename on first write (decision 024). */
+/**
+ * Legacy BM25 artifact name, read exactly once by the one-time importer
+ * (lib/bm25-store.ts `importLegacyBm25Json`, decision D-c/D-e). The runtime
+ * JSON reader/writer/adoption surface was deleted in issue #159 unit-005;
+ * on-disk legacy JSON files are left in place (D-b — operator action).
+ */
 export const LEGACY_BM25_FILENAME = "index.bm25.json";
-
-/**
- * Legacy artifact path — superseded by `ownBm25IndexPath` (issue #152); kept
- * until every caller routes to the host's own artifact (units 005/006).
- */
-export function bm25IndexPathForRoundsDir(roundsDir: string): string {
-	return path.join(roundsDir, LEGACY_BM25_FILENAME);
-}
-
-/**
- * Path of the host's own BM25 artifact (`index.bm25.<hostId>.json`, issue #152).
- * The host id is resolved by the caller (`resolveHostId`, lib/host-id.ts) and
- * is only ever used as a filename component — the artifact format is unchanged
- * (assumption A-2).
- */
-export function ownBm25IndexPath(roundsDir: string, hostId: string): string {
-	return path.join(roundsDir, `index.bm25.${hostId}.json`);
-}
 
 function stemToken(token: string): string {
 	if (token.length > 5 && token.endsWith("ing")) return token.slice(0, -3);
@@ -147,16 +132,13 @@ export function buildBm25Index(rounds: Array<{ fileName: string; text: string }>
 	return refreshStats(index);
 }
 
-export function upsertBm25Round(index: Bm25Index, fileName: string, text: string): Bm25Index {
-	index.documents[fileName] = documentFromText(text);
-	return refreshStats(index);
-}
-
-export function deleteBm25Round(index: Bm25Index, fileName: string): Bm25Index {
-	delete index.documents[fileName];
-	return refreshStats(index);
-}
-
+/**
+ * Parse a legacy BM25 JSON artifact. This is the SOLE surviving JSON parser
+ * (decision D-e): the one-time importer (lib/bm25-store.ts
+ * `importLegacyBm25Json`) reads the legacy artifact exactly once per host.
+ * No runtime path reads or writes a JSON BM25 artifact anymore (issue #159
+ * unit-005) — the SQLite store is the only BM25 artifact.
+ */
 export function loadBm25Index(
 	indexPath: string,
 	fsImpl: Pick<typeof fs, "existsSync" | "readFileSync"> = fs,
@@ -174,93 +156,6 @@ export function loadBm25Index(
 	} catch {
 		return buildBm25Index([]);
 	}
-}
-
-export function loadOrRebuildBm25Index(
-	indexPath: string,
-	roundsDir: string,
-	fsImpl: Pick<typeof fs, "existsSync" | "mkdirSync" | "readFileSync" | "readdirSync" | "writeFileSync"> = fs,
-): Bm25Index {
-	const roundFileNames = fsImpl.existsSync(roundsDir)
-		? fsImpl.readdirSync(roundsDir).filter((file) => file.endsWith(".json") && !file.startsWith("index"))
-		: [];
-	if (fsImpl.existsSync(indexPath)) {
-		try {
-			const parsed = JSON.parse(fsImpl.readFileSync(indexPath, "utf-8")) as Partial<Bm25Index>;
-			const documents = parsed.documents;
-			if (
-				isBm25Documents(documents) &&
-				roundFileNames.length === Object.keys(documents).length &&
-				roundFileNames.every((fileName) => fileName in documents)
-			) {
-				return loadBm25Index(indexPath, fsImpl);
-			}
-		} catch {
-			// Rebuild invalid sidecars from the source round files below.
-		}
-	}
-
-	const rounds: Array<{ fileName: string; text: string }> = [];
-	if (roundFileNames.length > 0) {
-		for (const fileName of roundFileNames) {
-			try {
-				const round = JSON.parse(fsImpl.readFileSync(path.join(roundsDir, fileName), "utf-8")) as RoundData;
-				rounds.push({ fileName, text: roundTextForBm25(round) });
-			} catch {
-				// Ignore unreadable round files, matching the standalone rebuild command.
-			}
-		}
-	}
-
-	// Deliberately NOT persisted here (issue #137 / PR !138 F1): the write is
-	// left to the caller's explicit flush so a recovery batch commits the
-	// index file exactly once, even when the load itself rebuilt it. Callers
-	// that never flush keep the rebuilt index in memory only — queries are
-	// still consistent because the in-memory index matches the round files.
-	return buildBm25Index(rounds);
-}
-
-/** fs surface needed to flush a BM25 artifact: adoption checks plus the atomic tmp+rename write. */
-export type Bm25WriteFs = Pick<typeof fs, "existsSync" | "mkdirSync" | "writeFileSync" | "renameSync">;
-
-/**
- * Adopt a legacy `index.bm25.json` into the host's own artifact path by
- * rename (decision 024): on the first write to a path other than the legacy
- * one, when the legacy artifact exists and the target does not, the legacy
- * file is renamed to the target — an atomic same-directory rename (decision
- * 015). The flushed index is a superset of the legacy content (the caller
- * loaded the legacy artifact before upserting its rounds), so the rename is
- * immediately followed by the publishing write. A host that already owns its
- * artifact leaves the legacy file untouched (POSIX rename overwrites, so
- * renaming would clobber the host's own artifact). A lost adoption race (the
- * legacy file was claimed by another host between the check and the rename)
- * is swallowed: the host proceeds with its own artifact.
- */
-function adoptLegacyBm25Index(indexPath: string, fsImpl: Bm25WriteFs): boolean {
-	if (path.basename(indexPath) === LEGACY_BM25_FILENAME) return false;
-	const legacyPath = path.join(path.dirname(indexPath), LEGACY_BM25_FILENAME);
-	if (!fsImpl.existsSync(legacyPath) || fsImpl.existsSync(indexPath)) return false;
-	try {
-		fsImpl.renameSync(legacyPath, indexPath);
-		return true;
-	} catch {
-		// Lost the adoption race: the legacy file is gone (claimed by another
-		// host) — proceed with the host's own artifact.
-		return false;
-	}
-}
-
-/**
- * Flush a BM25 index atomically (decision 015): the content is staged to a
- * sibling tmp file (`<target>.tmp.<pid>`) and renamed over the target, so
- * concurrent readers never see a partial artifact and a crash mid-write
- * leaves the previous artifact byte-identical. In-place `writeFileSync` of
- * the artifact is gone (issue #152; decision 015 already named BM25 writes).
- */
-export function writeBm25Index(indexPath: string, index: Bm25Index, fsImpl: Bm25WriteFs = fs): void {
-	fsImpl.mkdirSync(path.dirname(indexPath), { recursive: true });
-	adoptLegacyBm25Index(indexPath, fsImpl);
-	atomicWriteFileSync(indexPath, `${JSON.stringify(refreshStats(index), null, 2)}\n`, fsImpl);
 }
 
 export function scoreBm25Query(index: Bm25Index, query: string): Map<string, number> {

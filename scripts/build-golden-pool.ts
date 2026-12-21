@@ -2,13 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
-import {
-	type Bm25Index,
-	bm25IndexPathForRoundsDir,
-	loadOrRebuildBm25Index,
-	ownBm25IndexPath,
-	roundTextForBm25,
-} from "../lib/bm25-index.ts";
+import { type Bm25Index, buildBm25Index, roundTextForBm25 } from "../lib/bm25-index.ts";
 import { gatherSessionFiles, parseArgValue, readCorpusRounds } from "../lib/eval-corpus.ts";
 import {
 	collectReplayableGoldenUniverse,
@@ -247,18 +241,17 @@ export async function runBuildGoldenPool(options: RunBuildGoldenPoolOptions = {}
 	const index = loadIndexSqliteMerged(roundsDir, { hostname: hostId, warn: (message) => err.error(message) });
 	out.log(`Corpus shards read: ${describeShardSet(shardNames(shards))}`);
 	// Issue #165 SC-6: the lexical candidate channel ranks with production BM25.
-	// Prefer the host's own BM25 artifact with a legacy fallback, exactly like
-	// the eval path (eval-retrieval.ts); otherwise rebuild deterministically in
-	// memory from the round files. Nothing is ever written here.
+	// Issue #159 unit-005: the JSON artifact surface is retired — the index is
+	// rebuilt deterministically in memory from the round files (round files are
+	// truth, D-010). Nothing is ever written here.
 	let bm25Index: Bm25Index | null = null;
 	try {
-		let bm25Path = ownBm25IndexPath(roundsDir, hostId);
-		if (!fsImpl.existsSync(bm25Path)) {
-			const legacyBm25Path = bm25IndexPathForRoundsDir(roundsDir);
-			if (fsImpl.existsSync(legacyBm25Path)) bm25Path = legacyBm25Path;
-		}
-		const loaded = loadOrRebuildBm25Index(bm25Path, roundsDir, fsImpl);
-		bm25Index = loaded.documentCount > 0 ? loaded : null;
+		const built = buildBm25Index(
+			[...rounds.entries()]
+				.filter(([fileName]) => !fileName.startsWith("index"))
+				.map(([fileName, round]) => ({ fileName, text: roundTextForBm25(round) })),
+		);
+		bm25Index = built.documentCount > 0 ? built : null;
 	} catch {
 		bm25Index = null;
 	}

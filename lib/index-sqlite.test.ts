@@ -116,13 +116,26 @@ describe("discoverIndexArtifacts", () => {
 		touch("index.cowork.sqlite-journal");
 		touch("index.cowork-journal");
 		touch("index-tools.cowork.fulltext.csv");
-		touch("index.bm25.cowork.json");
 		touch("index.backlog.json");
 		touch("index.cowork.sqlite.bak.20260101");
 		touch("index.cowork.lock");
 		touch("index.cowork.sqlite.tmp.123");
 		const names = discoverIndexArtifacts(tempDir).map((artifact) => artifact.name);
 		expect(names).toEqual(["index.cowork.sqlite"]);
+	});
+
+	it("classifies a leftover BM25 JSON artifact as an inert legacy artifact (issue #159 unit-005)", () => {
+		// The JSON artifact name is no longer special-cased in discovery: the
+		// runtime JSON surface is retired, and a leftover legacy file is
+		// discovered as a legacy artifact — no read surface consumes legacy
+		// artifacts (merged reads, snapshots, and eval all filter them out).
+		touch("index.cowork.sqlite");
+		touch("index.bm25.cowork.json");
+		const pairs = discoverIndexArtifacts(tempDir).map((artifact) => [artifact.name, artifact.ownership]);
+		expect(pairs).toEqual([
+			["index.bm25.cowork.json", "legacy"],
+			["index.cowork.sqlite", "foreign"],
+		]);
 	});
 });
 

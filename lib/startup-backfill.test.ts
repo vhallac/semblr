@@ -3,7 +3,6 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { loadOrRebuildBm25Index, ownBm25IndexPath } from "./bm25-index.ts";
 import { openBm25Store, openBm25StoreWithImport } from "./bm25-store.ts";
 import { createRoundFilePath } from "./hash.ts";
 import { ownSqliteArtifactPath } from "./index-sqlite.ts";

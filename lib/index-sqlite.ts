@@ -199,9 +199,11 @@ function isLegacyShardFilename(filename: string): boolean {
 	if (isSqliteArtifactFilename(filename)) return false;
 	if (filename.endsWith(WAL_SUFFIX) || filename.endsWith(SHM_SUFFIX) || filename.endsWith(JOURNAL_SUFFIX))
 		return false;
-	// Sibling artifacts of the index (decision 024 exclusions, issue #152):
+	// Sibling artifacts of the index (decision 024 exclusions): the BM25 JSON
+	// artifact name is no longer special-cased here — the runtime JSON surface
+	// was retired (issue #159 unit-005), and a leftover legacy JSON file is
+	// discovered as an inert legacy artifact that no read surface consumes.
 	if (/^index-tools(?:\..+)?\.fulltext\.csv$/.test(filename)) return false;
-	if (/^index\.bm25(?:\..+)?\.json$/.test(filename)) return false;
 	if (filename === "index.backlog.json") return false;
 	if (BACKUP_PATTERN.test(filename) || LOCK_PATTERN.test(filename) || TMP_PATTERN.test(filename)) return false;
 	return true;

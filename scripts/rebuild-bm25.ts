@@ -6,7 +6,6 @@
  */
 
 import * as fs from "node:fs";
-import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import { openBm25Store, ownBm25SqlitePath, rebuildBm25StoreFromRounds } from "../lib/bm25-store.ts";
 import { resolveScriptConfig, type ScriptConfigOptions } from "../lib/script-config.ts";

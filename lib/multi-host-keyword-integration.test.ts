@@ -3,14 +3,6 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { runRebuildBm25 } from "../scripts/rebuild-bm25.ts";
-import {
-	type Bm25WriteFs,
-	buildBm25Index,
-	loadBm25Index,
-	ownBm25IndexPath,
-	scoreBm25Query,
-	writeBm25Index,
-} from "./bm25-index.ts";
 import { openBm25Store, ownBm25SqlitePath } from "./bm25-store.ts";
 import {
 	buildToolIndexRows,
@@ -182,7 +174,7 @@ describe("two-host keyword artifacts (issue #152, store-backed)", () => {
 				throw new Error("interrupted");
 			},
 			renameSync: fs.renameSync,
-		} satisfies Bm25WriteFs & ToolIndexWriteFs;
+		} satisfies ToolIndexWriteFs;
 
 		expect(() =>
 			writeToolIndexRows(ownTools(HOST_B), buildToolIndexRows("b.json", [TOOL_CALL_B]), interruptedFs),
