@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import { normalizeBm25Scores } from "../lib/bm25-index.ts";
-import { type Bm25Store, loadOrRebuildBm25StoreForRead } from "../lib/bm25-store.ts";
+import { type Bm25Store, openBm25Store, rebuildBm25StoreFromRounds } from "../lib/bm25-store.ts";
 import { countWordsInMessageContent, shouldDropEmbedding } from "../lib/context-messages.ts";
 import { collectQueryWeakExpansions, readCorpusRounds } from "../lib/eval-corpus.ts";
 import {
@@ -127,8 +127,9 @@ export interface RunEvalRetrievalOptions extends ScriptConfigOptions {
 	hostname?: string;
 	/**
 	 * BM25 store seam (issue #164, re-routed on the SQLite store in issue #159
-	 * unit-004): `undefined` loads or rebuilds from the corpus rounds dir;
-	 * `null` forces the unavailable path so hybrid/text-match skip.
+	 * unit-004): `undefined` builds a non-writing store from the corpus rounds
+	 * in an isolated temp directory (issue #177 F2 — the live corpus is never
+	 * written); `null` forces the unavailable path so hybrid/text-match skip.
 	 */
 	bm25Store?: Bm25Store | null;
 }
@@ -440,27 +441,6 @@ export async function runEvalRetrieval(options: RunEvalRetrievalOptions = {}): P
 		const legacyToolPath = toolIndexPathForRoundsDir(roundsDir);
 		if (fsImpl.existsSync(legacyToolPath)) toolIndexPath = legacyToolPath;
 	}
-	// Issue #164: hybrid/text-match eval needs the corpus BM25 store. Issue #159
-	// unit-004: the lexical index is the SQLite store — the absent/corrupt
-	// artifact is rebuilt from the corpus rounds (never written: the frozen
-	// snapshot on disk stays untouched). There is no legacy JSON fallback.
-	let bm25Store: Bm25Store | null = options.bm25Store ?? null;
-	if (options.bm25Store === undefined) {
-		try {
-			const store = loadOrRebuildBm25StoreForRead(roundsDir, {
-				configuredHostId: hostId,
-				fsImpl: {
-					existsSync: fsImpl.existsSync,
-					mkdirSync: fsImpl.mkdirSync,
-					readdirSync: fsImpl.readdirSync,
-					readFileSync: fsImpl.readFileSync,
-				},
-			});
-			bm25Store = store.documentCount > 0 ? store : null;
-		} catch {
-			bm25Store = null;
-		}
-	}
 	const statsPath = path.join(resolvedCorpusDir, "chain-read-stats.json");
 	const resolvedGoldenFile = goldenFile ? path.resolve(goldenFile.replace(/^~(?=$|\/)/, homedir())) : null;
 
@@ -483,6 +463,35 @@ export async function runEvalRetrieval(options: RunEvalRetrievalOptions = {}): P
 	if (goldenLabels?.queries.some((query) => query.mode === "tool") && !fsImpl.existsSync(toolIndexPath)) {
 		err.error(`Corpus tool index does not exist: ${toolIndexPath}`);
 		return 1;
+	}
+
+	// Issue #177 F2: the eval BM25 store is built AFTER corpus validation and
+	// NEVER writes the live corpus — the store lives in an isolated temp
+	// directory and is rebuilt from the corpus round files (read-only). The
+	// rounds are the source of truth (D-010), so rebuilding them is equivalent
+	// to serving the corpus artifact when the two agree, and strictly more
+	// correct when the artifact is stale. The temp directory is removed after
+	// the run; a build failure degrades to lexical-unavailable (the
+	// hybrid/text-match skip path), never to a crash.
+	let bm25Store: Bm25Store | null = options.bm25Store ?? null;
+	if (options.bm25Store === undefined) {
+		let evalStoreDir: string | null = null;
+		try {
+			evalStoreDir = fsImpl.mkdtempSync(path.join(os.tmpdir(), "semblr-eval-bm25-"));
+			const store = openBm25Store(evalStoreDir, { configuredHostId: hostId, fsImpl });
+			rebuildBm25StoreFromRounds(store, roundsDir, { fsImpl });
+			bm25Store = store.documentCount > 0 ? store : null;
+		} catch {
+			bm25Store = null;
+		} finally {
+			if (evalStoreDir !== null) {
+				try {
+					fsImpl.rmSync(evalStoreDir, { recursive: true, force: true });
+				} catch {
+					// Best-effort cleanup: the temp directory is disposable.
+				}
+			}
+		}
 	}
 
 	const result = evaluateRetrieval({

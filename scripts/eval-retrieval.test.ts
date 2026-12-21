@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { openBm25Store, ownBm25SqlitePath, rebuildBm25StoreFromRounds } from "../lib/bm25-store.ts";
 import { computeCorpusHash } from "../lib/eval-metrics.ts";
 import { createRoundFilePath } from "../lib/hash.ts";
 import { appendIndexRowsToSqlite } from "../lib/index-sqlite-write.ts";
@@ -1729,5 +1730,162 @@ describe("eval-retrieval script", () => {
 				}),
 			),
 		).toEqual(REFERENCE.per_query);
+	});
+});
+
+/**
+ * F2 probes (PR #177 round-1 finding F2): the eval run validates the corpus
+ * before any store activity, and the eval BM25 store never writes the live
+ * corpus. These probes fail against the pre-fix ordering (store load before
+ * validation) and the pre-fix store path (artifact written into the corpus).
+ */
+describe("eval-retrieval non-writing store probes (F2)", () => {
+	/** Deterministic file-tree snapshot: sorted relative paths -> file contents. */
+	function snapshotTree(dir: string): Array<[string, string]> {
+		const entries: Array<[string, string]> = [];
+		const walk = (current: string): void => {
+			for (const entry of fs
+				.readdirSync(current, { withFileTypes: true })
+				.sort((a, b) => a.name.localeCompare(b.name))) {
+				const fullPath = path.join(current, entry.name);
+				if (entry.isDirectory()) walk(fullPath);
+				else entries.push([path.relative(dir, fullPath), fs.readFileSync(fullPath, "utf-8")]);
+			}
+		};
+		walk(dir);
+		return entries;
+	}
+
+	function statsFile(corpusDir: string): void {
+		fs.writeFileSync(
+			path.join(corpusDir, "chain-read-stats.json"),
+			JSON.stringify(createDefaultStatsState("2026-06-12T03:01:09.000Z"), null, 2),
+		);
+	}
+
+	it("missing corpus exits non-zero and creates nothing", async () => {
+		const root = tmpDir();
+		const corpusDir = path.join(root, "missing-corpus");
+		const outFile = path.join(root, "out", "eval.json");
+		const stderrLines: string[] = [];
+
+		const exitCode = await runEvalRetrieval({
+			args: ["--corpus", corpusDir, "--out", outFile],
+			stderr: { error: (message: string) => stderrLines.push(message) },
+			gitRev: "test-rev",
+			hostname: TEST_HOST,
+		});
+
+		expect(exitCode).toBe(1);
+		expect(stderrLines.join("\n")).toContain("Corpus rounds directory does not exist");
+		// Validation precedes any store activity: the corpus tree must not exist
+		// after the failed run (the pre-fix path created <corpus>/rounds plus the
+		// BM25 artifact inside it before validating).
+		expect(fs.existsSync(corpusDir)).toBe(false);
+		expect(fs.existsSync(outFile)).toBe(false);
+	});
+
+	it("frozen corpus is untouched after a golden hybrid run", async () => {
+		const root = tmpDir();
+		const corpusDir = path.join(root, "snapshot-frozen");
+		const roundsDir = path.join(corpusDir, "rounds");
+		const outFile = path.join(root, "out", "eval.json");
+		const goldenFile = path.join(root, "golden-labels.json");
+		fs.mkdirSync(roundsDir, { recursive: true });
+		statsFile(corpusDir);
+
+		const olderRound = {
+			userPrompt:
+				"older round carrying the query's lexical anchors so the hybrid channel has something to rank in this frozen-corpus probe",
+			responseSequence: "older response",
+			turnIndex: 0,
+			userTimestamp: 10,
+			promptEmbedding: [1, 0],
+		} satisfies RoundData;
+		const queryRound = {
+			userPrompt:
+				"query round carrying the same lexical anchors plus enough plain words to clear the replay gate during this probe run",
+			responseSequence: "query response",
+			turnIndex: 1,
+			userTimestamp: 20,
+			promptEmbedding: [0.2, 0.98],
+		} satisfies RoundData;
+		const olderFile = writeRound(roundsDir, olderRound);
+		const queryFile = writeRound(roundsDir, queryRound);
+		writeIndexRows(roundsDir, [row([1, 0], `${olderFile}:prompt`), row([0.2, 0.98], `${queryFile}:prompt`)]);
+		fs.writeFileSync(
+			goldenFile,
+			JSON.stringify({
+				kind: "golden-labels",
+				version: 1,
+				source_pool: "/tmp/pool.json",
+				queries: [
+					{
+						query: queryFile,
+						prompt: queryRound.userPrompt,
+						difficulty: "hard",
+						mode: "hybrid",
+						labels: [olderFile],
+					},
+				],
+			}),
+		);
+
+		const before = snapshotTree(corpusDir);
+		const exitCode = await runEvalRetrieval({
+			args: ["--corpus", corpusDir, "--out", outFile, "--golden", goldenFile],
+			outFile,
+			gitRev: "test-rev",
+			hostname: TEST_HOST,
+		});
+
+		expect(exitCode).toBe(0);
+		// Sanity: the lexical channel ran (the store was built and scored with).
+		const result = JSON.parse(fs.readFileSync(outFile, "utf-8"));
+		expect(result.by_mode.hybrid.per_query).toHaveLength(1);
+		// The corpus file tree is byte-identical after the run.
+		expect(snapshotTree(corpusDir)).toEqual(before);
+		// No BM25 artifact of any host name may appear inside the corpus.
+		expect(fs.readdirSync(roundsDir).filter((file) => file.startsWith("index.bm25."))).toEqual([]);
+	});
+
+	it("an existing corpus BM25 artifact stays byte-identical across a run", async () => {
+		const root = tmpDir();
+		const corpusDir = path.join(root, "snapshot-artifact");
+		const roundsDir = path.join(corpusDir, "rounds");
+		const outFile = path.join(root, "out", "eval.json");
+		fs.mkdirSync(roundsDir, { recursive: true });
+		statsFile(corpusDir);
+
+		const round = {
+			userPrompt:
+				"round stored in the corpus before the run so the eval path has an existing artifact to leave untouched and unadopted",
+			responseSequence: "response",
+			turnIndex: 0,
+			userTimestamp: 10,
+			promptEmbedding: [1, 0],
+		} satisfies RoundData;
+		writeRound(roundsDir, round);
+
+		// Create the corpus's own BM25 artifact, as a production host would have.
+		const store = openBm25Store(roundsDir, { configuredHostId: TEST_HOST });
+		rebuildBm25StoreFromRounds(store, roundsDir);
+		const artifactPath = ownBm25SqlitePath(roundsDir, { configuredHostId: TEST_HOST });
+		const artifactBefore = fs.readFileSync(artifactPath);
+
+		const exitCode = await runEvalRetrieval({
+			args: ["--corpus", corpusDir, "--out", outFile],
+			outFile,
+			gitRev: "test-rev",
+			hostname: TEST_HOST,
+		});
+
+		expect(exitCode).toBe(0);
+		// The artifact is neither rewritten nor adopted: byte-identical, and no
+		// second BM25 artifact appears in the corpus.
+		expect(fs.readFileSync(artifactPath)).toEqual(artifactBefore);
+		expect(fs.readdirSync(roundsDir).filter((file) => file.startsWith("index.bm25."))).toEqual([
+			`index.bm25.${TEST_HOST}.sqlite`,
+		]);
 	});
 });
