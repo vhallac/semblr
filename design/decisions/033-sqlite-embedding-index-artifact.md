@@ -90,10 +90,26 @@ the shard model (023/024/025 as amended); the artifact format is new:
   corpus (300 similarity queries) produces a zero per-query selection diff
   between the CSV-era baseline and the SQLite store (metrics identical to
   the digit: hit@5 0.81, recall@5 0.4871, MRR 0.3435).
-- **Measured heap bound** on the real store (18,345 rows, 585 MB artifact):
-  merged store load ~850 MB heap / ~1.05 GB RSS (~2.7 s); the BM25 lexical
-  index — not the vector store — dominates the process footprint (~3–4 GB
-  resident); the vector store alone stays near ~1 GB heap.
+- **Measured heap bound** on the real store (18,345 rows / 11,545 rounds,
+  585 MB artifact, host cowork), in the two measurement regimes of the PR
+  #174 acceptance measurements:
+  - **Offline-script full-row regime:** offline script surfaces that
+    materialize the full row set measure a merged store load of ~850 MB heap
+    / ~1.05 GB RSS (~2.7 s); the BM25 lexical index — not the vector store —
+    dominates the process footprint (~3–4 GB resident); the vector store
+    alone stays near ~1 GB heap. Full-row materialization remains only on
+    these offline script surfaces by design.
+  - **Production aggregate regime:** every production aggregate surface —
+    distinct models (`distinctIndexModelsSqlite`), the LIMIT 1 emptiness
+    probe (`indexStoreHasRowsSqlite`), the round count
+    (`countIndexedRoundsSqlite`), and scoped `search_interactions` probes —
+    stays under ~2.5 MB heap and <80 ms. Call-site surfaces in
+    `src/semblr.ts`: the startup status path (COUNT (DISTINCT round)
+    aggregate for the status line and session-start status) and the
+    retrieval paths — prompt-time model/emptiness assembly, and the
+    `search_interactions` handler's scoped probes over the push-down
+    `queryIndexSqliteRounds` surface. Production paths never materialize the
+    merged store.
 - One writer per artifact plus concurrent readers, serialized by SQLite;
   the short-lock merge model (D-005) survives as API-boundary semantics,
   not as a lockfile.
