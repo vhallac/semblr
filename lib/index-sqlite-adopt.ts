@@ -49,7 +49,8 @@ import type { IndexEntry } from "./index-storage.ts";
  *   the winner's import commits within it the loser skips and proceeds;
  *   beyond it the loser's wait expires and its write fails with SQLITE_BUSY
  *   after stalling — still exactly once (the timed-out loser never imported),
- *   and its caller retries (PR-174 R4.F5).
+ *   and the operation can be rerun: a later adoption call imports when the
+ *   winner has not committed, or skips when it has (PR-174 R4.F5).
  * - Equivalence: imported rows equal the CSV reader's parse output for the
  *   same file — same chunked line iteration, same base64url/JSON metadata
  *   decoding, same corrupt-line skipping. The importer does NOT dedupe:
@@ -144,7 +145,9 @@ export const CONVERTED_LEGACY_NAME = `${LEGACY_INDEX_FILENAME}.converted`;
  * outlasts it, the loser's wait expires and its `BEGIN IMMEDIATE` raises
  * SQLITE_BUSY — after stalling up to this long — instead of reaching the
  * re-check. Exactly-once holds either way (the timed-out loser never
- * imported); the loser's write fails and its caller retries.
+ * imported); the loser's write fails, and the operation can be rerun: a
+ * later adoption call imports when the winner has not committed, or skips
+ * when it has.
  */
 const DEFAULT_IMPORT_BUSY_TIMEOUT_MS = 30_000;
 

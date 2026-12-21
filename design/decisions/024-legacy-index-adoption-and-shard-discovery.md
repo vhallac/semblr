@@ -37,7 +37,8 @@ The vector index migrated from CSV shards to per-host SQLite artifacts
   timeout (30 s by default): if the winner commits within it the loser skips
   and proceeds; beyond it the loser's wait expires and its write fails with
   SQLITE_BUSY after stalling — still exactly once (the timed-out loser never
-  imported), and its caller retries (PR-174 R4.F5).
+  imported), and the operation can be rerun: a later adoption call imports
+  when the winner has not committed, or skips when it has (PR-174 R4.F5).
 - **The conversion rename replaces the adoption rename.** After a successful
   conversion the legacy CSV is renamed out of the read path
   (`index.csv` → `index.csv.converted`; an own CSV shard → `<hostId>.converted`).
