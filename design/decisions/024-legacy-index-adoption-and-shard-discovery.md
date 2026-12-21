@@ -1,6 +1,6 @@
 # 024 — Legacy index adoption by rename and shard discovery exclusions
 
-**Status:** accepted (amended by issue #158 — rename adoption is replaced by import-on-first-write into the SQLite artifact; discovery exclusions cover both formats)
+**Status:** accepted (amended by issue #158 — rename adoption is replaced by import-on-first-write into the SQLite artifact; discovery exclusions cover both formats. Amended by 034 — legacy BM25 JSON adoption is an import-once content migration into `index.bm25.<hostId>.sqlite`, not a rename)
 
 ## Context
 Every existing store holds one headerless `index.csv`. The shard model (decision 023) has to absorb those rows without re-embedding them and without changing the file format. Issue #149 asked how a legacy index is adopted (Q1 — option b: adopt by rename) and whether a shard carries a header of its own (Q2 — option 3: no header).
