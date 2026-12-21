@@ -451,8 +451,16 @@ describe("handle hygiene on error paths (PR-174 F4)", () => {
 	});
 
 	it("closes the artifact handle when the migration's write lock is held", () => {
-		const opts = { configuredHostId: "cowork" };
-		appendIndexRowToSqlite(tempDir, { filePath: "abc123.json:prompt", vector: [0.1], model: "m1" }, opts);
+		// Short busy timeout: since PR-174 R4.F4 every write open waits on a held
+		// lock before failing — the wait itself is asserted in its own test below.
+		const opts = { configuredHostId: "cowork", busyTimeoutMs: 100 };
+		appendIndexRowToSqlite(
+			tempDir,
+			{ filePath: "abc123.json:prompt", vector: [0.1], model: "m1" },
+			{
+				configuredHostId: "cowork",
+			},
+		);
 		const baseline = openHandleCount();
 		// A second connection holding a write transaction makes the migration's
 		// BEGIN IMMEDIATE fail with SQLITE_BUSY — a realistic contention error
@@ -465,5 +473,36 @@ describe("handle hygiene on error paths (PR-174 F4)", () => {
 		blocker.exec("ROLLBACK");
 		blocker.close();
 		expect(openHandleCount()).toBe(baseline);
+	});
+});
+
+describe("write-connection serialization (PR-174 R4.F4)", () => {
+	it("a write meeting a held lock waits for the busy timeout instead of failing immediately", () => {
+		appendIndexRowToSqlite(
+			tempDir,
+			{ filePath: "seed.json:prompt", vector: [0.1], model: "m1" },
+			{ configuredHostId: "cowork" },
+		);
+		const holder = new DatabaseSync(path.join(tempDir, "index.cowork.sqlite"), { allowExtension: true });
+		holder.exec("BEGIN IMMEDIATE");
+		try {
+			const busyMs = 300;
+			const started = Date.now();
+			expect(() =>
+				appendIndexRowToSqlite(
+					tempDir,
+					{ filePath: "late.json:prompt", vector: [0.2], model: "m1" },
+					{ configuredHostId: "cowork", busyTimeoutMs: busyMs },
+				),
+			).toThrow(/database is locked/i);
+			// The wait itself is the regression guard: without the busy pragma the
+			// failure arrives immediately (< 100ms even for large busy values).
+			expect(Date.now() - started).toBeGreaterThanOrEqual(busyMs - 100);
+		} finally {
+			holder.exec("ROLLBACK");
+			holder.close();
+		}
+		// The lock was held the whole time: the write never landed.
+		expect(countIndexSqliteRows(path.join(tempDir, "index.cowork.sqlite"))).toBe(1);
 	});
 });

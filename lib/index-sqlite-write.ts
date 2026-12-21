@@ -77,6 +77,12 @@ export interface AppendIndexRowsOptions {
 	 * inject this to simulate contention or a concurrent rebuild.
 	 */
 	recoveryLockAcquire?: RecoveryLockAcquire;
+	/**
+	 * Busy timeout (ms) applied to every open via `PRAGMA busy_timeout`, so a
+	 * write meeting a held lock serializes instead of failing immediately with
+	 * SQLITE_BUSY (PR-174 R4.F4). Tests inject a short value.
+	 */
+	busyTimeoutMs?: number;
 }
 
 const ARTIFACT_SCHEMA = `
@@ -112,11 +118,25 @@ function rowToEntry(row: Record<string, unknown>): IndexEntry {
 }
 
 /**
+ * Default busy timeout for write connections (PR-174 R4.F4): the import
+ * connection already serializes on `PRAGMA busy_timeout`
+ * (index-sqlite-adopt.ts); this extends the same mechanism to every write
+ * open so a round append or maintenance write that meets a held lock — a
+ * multi-second recovery import, a wholesale rewrite — waits instead of
+ * failing immediately with SQLITE_BUSY. 30s mirrors the import default.
+ */
+const DEFAULT_WRITE_BUSY_TIMEOUT_MS = 30_000;
+
+/**
  * Open the artifact and ensure its schema. `allowExtension: true` is
  * mandatory — `load()` throws ERR_INVALID_STATE without it (A-1).
  */
 function openAndSchema(ownPath: string, opts: AppendIndexRowsOptions = {}): DatabaseSync {
 	const db = new DatabaseSync(ownPath, { allowExtension: true, readOnly: opts.readOnly ?? false });
+	// Serialize concurrent writers instead of failing them (PR-174 R4.F4):
+	// every open through this function — append, rewrite, migrate — waits on
+	// a held lock up to the busy timeout instead of raising SQLITE_BUSY.
+	db.exec(`PRAGMA busy_timeout = ${opts.busyTimeoutMs ?? DEFAULT_WRITE_BUSY_TIMEOUT_MS}`);
 	load(db);
 	db.exec(ARTIFACT_SCHEMA);
 	return db;
