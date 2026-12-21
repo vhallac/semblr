@@ -409,3 +409,33 @@ describe("marker-based fast path (PR-174 R2.F1)", () => {
 		expect(second.imported).toBe(false);
 	});
 });
+
+describe("ensureOwnIndexArtifact — import-connection serialization (PR-174 R3.F2)", () => {
+	// claim: concurrent writers serialize on BEGIN IMMEDIATE; the loser waits and
+	// reaches the in-transaction marker re-check instead of failing immediately
+	it("waits on a held write lock instead of failing immediately with database-is-locked", () => {
+		const ownPath = path.join(tempDir, OWN_ARTIFACT);
+		const holder = new DatabaseSync(ownPath, { allowExtension: true });
+		holder.exec("BEGIN IMMEDIATE");
+		try {
+			const busyMs = 300;
+			// Force the absent-artifact path (the holder's open created the file):
+			// ensureOwnIndexArtifact must open its own connection and try to write
+			// against the held lock, where busy_timeout makes it wait.
+			const fsImpl = {
+				...fs,
+				existsSync: (p: string) => (p === ownPath ? false : fs.existsSync(p)),
+			};
+			const started = Date.now();
+			expect(() => ensureOwnIndexArtifact(tempDir, { ...HOST, fsImpl, importBusyTimeoutMs: busyMs })).toThrow(
+				/database is locked/i,
+			);
+			// The wait itself is the regression guard: without the busy timeout the
+			// failure arrives immediately (< 100ms even for large busy values).
+			expect(Date.now() - started).toBeGreaterThanOrEqual(busyMs - 100);
+		} finally {
+			holder.exec("ROLLBACK");
+			holder.close();
+		}
+	});
+});

@@ -48,8 +48,9 @@ The vector index migrated from CSV shards to per-host SQLite artifacts
   artifact now falls through to the exactly-once import, so it is recovered
   on the next adoption call.) The D-024 guard against clobbering a
   host's own files carries over: an own CSV shard is never imported by
-  another host, and `index.csv` is importable only by a host with neither an
-  own SQLite artifact nor an own CSV shard.
+  another host, and `index.csv` is importable by any host without an own CSV
+  shard whose own SQLite artifact is absent or bare — a healthy AND marked
+  artifact blocks the import (as amended above).
 - **Discovery exclusions cover both formats.** SQLite artifacts, their
   `-wal`/`-shm` sidecars, their extensionless rollback-journal sidecars
   (`-journal`), backups, lockfiles, and atomic-write temps are never

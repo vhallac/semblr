@@ -24,12 +24,15 @@ import type { IndexEntry } from "./index-storage.ts";
  *   is importable; `index.csv` is importable by any host without an own shard
  *   or own CSV shard (the D-024 guard against clobbering a host's own shard
  *   carries over: an own CSV shard is never imported by another host).
- * - Once the host's SQLite artifact exists, it wins unconditionally: the
- *   write path never looks at any CSV file again for that host, and the CSV
- *   is renamed out of the read path (`index.csv` -> `index.csv.converted`)
- *   so no reader can pick it up either. Both renames tolerate loss (another
- *   writer claimed the file first) and are non-fatal — a stale CSV read
- *   during the migration window is tolerable, a clobbered shard is not.
+ * - Once the host's SQLite artifact exists AND carries the `import_marker`
+ *   row, it wins: the write path never looks at any CSV file again for that
+ *   host, and the CSV is renamed out of the read path (`index.csv` ->
+ *   `index.csv.converted`) so no reader can pick it up either. A healthy but
+ *   unmarked (bare) artifact does NOT win — it falls through to the import
+ *   path so a stranded legacy CSV is recovered (PR-174 R2.F1). Both renames
+ *   tolerate loss (another writer claimed the file first) and are
+ *   non-fatal — a stale CSV read during the migration window is tolerable,
+ *   a clobbered shard is not.
  * - The importer is the sole retained CSV-format parser (assumption A-2);
  *   the general CSV reader/writer is retired in unit-010.
  *
@@ -85,6 +88,13 @@ export interface AdoptAndConvertOptions {
 	 * inject this to simulate contention or a concurrent rebuild.
 	 */
 	recoveryLockAcquire?: RecoveryLockAcquire;
+	/**
+	 * Busy timeout (ms) applied to the import connection via `PRAGMA
+	 * busy_timeout`, so a concurrent writer blocks on `BEGIN IMMEDIATE` and
+	 * reaches the in-transaction marker re-check instead of failing with
+	 * SQLITE_BUSY before it can (PR-174 R3.F2). Tests inject a short value.
+	 */
+	importBusyTimeoutMs?: number;
 }
 
 /** Outcome of {@link ensureOwnIndexArtifact}: what happened on this call. */
@@ -118,6 +128,14 @@ CREATE TABLE IF NOT EXISTS import_marker (
 /** Post-conversion marker of a legacy CSV: `index.csv.converted`. */
 export const CONVERTED_LEGACY_NAME = `${LEGACY_INDEX_FILENAME}.converted`;
 
+/**
+ * Default busy timeout for the import connection: `node:sqlite` installs no
+ * busy handler, so without it a losing `BEGIN IMMEDIATE` raises SQLITE_BUSY
+ * before the in-transaction marker re-check can run (PR-174 R3.F2). 30s
+ * covers a large-CSV recovery import.
+ */
+const DEFAULT_IMPORT_BUSY_TIMEOUT_MS = 30_000;
+
 /** Parse one legacy CSV vector line: base64url vector, then right-to-left
  * metadata columns. Throws on corrupt lines — the caller skips them with a
  * warning (the general CSV reader this mirrored was removed in the unit-010
@@ -146,12 +164,12 @@ function splitLabel(filePath: string): string {
 /**
  * The legacy CSV files importable by this host, in preference order: its own
  * CSV-format shard (`index.<hostId>`) first, then the shared `index.csv`.
- * `index.csv` is importable only when the host had neither its SQLite
- * artifact nor an own CSV shard BEFORE this call opened the artifact
- * (D-024 guard: an own shard is never claimed by another host). The state
- * is captured before the artifact exists — opening the artifact creates it,
- * so checking existence afterwards would always see it. Non-existent
- * candidates are skipped.
+ * `index.csv` is importable when the host has no own CSV shard and no
+ * healthy AND marked own SQLite artifact (D-024 guard: an own CSV shard is
+ * never claimed by another host). A bare (healthy but unmarked) own artifact
+ * falls through to this call (PR-174 R2.F1), so the artifact may already
+ * exist when this runs — the in-transaction marker re-check keeps the
+ * import exactly once. Non-existent candidates are skipped.
  */
 function importableLegacyFiles(roundsDir: string, ownShardName: string, fsImpl: AdoptIndexFs): string[] {
 	const ownCsvPath = path.join(roundsDir, ownShardName);
@@ -159,8 +177,10 @@ function importableLegacyFiles(roundsDir: string, ownShardName: string, fsImpl: 
 	if (fsImpl.existsSync(ownCsvPath)) candidates.push(ownCsvPath);
 	const legacyCsvPath = path.join(roundsDir, LEGACY_INDEX_FILENAME);
 	const hasOwnShard = fsImpl.existsSync(ownCsvPath);
-	// The own artifact cannot exist here: ensureOwnIndexArtifact returns early
-	// when it does (SQLite-wins), and this runs only on the first-write path.
+	// The own artifact MAY exist here: a healthy but unmarked (bare) artifact
+	// falls through to the import path (PR-174 R2.F1) with its stranded legacy
+	// CSV still present, while the marked case returns early above. The
+	// in-transaction marker re-check keeps the import exactly once.
 	if (!hasOwnShard && fsImpl.existsSync(legacyCsvPath)) candidates.push(legacyCsvPath);
 	return candidates;
 }
@@ -334,6 +354,10 @@ export function ensureOwnIndexArtifact(
 	}
 
 	const db = new DatabaseSync(ownPath, { allowExtension: true });
+	// Serialize concurrent writers instead of failing them: with no busy handler
+	// a losing `BEGIN IMMEDIATE` raises SQLITE_BUSY before the marker re-check
+	// inside the write transaction can run (PR-174 R3.F2).
+	db.exec(`PRAGMA busy_timeout = ${opts.importBusyTimeoutMs ?? DEFAULT_IMPORT_BUSY_TIMEOUT_MS}`);
 	load(db);
 	try {
 		db.exec(ARTIFACT_SCHEMA);
