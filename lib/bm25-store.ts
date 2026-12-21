@@ -1,9 +1,16 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { normalizeBm25Scores, tokenizeBm25 } from "./bm25-index.ts";
+import {
+	LEGACY_BM25_FILENAME,
+	loadBm25Index,
+	normalizeBm25Scores,
+	roundTextForBm25,
+	tokenizeBm25,
+} from "./bm25-index.ts";
 import { resolveHostId } from "./host-id.ts";
 import { discardCorruptArtifactGuarded, type RecoveryLockAcquire } from "./index-sqlite-recovery.ts";
+import type { RoundData } from "./round-data.ts";
 
 /**
  * BM25 served from SQLite (issue #159, Story B of epic #157): the keyword
@@ -152,25 +159,73 @@ export class Bm25Store {
 	upsertMany(docs: ReadonlyArray<{ fileName: string; text: string }>): void {
 		if (docs.length === 0) return;
 		this.#runInTransaction(() => {
-			const findDocId = this.#db.prepare("SELECT id FROM docs WHERE file_name = ?");
-			const deletePostingsOf = this.#db.prepare("DELETE FROM postings WHERE doc_id = ?");
-			const deleteDoc = this.#db.prepare("DELETE FROM docs WHERE file_name = ?");
-			const insertDoc = this.#db.prepare("INSERT INTO docs (file_name, length) VALUES (?, ?)");
-			const insertPosting = this.#db.prepare("INSERT INTO postings (doc_id, term, tf) VALUES (?, ?, ?)");
 			for (const doc of docs) {
-				const existing = findDocId.get(doc.fileName) as { id: number } | undefined;
-				if (existing !== undefined) {
-					deletePostingsOf.run(existing.id);
-					deleteDoc.run(doc.fileName);
-				}
 				const { termFrequencies, length } = documentFromText(doc.text);
-				const inserted = insertDoc.run(doc.fileName, length);
-				const docId = Number(inserted.lastInsertRowid);
-				for (const [term, tf] of Object.entries(termFrequencies)) {
-					insertPosting.run(docId, term, tf);
-				}
+				this.#insertDocumentRow(doc.fileName, length, termFrequencies);
 			}
 		});
+	}
+
+	/**
+	 * Insert a precomputed document (the one-time legacy JSON import path,
+	 * D-e): the term frequencies come from the parsed legacy artifact and
+	 * are inserted verbatim — no re-tokenization, so the imported content
+	 * is byte-equivalent to the legacy index.
+	 */
+	insertDocument(fileName: string, length: number, termFrequencies: Readonly<Record<string, number>>): void {
+		this.#runInTransaction(() => {
+			this.#insertDocumentRow(fileName, length, termFrequencies);
+		});
+	}
+
+	/**
+	 * Replace the whole document set from `docs` as ONE transaction — the
+	 * rebuild-from-rounds path (extension 5.a; D-010: the DB is a derived
+	 * cache, the round files are the truth, so a rebuild replaces rather
+	 * than merges).
+	 */
+	rebuild(docs: ReadonlyArray<{ fileName: string; text: string }>): void {
+		this.#runInTransaction(() => {
+			this.#db.exec("DELETE FROM postings");
+			this.#db.exec("DELETE FROM docs");
+			for (const doc of docs) {
+				const { termFrequencies, length } = documentFromText(doc.text);
+				this.#insertDocumentRow(doc.fileName, length, termFrequencies);
+			}
+		});
+	}
+
+	/** True when the meta table carries `key` — the one-time markers live here. */
+	hasMetaKey(key: string): boolean {
+		return this.#db.prepare("SELECT 1 AS present FROM meta WHERE key = ?").get(key) !== undefined;
+	}
+
+	/** Record the meta key `key` (one short transaction, D-015). */
+	setMetaValue(key: string, value: string): void {
+		this.#runInTransaction(() => {
+			this.#db
+				.prepare(
+					"INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+				)
+				.run(key, value);
+		});
+	}
+
+	/** Insert-or-replace one document row with its postings (caller holds the transaction). */
+	#insertDocumentRow(fileName: string, length: number, termFrequencies: Readonly<Record<string, number>>): void {
+		const existing = this.#db.prepare("SELECT id FROM docs WHERE file_name = ?").get(fileName) as
+			| { id: number }
+			| undefined;
+		if (existing !== undefined) {
+			this.#db.prepare("DELETE FROM postings WHERE doc_id = ?").run(existing.id);
+			this.#db.prepare("DELETE FROM docs WHERE file_name = ?").run(fileName);
+		}
+		const inserted = this.#db.prepare("INSERT INTO docs (file_name, length) VALUES (?, ?)").run(fileName, length);
+		const docId = Number(inserted.lastInsertRowid);
+		const insertPosting = this.#db.prepare("INSERT INTO postings (doc_id, term, tf) VALUES (?, ?, ?)");
+		for (const [term, tf] of Object.entries(termFrequencies)) {
+			insertPosting.run(docId, term, tf);
+		}
 	}
 
 	/** Delete one round's document (its postings go with it). */
@@ -342,4 +397,92 @@ function openAndSchema(ownPath: string): DatabaseSync {
 	const db = new DatabaseSync(ownPath);
 	db.exec(BM25_STORE_SCHEMA);
 	return db;
+}
+
+/** Meta key marking the one-time legacy JSON import as done. */
+const LEGACY_IMPORT_MARKER = "legacyImported";
+
+/** fs surface needed by the BM25 migration paths. */
+export interface Bm25MigrationFs {
+	existsSync(filePath: string): boolean;
+	readFileSync(filePath: string, encoding: string): string;
+	readdirSync(dirPath: string): string[];
+}
+
+/**
+ * One-time legacy JSON import (extension 5.a; D-024 mechanism with a format
+ * migration instead of rename, D-c covers both legacy artifact names): when
+ * the store carries no import marker and a legacy JSON BM25 artifact is
+ * present (`index.bm25.<hostId>.json` first, else `index.bm25.json`), its
+ * documents are parsed once and inserted into the store verbatim. The marker
+ * makes every later call a no-op — the JSON is never parsed again (D-e: this
+ * importer path is the sole surviving legacy JSON parser; the runtime
+ * reader/writer is deleted in unit-005). The JSON file itself stays on disk
+ * (D-b: on-disk data files are an operator action). A lost race (the legacy
+ * file vanishes between check and read) and a corrupt legacy artifact are
+ * swallowed — the store proceeds. Returns true when an import ran.
+ */
+export function importLegacyBm25Json(
+	store: Bm25Store,
+	roundsDir: string,
+	opts: { configuredHostId?: string; hostname?: string; fsImpl?: Pick<typeof fs, "existsSync" | "readFileSync"> } = {},
+): boolean {
+	const fsImpl = opts.fsImpl ?? fs;
+	if (store.hasMetaKey(LEGACY_IMPORT_MARKER)) return false;
+	const { hostId } = resolveHostId({ configuredHostId: opts.configuredHostId, hostname: opts.hostname });
+	const candidates = [path.join(roundsDir, `index.bm25.${hostId}.json`), path.join(roundsDir, LEGACY_BM25_FILENAME)];
+	for (const candidate of candidates) {
+		if (!fsImpl.existsSync(candidate)) continue;
+		try {
+			// loadBm25Index validates and swallows parse errors (corrupt JSON
+			// imports as empty); the insert path replaces on conflict, so a
+			// retried import after a crash is idempotent.
+			const legacy = loadBm25Index(candidate, fsImpl);
+			for (const [fileName, doc] of Object.entries(legacy.documents)) {
+				store.insertDocument(fileName, doc.length, doc.termFrequencies);
+			}
+		} catch {
+			// Lost race: the legacy file was claimed/removed between the check
+			// and the read — proceed with the store (D-024 semantics).
+			return false;
+		}
+		store.setMetaValue(LEGACY_IMPORT_MARKER, path.basename(candidate));
+		return true;
+	}
+	return false;
+}
+
+/**
+ * Rebuild the store from the round files (extension 5.a; BM25 is derivable,
+ * unlike the embedding index): every document is replaced by the current
+ * round-file contents in ONE transaction (D-010: the DB is a derived cache,
+ * never the source of truth). Unreadable round files are skipped, matching
+ * the legacy standalone rebuild path; artifact-shaped files (`index*`) and
+ * non-JSON files are excluded exactly like the legacy scan. Returns the
+ * number of documents rebuilt.
+ */
+export function rebuildBm25StoreFromRounds(
+	store: Bm25Store,
+	roundsDir: string,
+	opts: { fsImpl?: Bm25MigrationFs } = {},
+): number {
+	const fsImpl = opts.fsImpl ?? fs;
+	if (!fsImpl.existsSync(roundsDir)) {
+		store.rebuild([]);
+		return 0;
+	}
+	const roundFileNames = fsImpl
+		.readdirSync(roundsDir)
+		.filter((file) => file.endsWith(".json") && !file.startsWith("index"));
+	const docs: Array<{ fileName: string; text: string }> = [];
+	for (const fileName of roundFileNames) {
+		try {
+			const round = JSON.parse(fsImpl.readFileSync(path.join(roundsDir, fileName), "utf-8")) as RoundData;
+			docs.push({ fileName, text: roundTextForBm25(round) });
+		} catch {
+			// Ignore unreadable round files, matching the legacy rebuild path.
+		}
+	}
+	store.rebuild(docs);
+	return docs.length;
 }

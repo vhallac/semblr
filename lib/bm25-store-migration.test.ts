@@ -1,0 +1,152 @@
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { buildBm25Index, writeBm25Index } from "./bm25-index.ts";
+import { type Bm25Store, importLegacyBm25Json, openBm25Store, rebuildBm25StoreFromRounds } from "./bm25-store.ts";
+
+let tempDir: string;
+
+beforeEach(() => {
+	tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "bm25-migration-"));
+});
+
+afterEach(() => {
+	fs.rmSync(tempDir, { recursive: true, force: true });
+});
+
+/** Open a store over the temp rounds directory with a fixed host id. */
+function openStore(hostId = "cowork"): Bm25Store {
+	return openBm25Store(tempDir, { configuredHostId: hostId });
+}
+
+/** Write a round file into the temp rounds directory. */
+function writeRound(fileName: string, round: object): void {
+	fs.writeFileSync(path.join(tempDir, fileName), JSON.stringify(round));
+}
+
+const LEGACY_DOCS = [
+	{ fileName: "a.json", text: "legacy registry text alpha" },
+	{ fileName: "b.json", text: "legacy search text beta beta" },
+];
+
+describe("one-time legacy JSON import (extension 5.a)", () => {
+	// claim: bm25-sqlite-EXT-1/E5a/imports-the-legacy-json-once-on-first-write
+	// claim text: a host with no BM25 SQLite artifact imports the legacy JSON index once on first write; afterwards the JSON is never read again
+	// scenario: Scenario: Legacy JSON is imported once on first write
+	//   Given a host with no BM25 SQLite artifact and a legacy "index.bm25.json" present
+	//   When the host performs its first BM25 write
+	//   Then the legacy content is imported into the SQLite store
+	//   And a second BM25 write does not import again
+	it("imports the legacy JSON index on the first write and never parses it again", () => {
+		writeBm25Index(path.join(tempDir, "index.bm25.json"), buildBm25Index(LEGACY_DOCS));
+
+		const store = openStore("cowork");
+		// First BM25 write: the legacy content is imported into the store...
+		expect(importLegacyBm25Json(store, tempDir, { configuredHostId: "cowork" })).toBe(true);
+		expect(store.documentCount).toBe(2);
+		expect(store.document("b.json")?.termFrequencies.beta).toBe(2);
+		expect(store.score("alpha").get("a.json")).toBeGreaterThan(0);
+
+		// ...and the host's own round is upserted alongside it.
+		store.upsert("c.json", "new round after import");
+
+		// The JSON file stays on disk (D-b) but is never parsed again: mutate
+		// it after the import and a second import attempt must be a no-op.
+		fs.writeFileSync(
+			path.join(tempDir, "index.bm25.json"),
+			JSON.stringify({ documents: { "ghost.json": { length: 5, termFrequencies: { ghost: 5 } } } }),
+		);
+		expect(importLegacyBm25Json(store, tempDir, { configuredHostId: "cowork" })).toBe(false);
+		expect(store.document("ghost.json")).toBeUndefined();
+		expect(store.score("ghost").size).toBe(0);
+		expect(store.documentCount).toBe(3);
+	});
+
+	it("imports from the per-host JSON artifact when present (D-c)", () => {
+		writeBm25Index(path.join(tempDir, "index.bm25.cowork.json"), buildBm25Index(LEGACY_DOCS));
+		// The pre-host-era legacy file must not shadow the per-host artifact.
+		writeBm25Index(path.join(tempDir, "index.bm25.json"), buildBm25Index([{ fileName: "old.json", text: "stale" }]));
+
+		const store = openStore("cowork");
+		expect(importLegacyBm25Json(store, tempDir, { configuredHostId: "cowork" })).toBe(true);
+		expect(store.document("a.json")).toBeDefined();
+		expect(store.document("old.json")).toBeUndefined();
+	});
+
+	it("is a no-op when no legacy JSON artifact exists", () => {
+		const store = openStore("cowork");
+		expect(importLegacyBm25Json(store, tempDir, { configuredHostId: "cowork" })).toBe(false);
+		expect(store.documentCount).toBe(0);
+	});
+
+	it("swallows a corrupt legacy JSON artifact and proceeds", () => {
+		fs.writeFileSync(path.join(tempDir, "index.bm25.json"), "{ not json at all");
+		const store = openStore("cowork");
+		expect(importLegacyBm25Json(store, tempDir, { configuredHostId: "cowork" })).toBe(true);
+		expect(store.documentCount).toBe(0);
+		// The corrupt artifact is consumed once — the marker keeps it from being re-read.
+		expect(importLegacyBm25Json(store, tempDir, { configuredHostId: "cowork" })).toBe(false);
+	});
+});
+
+describe("rebuild from round files (extension 5.a)", () => {
+	// claim: bm25-sqlite-EXT-1/E5a/rebuilds-the-store-from-the-round-files
+	// claim text: an absent or corrupt BM25 artifact is rebuilt from rounds and produces a working index (BM25 is derivable)
+	// scenario: Scenario: Absent or corrupt artifact is rebuilt from rounds
+	//   Given a host whose BM25 SQLite artifact is corrupt
+	//   And round files whose text is known
+	//   When the BM25 index is loaded or flushed
+	//   Then the index is rebuilt from the round files
+	//   And a keyword query returns the rounds the known text predicts
+	it("rebuilds a corrupt store from the round files and answers keyword queries", () => {
+		writeRound("r1.json", {
+			userPrompt: "registry lookup failing",
+			responseSequence: "check the tool registry",
+			toolCallNames: ["search_interactions"],
+		});
+		writeRound("r2.json", {
+			userPrompt: "unrelated chat",
+			responseSequence: "hello there",
+		});
+		const store = openStore("cowork");
+		store.upsert("stale.json", "stale content that must not survive a rebuild");
+		// Corrupt the artifact on disk.
+		fs.writeFileSync(path.join(tempDir, "index.bm25.cowork.sqlite"), "this is not a sqlite file");
+
+		// Reopen: unit-001's guarded recovery discards the corrupt artifact...
+		const recovered = openStore("cowork");
+		expect(recovered.documentCount).toBe(0);
+		// ...and the rebuild path repopulates the store from the round files.
+		expect(rebuildBm25StoreFromRounds(recovered, tempDir)).toBe(2);
+
+		// The rebuild replaces, it does not merge.
+		expect(recovered.document("stale.json")).toBeUndefined();
+		// A keyword query returns the rounds the known text predicts.
+		const scores = recovered.score("registry");
+		expect([...scores.keys()]).toEqual(["r1.json"]);
+		expect(scores.get("r1.json")).toBeGreaterThan(0);
+		expect(recovered.score("hello").get("r2.json")).toBeGreaterThan(0);
+	});
+
+	it("rebuilds an absent store from the round files", () => {
+		writeRound("r1.json", {
+			userPrompt: "absent artifact rebuild",
+			responseSequence: "fresh index from rounds",
+		});
+		const store = openStore("cowork");
+		expect(store.documentCount).toBe(0);
+		expect(rebuildBm25StoreFromRounds(store, tempDir)).toBe(1);
+		expect(store.score("absent").get("r1.json")).toBeGreaterThan(0);
+	});
+
+	it("skips unreadable round files and artifact-shaped files", () => {
+		writeRound("good.json", { userPrompt: "good round", responseSequence: "readable" });
+		fs.writeFileSync(path.join(tempDir, "broken.json"), "{ not json");
+		fs.writeFileSync(path.join(tempDir, "index.bm25.cowork.json"), "{}"); // not a round file
+		const store = openStore("cowork");
+		expect(rebuildBm25StoreFromRounds(store, tempDir)).toBe(1);
+		expect(store.document("good.json")).toBeDefined();
+		expect(store.document("broken.json")).toBeUndefined();
+	});
+});
