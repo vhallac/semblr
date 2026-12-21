@@ -133,12 +133,20 @@ const DEFAULT_WRITE_BUSY_TIMEOUT_MS = 30_000;
  */
 function openAndSchema(ownPath: string, opts: AppendIndexRowsOptions = {}): DatabaseSync {
 	const db = new DatabaseSync(ownPath, { allowExtension: true, readOnly: opts.readOnly ?? false });
-	// Serialize concurrent writers instead of failing them (PR-174 R4.F4):
-	// every open through this function — append, rewrite, migrate — waits on
-	// a held lock up to the busy timeout instead of raising SQLITE_BUSY.
-	db.exec(`PRAGMA busy_timeout = ${opts.busyTimeoutMs ?? DEFAULT_WRITE_BUSY_TIMEOUT_MS}`);
-	load(db);
-	db.exec(ARTIFACT_SCHEMA);
+	try {
+		// Serialize concurrent writers instead of failing them (PR-174 R4.F4):
+		// every open through this function — append, rewrite, migrate — waits on
+		// a held lock up to the busy timeout instead of raising SQLITE_BUSY.
+		db.exec(`PRAGMA busy_timeout = ${opts.busyTimeoutMs ?? DEFAULT_WRITE_BUSY_TIMEOUT_MS}`);
+		load(db);
+		db.exec(ARTIFACT_SCHEMA);
+	} catch (err) {
+		// PR-174 R5.F4: a failed open/schema must not leave the fresh handle's
+		// file descriptor open for the life of the process — close it before
+		// rethrowing. The success path is untouched.
+		db.close();
+		throw err;
+	}
 	return db;
 }
 

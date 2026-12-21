@@ -474,6 +474,35 @@ describe("handle hygiene on error paths (PR-174 F4)", () => {
 		blocker.close();
 		expect(openHandleCount()).toBe(baseline);
 	});
+
+	it("leaves no open descriptor when repeated opens fail against a held lock (PR-174 R5.F4)", () => {
+		const opts = { configuredHostId: "cowork" };
+		appendIndexRowToSqlite(tempDir, { filePath: "seed.json:prompt", vector: [0.1], model: "m1" }, opts);
+		// Drop the schema: a schema exec against an existing table is a lock-free
+		// no-op, so the held lock only fails the open while CREATE TABLE must run
+		// (verified: existing-table DDL succeeds under a held write lock).
+		const stripped = new DatabaseSync(path.join(tempDir, "index.cowork.sqlite"), { allowExtension: true });
+		stripped.exec("DROP TABLE index_rows");
+		stripped.close();
+		const baseline = openHandleCount();
+		// A second connection holding a write transaction makes the open's schema
+		// exec fail with SQLITE_BUSY after the busy timeout — the failure path
+		// that must leave no descriptor behind.
+		const holder = new DatabaseSync(path.join(tempDir, "index.cowork.sqlite"), { allowExtension: true });
+		holder.exec("BEGIN IMMEDIATE");
+		try {
+			// The recovery lock is busy, so the corrupt-artifact discard cannot run
+			// and every attempt rethrows the original lock error instead of healing.
+			const attempt = { ...opts, busyTimeoutMs: 100, recoveryLockAcquire: () => null };
+			for (let n = 0; n < 3; n++) {
+				expect(() => openOwnIndexSqlite(tempDir, attempt)).toThrow(/database is locked/i);
+			}
+		} finally {
+			holder.exec("ROLLBACK");
+			holder.close();
+		}
+		expect(openHandleCount()).toBe(baseline);
+	});
 });
 
 describe("write-connection serialization (PR-174 R4.F4)", () => {
