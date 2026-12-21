@@ -213,20 +213,6 @@ describe("import exactly once (import-once guard)", () => {
 		expect(second.importedRows).toBe(0);
 		expect(countRows(OWN_ARTIFACT)).toBe(2);
 	});
-
-	it("an artifact created without an import marker still blocks a later import (SQLite-wins)", () => {
-		// Degenerate state: artifact exists but no marker (e.g. created by a
-		// foreign writer path). SQLite-wins: the CSV is never imported by this
-		// host while the artifact exists.
-		touchCsv("index.csv", [csvLine([0.1], "aaa111.json:prompt", "m1")]);
-		openOwnIndexSqlite(tempDir, HOST);
-
-		const result = ensureOwnIndexArtifact(tempDir, HOST);
-
-		expect(result.imported).toBe(false);
-		expect(countRows(OWN_ARTIFACT)).toBe(0);
-		expect(fs.existsSync(path.join(tempDir, "index.csv"))).toBe(true);
-	});
 });
 
 describe("SQLite artifact wins over legacy CSV (EXT-2)", () => {
@@ -344,5 +330,82 @@ describe("EXT-1 ordering — extension-append-first, script-second (PR-174 F1)",
 		const result = ensureOwnIndexArtifact(tempDir, HOST);
 		expect(result.imported).toBe(false);
 		expect(result.importedRows).toBe(0);
+	});
+});
+
+describe("marker-based fast path (PR-174 R2.F1)", () => {
+	// The old SQLite-wins early return keyed on artifact health alone: a bare
+	// artifact (no import_marker — the state the pre-fix import-claude-code
+	// left behind) stranded the legacy CSV forever. The fast path now keys on
+	// the marker: healthy AND marked early-returns; healthy but unmarked
+	// falls through to the exactly-once import.
+	it("a healthy but markerless artifact adopts the stranded legacy CSV on the next ensure", () => {
+		// The write path (openOwnIndexSqlite/appendIndexRowToSqlite) creates the
+		// artifact WITHOUT the import_marker table — exactly the bare-artifact
+		// state the pre-fix script left behind.
+		touchCsv("index.csv", [csvLine([0.1], "aaa111.json:prompt", "m1")]);
+		openOwnIndexSqlite(tempDir, HOST);
+
+		const result = ensureOwnIndexArtifact(tempDir, HOST);
+
+		expect(result.imported).toBe(true);
+		expect(result.importedRows).toBe(1);
+		expect(readOwnIndexSqlite(tempDir, HOST)).toEqual([
+			{ filePath: "aaa111.json:prompt", vector: [0.1], model: "m1" },
+		]);
+		expect(fs.existsSync(path.join(tempDir, "index.csv"))).toBe(false);
+		expect(fs.existsSync(path.join(tempDir, CONVERTED_LEGACY_NAME))).toBe(true);
+	});
+
+	it("a healthy AND marked artifact keeps the early return — a later CSV is never touched", () => {
+		ensureOwnIndexArtifact(tempDir, HOST); // creates the marked artifact (no CSV yet)
+
+		touchCsv("index.csv", [csvLine([0.9], "stranded.json:prompt", "m1")]);
+
+		const result = ensureOwnIndexArtifact(tempDir, HOST);
+
+		expect(result.imported).toBe(false);
+		expect(result.importedRows).toBe(0);
+		expect(countRows(OWN_ARTIFACT)).toBe(0);
+		// SQLite-wins holds for marked artifacts: the CSV is untouched.
+		expect(fs.existsSync(path.join(tempDir, "index.csv"))).toBe(true);
+	});
+
+	it("the PR finding's state — a bare artifact from the import script's first write — is recovered", () => {
+		// PR-174 R2.F1 exact repro: the pre-fix import-claude-code wrote its
+		// first row through the write path, creating a bare artifact (no
+		// import_marker) while the legacy corpus sat beside it. Reproduce that
+		// artifact state through the same write path the pre-fix script used —
+		// the script-side hole itself is closed by unit-001 (and protected by
+		// its regression test), so the finding's end state is reconstructed
+		// rather than produced by running the script again.
+		touchCsv("index.csv", [csvLine([0.2], "aaa111.json:prompt", "m1")]);
+		appendIndexRowToSqlite(tempDir, { filePath: "session-round.json:prompt", vector: [0.9], model: "m1" }, HOST);
+
+		const result = ensureOwnIndexArtifact(tempDir, HOST);
+
+		expect(result.imported).toBe(true);
+		expect(result.importedRows).toBe(1);
+		expect(
+			readIndexSqliteRows(path.join(tempDir, OWN_ARTIFACT))
+				.map((row) => row.filePath)
+				.sort(),
+		).toEqual(["aaa111.json:prompt", "session-round.json:prompt"]);
+		expect(fs.existsSync(path.join(tempDir, "index.csv"))).toBe(false);
+		expect(fs.existsSync(path.join(tempDir, CONVERTED_LEGACY_NAME))).toBe(true);
+	});
+
+	it("a bare artifact with no CSV is marked in place — nothing to import", () => {
+		openOwnIndexSqlite(tempDir, HOST); // bare artifact, no legacy CSV
+
+		const result = ensureOwnIndexArtifact(tempDir, HOST);
+
+		expect(result.imported).toBe(false);
+		expect(result.importedRows).toBe(0);
+		expect(countRows(OWN_ARTIFACT)).toBe(0);
+		// The fall-through marked the artifact, so the next ensure takes the
+		// cheap marked fast path.
+		const second = ensureOwnIndexArtifact(tempDir, HOST);
+		expect(second.imported).toBe(false);
 	});
 });

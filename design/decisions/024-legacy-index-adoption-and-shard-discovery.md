@@ -39,9 +39,14 @@ The vector index migrated from CSV shards to per-host SQLite artifacts
   (`index.csv` → `index.csv.converted`; an own CSV shard → `<hostId>.converted`).
   The rename is non-fatal: losing the race only leaves a stale CSV beside a
   committed import. The CSV stays byte-identical until the import is durable.
-- **SQLite wins unconditionally.** Once the host's SQLite artifact exists,
-  the write path never looks at any CSV file again for that host, and the
-  renamed CSV is out of the read path. The D-024 guard against clobbering a
+- **SQLite wins for marked artifacts.** Once the host's SQLite artifact exists
+  and carries the `import_marker` row, the write path never looks at any CSV
+  file again for that host, and the renamed CSV is out of the read path.
+  (Amended by PR-174 R2.F1 — originally "SQLite wins unconditionally": a
+  health-only early return stranded the legacy corpus when a bare artifact
+  was written by a path that skipped adoption. A healthy but unmarked
+  artifact now falls through to the exactly-once import, so it is recovered
+  on the next adoption call.) The D-024 guard against clobbering a
   host's own files carries over: an own CSV shard is never imported by
   another host, and `index.csv` is importable only by a host with neither an
   own SQLite artifact nor an own CSV shard.

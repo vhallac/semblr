@@ -222,6 +222,25 @@ export function forEachIndexLine(
 	}
 }
 
+/**
+ * True when the artifact carries the `import_marker` row — the marker-based
+ * fast path of {@link ensureOwnIndexArtifact} (PR-174 R2.F1). An artifact
+ * without the `import_marker` table (created by the write path, which only
+ * ensures `index_rows`) is unmarked by definition.
+ */
+function ownArtifactHasImportMarker(ownPath: string): boolean {
+	try {
+		const db = new DatabaseSync(ownPath, { allowExtension: true, readOnly: true });
+		try {
+			return db.prepare("SELECT 1 AS present FROM import_marker WHERE id = 1").get() !== undefined;
+		} finally {
+			db.close();
+		}
+	} catch {
+		return false;
+	}
+}
+
 function readLegacyCsvRows(csvPath: string, fsImpl: AdoptIndexFs, warn: (message: string) => void): LegacyCsvRow[] {
 	const rows: LegacyCsvRow[] = [];
 	forEachIndexLine(
@@ -245,7 +264,10 @@ function readLegacyCsvRows(csvPath: string, fsImpl: AdoptIndexFs, warn: (message
  * Ensure the host's own SQLite embedding-index artifact exists and is
  * current, converting a legacy CSV on the first write (EXT-1 / E1a):
  *
- * 1. Artifact exists → SQLite-wins: return without touching any CSV.
+ * 1. Artifact exists, healthy, AND carries its `import_marker` row →
+ *    SQLite-wins: return without touching any CSV. A healthy but unmarked
+ *    artifact (bare — written by a path that skipped this call, PR-174 R2.F1)
+ *    falls through to the import path so a stranded legacy CSV is recovered.
  * 2. Artifact absent, legacy CSV present → open the artifact (A-1 recipe),
  *    BEGIN IMMEDIATE, re-check the import marker inside the write
  *    transaction (race-safe per shared-state interleaving 1), import every
@@ -275,30 +297,39 @@ export function ensureOwnIndexArtifact(
 
 	if (fsImpl.existsSync(ownPath)) {
 		if (isOwnArtifactHealthy(ownPath)) {
-			return { ownPath, importedRows: 0, imported: false };
-		}
-		// Corrupt artifact (extension 3.a / unit-008): discard it and fall
-		// through to the absent path — the store is treated as empty and the
-		// first-write adoption can still import a legacy CSV that was never
-		// converted. Orphan rows in the discarded artifact are forfeited
-		// (R1.F1); the forward rebuild is driven by the scan register (D-010).
-		// PR-174 F7: the discard is serialized under the recovery lock with a
-		// health re-check under it (D-033 recovery concurrency) — a
-		// lock-busy outcome throws (no discard), an already-healthy outcome
-		// means a concurrent recovery rebuilt the store and the create path
-		// below is idempotent (schema exec + marker re-check, BEGIN IMMEDIATE).
-		const outcome = discardCorruptArtifactGuarded(ownPath, opts.recoveryLockAcquire);
-		if (outcome === "lock-busy") {
-			throw new Error(
-				`Own embedding-index artifact ${ownPath} is corrupt but another process holds its recovery lock; ` +
-					`the discard was deferred — retry the write`,
-			);
-		}
-		if (outcome === "discarded") {
-			warn(
-				`Discarding corrupt embedding-index artifact ${ownPath} — ` +
-					`treating the store as empty; it will be rebuilt forward from the scan register`,
-			);
+			if (ownArtifactHasImportMarker(ownPath)) {
+				// Healthy AND marked: the SQLite-wins fast path (PR-174 R2.F1).
+				return { ownPath, importedRows: 0, imported: false };
+			}
+			// Healthy but unmarked: a bare artifact — written by a path that
+			// skipped this call (the pre-fix import-claude-code left exactly
+			// this state, PR-174 R2.F1). Fall through to the import path below
+			// so a stranded legacy CSV is recovered; the marker check inside
+			// that path keeps the import exactly once.
+		} else {
+			// Corrupt artifact (extension 3.a / unit-008): discard it and fall
+			// through to the absent path — the store is treated as empty and the
+			// first-write adoption can still import a legacy CSV that was never
+			// converted. Orphan rows in the discarded artifact are forfeited
+			// (R1.F1); the forward rebuild is driven by the scan register (D-010).
+			// PR-174 F7: the discard is serialized under the recovery lock with a
+			// health re-check under it (D-033 recovery concurrency) — a
+			// lock-busy outcome throws (no discard), an already-healthy outcome
+			// means a concurrent recovery rebuilt the store and the create path
+			// below is idempotent (schema exec + marker re-check, BEGIN IMMEDIATE).
+			const outcome = discardCorruptArtifactGuarded(ownPath, opts.recoveryLockAcquire);
+			if (outcome === "lock-busy") {
+				throw new Error(
+					`Own embedding-index artifact ${ownPath} is corrupt but another process holds its recovery lock; ` +
+						`the discard was deferred — retry the write`,
+				);
+			}
+			if (outcome === "discarded") {
+				warn(
+					`Discarding corrupt embedding-index artifact ${ownPath} — ` +
+						`treating the store as empty; it will be rebuilt forward from the scan register`,
+				);
+			}
 		}
 	}
 
