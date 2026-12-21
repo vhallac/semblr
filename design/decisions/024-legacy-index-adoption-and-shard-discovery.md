@@ -33,7 +33,11 @@ The vector index migrated from CSV shards to per-host SQLite artifacts
   mid-import rolls back both: the import is retried, never half-applied nor
   skipped forever. Two processes that both see no artifact serialize on
   `BEGIN IMMEDIATE`; the loser re-checks the marker inside its write
-  transaction and skips the import.
+  transaction and skips the import. The skip is bounded by the loser's busy
+  timeout (30 s by default): if the winner commits within it the loser skips
+  and proceeds; beyond it the loser's wait expires and its write fails with
+  SQLITE_BUSY after stalling — still exactly once (the timed-out loser never
+  imported), and its caller retries (PR-174 R4.F5).
 - **The conversion rename replaces the adoption rename.** After a successful
   conversion the legacy CSV is renamed out of the read path
   (`index.csv` → `index.csv.converted`; an own CSV shard → `<hostId>.converted`).
