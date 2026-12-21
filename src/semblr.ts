@@ -15,13 +15,7 @@ import * as path from "node:path";
 import type { ContextEvent, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "@sinclair/typebox";
 import { defaultAgentEndPersistFs, persistAgentEndRound, type WriteGapGate } from "../lib/agent-end-persist.ts";
-import {
-	loadOrRebuildBm25Index,
-	normalizeBm25Scores,
-	ownBm25IndexPath,
-	roundTextForBm25,
-	scoreBm25Query,
-} from "../lib/bm25-index.ts";
+import { normalizeBm25Scores, roundTextForBm25 } from "../lib/bm25-index.ts";
 import { type Bm25Store, openBm25StoreWithImport } from "../lib/bm25-store.ts";
 import {
 	buildCheckpointSectionContent,
@@ -186,9 +180,9 @@ export {
 
 const SEMBLR_CONFIG = loadSemblrConfig();
 const ROUNDS_DIR = SEMBLR_CONFIG.roundsDir;
-// Issue #152: the extension reads and writes only its own keyword artifacts.
-// The legacy paths are adopted by rename on first write (decision 024).
-const BM25_INDEX_PATH = ownBm25IndexPath(ROUNDS_DIR, SEMBLR_CONFIG.hostId);
+// Issue #159 (unit-004): the BM25 read and write paths serve the host's own
+// SQLite store (index.bm25.<hostId>.sqlite); the legacy JSON path constant
+// is deleted with the legacy reader in unit-005.
 const TOOLS_INDEX_PATH = ownToolIndexPath(ROUNDS_DIR, SEMBLR_CONFIG.hostId);
 const SEMBLR_DIR = path.dirname(ROUNDS_DIR);
 const STATS_PATH = path.join(SEMBLR_DIR, "chain-read-stats.json");
@@ -380,11 +374,10 @@ export function appendToIndex(filePath: string, vector: number[], model?: string
 	);
 }
 
-let searchBm25Index: ReturnType<typeof loadOrRebuildBm25Index> | null = null;
-// Issue #159 (unit-003): BM25 writes go through the host's own SQLite store —
-// the lazy handle doubles as the one-time legacy-JSON import trigger (the
-// host's first round write runs it). The read path below still serves the
-// legacy JSON index; read-side routing is unit-004.
+// Issue #159 (unit-004): BM25 reads AND writes go through the host's own
+// SQLite store — the lazy handle doubles as the one-time legacy-JSON import
+// trigger (the host's first round write runs it). The legacy JSON reader is
+// deleted in unit-005.
 let bm25Store: Bm25Store | null = null;
 
 function getBm25Store(): Bm25Store {
@@ -394,11 +387,6 @@ function getBm25Store(): Bm25Store {
 
 function upsertRoundInBm25Index(fileName: string, roundData: RoundData): void {
 	getBm25Store().upsert(fileName, roundTextForBm25(roundData));
-}
-
-function loadSearchBm25Index() {
-	searchBm25Index ??= loadOrRebuildBm25Index(BM25_INDEX_PATH, ROUNDS_DIR);
-	return searchBm25Index;
 }
 
 export function embeddingClientDeps(ctx: ExtensionContext, embeddingModel = SEMBLR_CONFIG.embeddingModel) {
@@ -967,7 +955,7 @@ export default function (pi: ExtensionAPI) {
 			// BM25 deliberately scores the RAW prompt (issue #107 F3): the lexical path
 			// stays on the derived prompt text, un-cleaned — only the semantic query goes
 			// through buildPromptEmbeddingInput inside the seam.
-			const bm25Scores = normalizeBm25Scores(scoreBm25Query(loadSearchBm25Index(), userPrompt));
+			const bm25Scores = normalizeBm25Scores(getBm25Store().score(userPrompt));
 			// Round-level retrieval (issue #158 unit-015): the injection budget is
 			// enforced in SQL — the store returns at most `contextRelevanceMaxEntries`
 			// DISTINCT ROUNDS, so a round carrying many rows cannot eat the budget.
@@ -1494,9 +1482,7 @@ export default function (pi: ExtensionAPI) {
 				}
 
 				let rawBm25Scores =
-					mode === "text-match" || mode === "hybrid"
-						? scoreBm25Query(loadSearchBm25Index(), query)
-						: new Map<string, number>();
+					mode === "text-match" || mode === "hybrid" ? getBm25Store().score(query) : new Map<string, number>();
 				if (scopeRounds && scopeRounds.length > 0) {
 					const scopeSet = new Set(scopeRounds);
 					rawBm25Scores = new Map(

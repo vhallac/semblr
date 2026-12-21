@@ -488,6 +488,34 @@ export function rebuildBm25StoreFromRounds(
 }
 
 /**
+ * Load the store for reading with the read path's absent/corrupt rebuild
+ * semantics (unit-004): the legacy `loadOrRebuildBm25Index` rebuilt an
+ * in-memory index whenever the on-disk artifact was absent, empty, or
+ * corrupt. The store preserves that shape —
+ *
+ * - no artifact on disk → open, rebuild from the round files, serve the
+ *   rebuilt store (the next write persists it through the journal);
+ * - corrupt artifact → `openBm25Store` discards it under the recovery lock
+ *   and retries empty; the read load rebuilds from rounds and queries
+ *   immediately work;
+ * - a healthy artifact serves as-is; it is never rewritten here.
+ */
+export function loadOrRebuildBm25StoreForRead(
+	roundsDir: string,
+	opts: OpenBm25StoreOptions & {
+		fsImpl?: Pick<typeof fs, "existsSync" | "mkdirSync" | "readdirSync" | "readFileSync">;
+	} = {},
+): Bm25Store {
+	const fsImpl = opts.fsImpl ?? fs;
+	const store = openBm25Store(roundsDir, opts);
+	const artifactExists = fsImpl.existsSync(ownBm25SqlitePath(roundsDir, opts));
+	if (!artifactExists || store.documentCount === 0) {
+		rebuildBm25StoreFromRounds(store, roundsDir, opts);
+	}
+	return store;
+}
+
+/**
  * Consumer entry for the BM25 write paths (unit-003): open the host's own
  * store and run the one-time legacy JSON import as part of the first write.
  * Every BM25 write consumer routes through this — the import marker makes

@@ -3,14 +3,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
-import {
-	type Bm25Index,
-	bm25IndexPathForRoundsDir,
-	loadOrRebuildBm25Index,
-	normalizeBm25Scores,
-	ownBm25IndexPath,
-	scoreBm25Query,
-} from "../lib/bm25-index.ts";
+import { normalizeBm25Scores } from "../lib/bm25-index.ts";
+import { type Bm25Store, loadOrRebuildBm25StoreForRead } from "../lib/bm25-store.ts";
 import { countWordsInMessageContent, shouldDropEmbedding } from "../lib/context-messages.ts";
 import { collectQueryWeakExpansions, readCorpusRounds } from "../lib/eval-corpus.ts";
 import {
@@ -132,10 +126,11 @@ export interface RunEvalRetrievalOptions extends ScriptConfigOptions {
 	/** Host id override for tests; defaults to the configured host id (`config.hostId`). */
 	hostname?: string;
 	/**
-	 * BM25 index seam (issue #164): `undefined` loads or rebuilds from the corpus
-	 * rounds dir; `null` forces the unavailable path so hybrid/text-match skip.
+	 * BM25 store seam (issue #164, re-routed on the SQLite store in issue #159
+	 * unit-004): `undefined` loads or rebuilds from the corpus rounds dir;
+	 * `null` forces the unavailable path so hybrid/text-match skip.
 	 */
-	bm25Index?: Bm25Index | null;
+	bm25Store?: Bm25Store | null;
 }
 
 function loadGoldenLabels(filePath: string, fsImpl: typeof fs = fs): GoldenLabelsFile {
@@ -154,8 +149,8 @@ export function evaluateRetrieval(options: {
 	goldenLabels?: GoldenLabelsFile | null;
 	toolIndex?: readonly ToolIndexRow[];
 	modeFilter?: GoldenRetrievalMode | null;
-	/** Corpus BM25 index for hybrid/text-match ranking (issue #164); null/empty ⇒ those modes skip. */
-	bm25Index?: Bm25Index | null;
+	/** Corpus BM25 store for hybrid/text-match ranking (issue #164, #159 unit-004); null/empty ⇒ those modes skip. */
+	bm25Store?: Bm25Store | null;
 	/** Production blend weight (`SEMBLR_CONFIG.hybridSemanticWeight`), used by the hybrid branch. */
 	hybridSemanticWeight?: number;
 	fsImpl?: typeof fs;
@@ -179,9 +174,9 @@ export function evaluateRetrieval(options: {
 	const roundEntries = [...options.rounds.entries()].sort(([a], [b]) => a.localeCompare(b));
 	const goldenByQuery = new Map((options.goldenLabels?.queries ?? []).map((entry) => [entry.query, entry]));
 	const skippedQueries: Array<{ query: string; mode: GoldenRetrievalMode; reason: string }> = [];
-	// A BM25 index is available only when it was provided and actually covers documents;
+	// A BM25 store is available only when it was provided and actually covers documents;
 	// an empty document set scores nothing, which would masquerade as "no lexical hits".
-	const lexicalAvailable = Boolean(options.bm25Index && options.bm25Index.documentCount > 0);
+	const lexicalAvailable = Boolean(options.bm25Store && options.bm25Store.documentCount > 0);
 	const activeRoundEntries = options.goldenLabels
 		? roundEntries.filter(([roundFile]) => {
 				const entry = goldenByQuery.get(roundFile);
@@ -259,11 +254,15 @@ export function evaluateRetrieval(options: {
 				: mode === "hybrid" || mode === "text-match"
 					? (() => {
 							// Issue #164 C2: hybrid goes through the production ordering —
-							// normalizeBm25Scores(scoreBm25Query(...)) blended into
-							// collectSearchRoundScores, exactly as src/semblr.ts searches.
+							// normalizeBm25Scores over the store's frozen Okapi scores,
+							// blended into collectSearchRoundScores, exactly as src/semblr.ts
+							// searches. Issue #159 unit-004: the scores come from the SQLite
+							// store instead of the legacy JSON index — identical formula and
+							// normalization, new backing store.
 							// BM25 deliberately scores the RAW prompt (production F3).
-							const bm25Index = options.bm25Index as Bm25Index;
-							const bm25Scores = normalizeBm25Scores(scoreBm25Query(bm25Index, round.userPrompt ?? ""));
+							const bm25Scores = normalizeBm25Scores(
+								(options.bm25Store as Bm25Store).score(round.userPrompt ?? ""),
+							);
 							if (mode === "text-match") {
 								// Text-match ranks BM25 alone over the strictly-earlier
 								// candidates (C3). It cannot route through the collector:
@@ -441,23 +440,25 @@ export async function runEvalRetrieval(options: RunEvalRetrievalOptions = {}): P
 		const legacyToolPath = toolIndexPathForRoundsDir(roundsDir);
 		if (fsImpl.existsSync(legacyToolPath)) toolIndexPath = legacyToolPath;
 	}
-	// Issue #164: hybrid/text-match eval needs the corpus BM25 index. Prefer the
-	// host's own artifact with a legacy fallback (like the tool index above);
-	// otherwise rebuild deterministically in memory from the round files. Nothing
-	// is ever written — loadOrRebuildBm25Index keeps rebuilt indexes in memory,
-	// so the frozen snapshot on disk stays untouched.
-	let bm25Index: Bm25Index | null = options.bm25Index ?? null;
-	if (options.bm25Index === undefined) {
+	// Issue #164: hybrid/text-match eval needs the corpus BM25 store. Issue #159
+	// unit-004: the lexical index is the SQLite store — the absent/corrupt
+	// artifact is rebuilt from the corpus rounds (never written: the frozen
+	// snapshot on disk stays untouched). There is no legacy JSON fallback.
+	let bm25Store: Bm25Store | null = options.bm25Store ?? null;
+	if (options.bm25Store === undefined) {
 		try {
-			let bm25Path = ownBm25IndexPath(roundsDir, hostId);
-			if (!fsImpl.existsSync(bm25Path)) {
-				const legacyBm25Path = bm25IndexPathForRoundsDir(roundsDir);
-				if (fsImpl.existsSync(legacyBm25Path)) bm25Path = legacyBm25Path;
-			}
-			const loaded = loadOrRebuildBm25Index(bm25Path, roundsDir, fsImpl);
-			bm25Index = loaded.documentCount > 0 ? loaded : null;
+			const store = loadOrRebuildBm25StoreForRead(roundsDir, {
+				configuredHostId: hostId,
+				fsImpl: {
+					existsSync: fsImpl.existsSync,
+					mkdirSync: fsImpl.mkdirSync,
+					readdirSync: fsImpl.readdirSync,
+					readFileSync: fsImpl.readFileSync,
+				},
+			});
+			bm25Store = store.documentCount > 0 ? store : null;
 		} catch {
-			bm25Index = null;
+			bm25Store = null;
 		}
 	}
 	const statsPath = path.join(resolvedCorpusDir, "chain-read-stats.json");
@@ -510,7 +511,7 @@ export async function runEvalRetrieval(options: RunEvalRetrievalOptions = {}): P
 		goldenLabels,
 		toolIndex: loadToolIndex(toolIndexPath, fsImpl),
 		modeFilter,
-		bm25Index,
+		bm25Store,
 		hybridSemanticWeight: scriptConfig.hybridSemanticWeight,
 		fsImpl,
 	});
