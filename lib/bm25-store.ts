@@ -237,13 +237,36 @@ export class Bm25Store {
 	 */
 	rebuild(docs: ReadonlyArray<{ fileName: string; text: string }>): void {
 		this.#runInTransaction(() => {
-			this.#db.exec("DELETE FROM postings");
-			this.#db.exec("DELETE FROM docs");
-			for (const doc of docs) {
-				const { termFrequencies, length } = documentFromText(doc.text);
-				this.#insertDocumentRow(doc.fileName, length, termFrequencies);
-			}
+			this.#replaceAllDocuments(docs);
 		});
+	}
+
+	/**
+	 * Rebuild from `docs` ONLY when the store is still empty inside the write
+	 * transaction (PR-177 R2.F5): the emptiness re-check runs under the write
+	 * lock, so a concurrent writer's upsert that committed while this caller
+	 * was scanning the round files is visible and the rebuild is skipped — a
+	 * stale empty-store rebuild can never erase a committed document. Returns
+	 * true when this call performed the rebuild.
+	 */
+	rebuildIfEmpty(docs: ReadonlyArray<{ fileName: string; text: string }>): boolean {
+		let rebuilt = false;
+		this.#runInTransaction(() => {
+			if (this.documentCount !== 0) return;
+			this.#replaceAllDocuments(docs);
+			rebuilt = true;
+		});
+		return rebuilt;
+	}
+
+	/** Delete every document row and insert `docs` (caller holds the transaction). */
+	#replaceAllDocuments(docs: ReadonlyArray<{ fileName: string; text: string }>): void {
+		this.#db.exec("DELETE FROM postings");
+		this.#db.exec("DELETE FROM docs");
+		for (const doc of docs) {
+			const { termFrequencies, length } = documentFromText(doc.text);
+			this.#insertDocumentRow(doc.fileName, length, termFrequencies);
+		}
 	}
 
 	/** True when the meta table carries `key` — the one-time markers live here. */
@@ -551,11 +574,23 @@ export function rebuildBm25StoreFromRounds(
 		 * the silent skip.
 		 */
 		onUnreadableRound?: (fileName: string, reason: string) => void;
+		/**
+		 * PR-177 R2.F5: when true, the replace-all rebuild is guarded by an
+		 * in-transaction emptiness re-check (`rebuildIfEmpty`) — a concurrent
+		 * writer's committed upsert makes the rebuild a no-op instead of
+		 * erasing it. Default false (the standalone rebuild scripts keep
+		 * unconditional replace semantics).
+		 */
+		emptyGuarded?: boolean;
 	} = {},
 ): number {
 	const fsImpl = opts.fsImpl ?? fs;
 	if (!fsImpl.existsSync(roundsDir)) {
-		store.rebuild([]);
+		if (opts.emptyGuarded) {
+			store.rebuildIfEmpty([]);
+		} else {
+			store.rebuild([]);
+		}
 		return 0;
 	}
 	const roundFileNames = fsImpl
@@ -573,7 +608,11 @@ export function rebuildBm25StoreFromRounds(
 			opts.onUnreadableRound?.(fileName, error instanceof Error ? error.message : String(error));
 		}
 	}
-	store.rebuild(docs);
+	if (opts.emptyGuarded) {
+		store.rebuildIfEmpty(docs);
+	} else {
+		store.rebuild(docs);
+	}
 	return docs.length;
 }
 
@@ -600,7 +639,11 @@ export function loadOrRebuildBm25StoreForRead(
 	const store = openBm25Store(roundsDir, opts);
 	const artifactExists = fsImpl.existsSync(ownBm25SqlitePath(roundsDir, opts));
 	if (!artifactExists || store.documentCount === 0) {
-		rebuildBm25StoreFromRounds(store, roundsDir, opts);
+		// PR-177 R2.F5: the emptiness observed here is only a hint — the
+		// authoritative re-check runs inside the rebuild's write transaction,
+		// so a writer that commits while this reader scans the round files
+		// is not erased, and this cached read handle serves its document.
+		rebuildBm25StoreFromRounds(store, roundsDir, { ...opts, emptyGuarded: true });
 	}
 	return store;
 }
@@ -631,8 +674,10 @@ export function openBm25StoreWithImport(
 	const artifactExists = fsImpl.existsSync(ownBm25SqlitePath(roundsDir, opts));
 	if (!artifactExists || store.documentCount === 0) {
 		// The opener's fsImpl seam lacks readdirSync; the rebuild reads the
-		// real rounds directory at the same path.
-		rebuildBm25StoreFromRounds(store, roundsDir, { ...opts, fsImpl: undefined });
+		// real rounds directory at the same path. PR-177 R2.F5: guarded by
+		// the in-transaction emptiness re-check — a concurrent writer's
+		// committed upsert is not erased by this recovery rebuild.
+		rebuildBm25StoreFromRounds(store, roundsDir, { ...opts, fsImpl: undefined, emptyGuarded: true });
 		importLegacyBm25Json(store, roundsDir, { ...opts, fsImpl: undefined });
 		return store;
 	}

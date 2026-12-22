@@ -5,7 +5,9 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { buildBm25Index, roundTextForBm25, scoreBm25Query, tokenizeBm25 } from "./bm25-index.ts";
 import {
 	type Bm25Store,
+	loadOrRebuildBm25StoreForRead,
 	openBm25Store,
+	openBm25StoreWithImport,
 	ownBm25SqliteFilename,
 	ownBm25SqlitePath,
 	rebuildBm25StoreFromRounds,
@@ -25,6 +27,11 @@ afterEach(() => {
 /** Open a store over the temp rounds directory with a fixed host id. */
 function openStore(hostId = "cowork"): Bm25Store {
 	return openBm25Store(tempDir, { configuredHostId: hostId });
+}
+
+/** Write one round fixture file into the temp rounds directory. */
+function writeRound(fileName: string, round: Pick<RoundData, "userPrompt" | "responseSequence">): void {
+	fs.writeFileSync(path.join(tempDir, fileName), JSON.stringify(round));
 }
 
 /** A tiny fixed corpus used by the differential-equivalence tests. */
@@ -271,6 +278,62 @@ it("treats the token 'constructor' like the legacy store (own-property counting)
 	store.upsert("a.json", "constructor constructor other");
 	expect(store.score("constructor").get("a.json")).toBeGreaterThan(0);
 	expect(store.document("a.json")?.termFrequencies.constructor).toBe(2);
+});
+
+it("a reader's stale empty-store rebuild revalidates in-transaction and serves a concurrent writer's committed upsert", () => {
+	// claim: bm25-review-round2-SC-4/PR177:R2.F5/empty-rebuild-recheck-preserves-concurrent-writer
+	// claim text: a reader's empty-store rebuild re-checks emptiness inside its ordered write transaction, so a writer's upsert committed while the reader scanned the round files is never erased, and the reader's cached read handle serves the surviving document
+	// scenario: Scenario: Concurrent writer survives a stale empty-store rebuild
+	//   Given an empty BM25 SQLite artifact and a historical round file
+	//   When a reader passes the empty check and scans the round files
+	//   And a second-connection writer commits an upsert before the reader's rebuild transaction
+	//   Then the reader's rebuild is skipped by the in-transaction recheck
+	//   And the reader's handle serves the writer's committed document
+	writeRound("reader.json", { userPrompt: "stalebuild scan marker", responseSequence: "round text" });
+	let writerCommitted = false;
+	// The writer's upsert lands exactly in the reader's check-to-rebuild
+	// window: the first round-file read inside the scan commits it on a
+	// second connection to the same artifact.
+	const hookedReadFileSync = ((filePath: fs.PathOrFileDescriptor, options?: Parameters<typeof fs.readFileSync>[1]) => {
+		if (!writerCommitted) {
+			writerCommitted = true;
+			openBm25Store(tempDir, { configuredHostId: "cowork" }).upsert(
+				"writer.json",
+				"concurrentwriter survives the rebuild window",
+			);
+		}
+		return fs.readFileSync(filePath, options);
+	}) as typeof fs.readFileSync;
+	const readStore = loadOrRebuildBm25StoreForRead(tempDir, {
+		configuredHostId: "cowork",
+		fsImpl: { ...fs, readFileSync: hookedReadFileSync },
+	});
+	// The rebuild saw the writer's commit inside its transaction and skipped;
+	// the interleaving observed through the reader's handle is 0→1→1, never 0→1→0.
+	expect(readStore.documentCount).toBe(1);
+	expect(readStore.document("writer.json")).toBeDefined();
+	expect(readStore.score("concurrentwriter").get("writer.json")).toBeGreaterThan(0);
+	expect(readStore.document("reader.json")).toBeUndefined();
+});
+
+it("rebuildIfEmpty performs the guarded rebuild only when the store is still empty in-transaction", () => {
+	// claim: bm25-review-round2-SC-4/PR177:R2.F5/rebuild-if-empty-two-connection-guard
+	// claim text: the guarded rebuild primitive re-checks emptiness inside its write transaction — a second connection's committed upsert makes it a no-op, and it only replaces when the store is still empty
+	// scenario: Scenario: Guarded rebuild skips a concurrently committed document
+	//   Given an empty BM25 SQLite artifact observed by connection A
+	//   When a second connection commits an upsert before A's guarded rebuild
+	//   Then A's guarded rebuild is a no-op and the writer's document survives
+	//   And an empty store is rebuilt normally
+	const guarded = openStore();
+	openStore().upsert("writer.json", "concurrentwriter survives the rebuild");
+	expect(guarded.rebuildIfEmpty([{ fileName: "reader.json", text: "stalebuild scan marker" }])).toBe(false);
+	expect(guarded.documentCount).toBe(1);
+	expect(guarded.document("writer.json")).toBeDefined();
+	expect(guarded.document("reader.json")).toBeUndefined();
+
+	const empty = openStore("otherhost"); // fresh artifact — the temp dir's default artifact already carries rows
+	expect(empty.rebuildIfEmpty([{ fileName: "reader.json", text: "stalebuild scan marker" }])).toBe(true);
+	expect(empty.document("reader.json")).toBeDefined();
 });
 
 it("discards a corrupt artifact and opens a fresh empty store", () => {
