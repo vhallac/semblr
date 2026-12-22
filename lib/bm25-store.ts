@@ -459,6 +459,12 @@ export interface Bm25MigrationFs {
  * inside it (F3): concurrent first writers import exactly once, an
  * interrupted import leaves nothing committed, and an empty import is still
  * marked. The marker makes every later call a no-op — the JSON is never
+ * Insert-if-absent precedence (PR-177 R2.F4, unconditional): a legacy row
+ * whose filename already carries a round-derived row is skipped — the round
+ * files are the truth (D-010), so round-derived rows are never replaced by
+ * stale legacy content. On a plain first write the store is empty, so every
+ * legacy row is admitted there.
+ *
  * parsed again (D-e: this importer path is the sole surviving legacy JSON
  * parser; the runtime reader/writer is deleted in unit-005). The JSON file
  * itself stays on disk (D-b: on-disk data files are an operator action). A
@@ -475,14 +481,6 @@ export function importLegacyBm25Json(
 		configuredHostId?: string;
 		hostname?: string;
 		fsImpl?: Pick<typeof fs, "existsSync" | "readFileSync">;
-		/**
-		 * Recovery precedence (PR-177 R2.F1): after a round-file rebuild the
-		 * legacy import runs `absent-only` — it fills only filenames with no
-		 * round-derived row, so round-derived rows are never replaced by stale
-		 * legacy content. The default `replace` keeps the plain first-write
-		 * import semantics (legacy rows are the whole store then).
-		 */
-		mode?: "replace" | "absent-only";
 	} = {},
 ): boolean {
 	const fsImpl = opts.fsImpl ?? fs;
@@ -513,8 +511,12 @@ export function importLegacyBm25Json(
 				length: doc.length,
 				termFrequencies: doc.termFrequencies,
 			}));
-			const admitted =
-				opts.mode === "absent-only" ? docs.filter((doc) => store.document(doc.fileName) === undefined) : docs;
+			// Insert-if-absent (PR-177 R2.F4, the unit-001 precedence,
+			// unconditional): a legacy row whose filename already carries a
+			// round-derived row is skipped — round-derived rows are never
+			// replaced by stale legacy content. On a plain first write the store
+			// is empty, so every legacy row is admitted there.
+			const admitted = docs.filter((doc) => store.document(doc.fileName) === undefined);
 			return { docs: admitted, markerValue: path.basename(candidate) };
 		});
 	} catch {
@@ -631,7 +633,7 @@ export function openBm25StoreWithImport(
 		// The opener's fsImpl seam lacks readdirSync; the rebuild reads the
 		// real rounds directory at the same path.
 		rebuildBm25StoreFromRounds(store, roundsDir, { ...opts, fsImpl: undefined });
-		importLegacyBm25Json(store, roundsDir, { ...opts, fsImpl: undefined, mode: "absent-only" });
+		importLegacyBm25Json(store, roundsDir, { ...opts, fsImpl: undefined });
 		return store;
 	}
 	importLegacyBm25Json(store, roundsDir, opts);
