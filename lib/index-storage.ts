@@ -1,8 +1,12 @@
 import * as fs from "node:fs";
 import { indexRoundFileFromPath } from "./index-io.ts";
 
-export interface IndexEntry {
+export interface IndexEntryMetadata {
 	filePath: string;
+	model?: string;
+}
+
+export interface IndexEntry extends IndexEntryMetadata {
 	vector: number[];
 	model?: string;
 	/** Optional 4th CSV column: embedding-input hash stamp (see lib/index-io.ts). */

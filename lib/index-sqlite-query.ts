@@ -5,7 +5,7 @@ import { load } from "sqlite-vec";
 import { dedupeIndexEntries, indexRoundFileFromPath, indexRowMergeKey } from "./index-io.ts";
 import { type IndexSqliteFs, labelSuffixSql, resolveIndexArtifacts } from "./index-sqlite.ts";
 import { readIndexSqliteRows } from "./index-sqlite-write.ts";
-import type { IndexEntry } from "./index-storage.ts";
+import type { IndexEntry, IndexEntryMetadata } from "./index-storage.ts";
 
 /**
  * SQLite retrieval query path for the per-host embedding-index artifacts
@@ -276,6 +276,38 @@ export function loadIndexSqliteMerged(roundsDir: string, opts: LoadIndexSqliteMe
 		}
 	}
 	return opts.dedupe === false ? entries : dedupeIndexEntries(entries);
+}
+
+/**
+ * Merged metadata-only read for startup coverage and fresh status counts.
+ * Each artifact is attached read-only in the same sorted order as the full-row
+ * reader, and only `file_path` and `model` are selected. Model-less rows keep
+ * their undefined-model representation, and the existing merge-key dedupe and
+ * corrupt-artifact warning behavior are preserved. No vector payload is read
+ * or JSON-parsed.
+ */
+export function loadIndexSqliteMergedMetadata(
+	roundsDir: string,
+	opts: LoadIndexSqliteMergedOptions = {},
+): IndexEntryMetadata[] {
+	const ctx = openQueryableArtifacts(roundsDir, opts);
+	if (ctx === null) return [];
+	try {
+		const entries: IndexEntryMetadata[] = [];
+		for (const { name } of ctx.schemas) {
+			const rows = ctx.db
+				.prepare(`SELECT file_path, model FROM "${name}".index_rows ORDER BY rowid`)
+				.all() as Array<{ file_path: unknown; model: unknown }>;
+			for (const row of rows) {
+				const entry: IndexEntryMetadata = { filePath: String(row.file_path) };
+				if (typeof row.model === "string" && row.model !== "") entry.model = row.model;
+				entries.push(entry);
+			}
+		}
+		return opts.dedupe === false ? entries : dedupeIndexEntries(entries);
+	} finally {
+		ctx.db.close();
+	}
 }
 
 /** Options of the aggregate query surface (PR-174 F2). */

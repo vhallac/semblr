@@ -2,8 +2,9 @@ import type * as fs from "node:fs";
 import * as path from "node:path";
 import { FORCING_INDEX_SUFFIXES, forcingReproducibleSuffixes } from "./embed-round.ts";
 import type { VectorIndexEntry } from "./index-io.ts";
-import { loadIndexSqliteMerged } from "./index-sqlite-query.ts";
+import { loadIndexSqliteMergedMetadata } from "./index-sqlite-query.ts";
 import { recoverOwnIndexSqlite } from "./index-sqlite-recovery.ts";
+import type { IndexEntryMetadata } from "./index-storage.ts";
 import type { PromptNoiseOptions } from "./round-capture.ts";
 import { readRoundJson } from "./round-io.ts";
 import { clearScanCutoff, saveScanCutoff } from "./scan-register.ts";
@@ -178,7 +179,7 @@ export interface StartupBackfillOutcome {
 	 * non-backfill reason, or an error) or when the inline embed pass
 	 * appended rows (captured entries stale — the caller re-reads).
 	 */
-	indexEntries: VectorIndexEntry[] | null;
+	indexEntries: IndexEntryMetadata[] | null;
 }
 
 export async function runStartupBackfill(deps: StartupBackfillDeps): Promise<StartupBackfillOutcome> {
@@ -204,7 +205,7 @@ export async function runStartupBackfill(deps: StartupBackfillDeps): Promise<Sta
 	if (!sessionFile) {
 		return { indexEntries: null };
 	}
-	const mergedIndexForStatus: { value: VectorIndexEntry[] | null } = { value: null };
+	const mergedIndexForStatus: { value: IndexEntryMetadata[] | null } = { value: null };
 	try {
 		// Issue #158 (unit-008 consumer wiring): an absent or corrupt own artifact
 		// is treated as empty. On a discard the scan register is cleared so the
@@ -275,7 +276,7 @@ export async function runStartupBackfill(deps: StartupBackfillDeps): Promise<Sta
 			// model must not be re-embedded locally on every startup.
 			// Issue #158 (unit-009): the pending predicate is built over the merged
 			// SQLite artifact view — the own artifact plus every foreign artifact.
-			const indexEntries = loadIndexSqliteMerged(roundsDir, { configuredHostId: config.hostId });
+			const indexEntries = loadIndexSqliteMergedMetadata(roundsDir, { configuredHostId: config.hostId });
 			mergedIndexForStatus.value = indexEntries;
 			// F2 (PR !141 review): the pending count and the `just index` sweep must
 			// classify a recovered round alike. The sweep derives the *forcing*

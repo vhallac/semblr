@@ -10,10 +10,12 @@ import {
 	indexStoreHasRowsSqlite,
 	loadForeignIndexSqlite,
 	loadIndexSqliteMerged,
+	loadIndexSqliteMergedMetadata,
 	queryIndexSqlite,
 } from "./index-sqlite-query.ts";
 import { appendIndexRowsToSqlite } from "./index-sqlite-write.ts";
 import { countUniqueIndexedRounds } from "./index-storage.ts";
+import { buildCurrentModelRowPredicate, planStartupPendingScan } from "./session-backfill.ts";
 
 let tempDir: string;
 
@@ -302,6 +304,62 @@ describe("loadIndexSqliteMerged — merged full-row read (unit-016)", () => {
 		const entries = loadIndexSqliteMerged(tempDir, { hostname: "hosta", dedupe: false });
 
 		expect(entries).toHaveLength(2);
+	});
+});
+
+describe("loadIndexSqliteMergedMetadata — metadata-only merged read", () => {
+	it("matches full-row pending and count results across artifact and model cases", () => {
+		appendHost("hosta", [
+			{ filePath: "current.json:prompt", vector: [1, 0], model: "current" },
+			{ filePath: "current.json:response", vector: [0, 1], model: "current" },
+			{ filePath: "stale.json:prompt", vector: [1, 0], model: "old" },
+			{ filePath: "stale.json:response", vector: [0, 1], model: "current" },
+			{ filePath: "legacy.json:prompt", vector: [1, 0] },
+			{ filePath: "duplicate.json:prompt", vector: [1, 0], model: "current" },
+		]);
+		appendHost("hostb", [
+			{ filePath: "duplicate.json:prompt", vector: [0, 1], model: "current" },
+			{ filePath: "foreign.json:prompt", vector: [1, 0], model: "current" },
+			{ filePath: "current.json:prompt", vector: [0, 1], model: "current" },
+			{ filePath: "foreign-legacy.json:prompt", vector: [0, 1] },
+		]);
+
+		const full = loadIndexSqliteMerged(tempDir, { hostname: "hosta" });
+		const metadata = loadIndexSqliteMergedMetadata(tempDir, { hostname: "hosta" });
+		expect(metadata).toEqual(
+			full.map(({ filePath, model }) => ({ filePath, ...(model === undefined ? {} : { model }) })),
+		);
+		expect(metadata.every((entry) => !("vector" in entry))).toBe(true);
+
+		const files = [
+			"current.json",
+			"stale.json",
+			"legacy.json",
+			"foreign.json",
+			"duplicate.json",
+			"foreign-legacy.json",
+			"missing.json",
+		];
+		const fullPlan = planStartupPendingScan(files, buildCurrentModelRowPredicate(full, "current"));
+		const metadataPlan = planStartupPendingScan(files, buildCurrentModelRowPredicate(metadata, "current"));
+		expect(metadataPlan).toEqual(fullPlan);
+		expect(metadataPlan.pendingFiles).toEqual(["stale.json", "missing.json"]);
+		expect(countUniqueIndexedRounds(metadata)).toBe(countUniqueIndexedRounds(full));
+		expect(countUniqueIndexedRounds(metadata)).toBe(6);
+	});
+
+	it("skips corrupt artifacts with the existing warning semantics", () => {
+		appendHost("hosta", [{ filePath: "a1.json:prompt", vector: [1, 0], model: "alpha" }]);
+		fs.writeFileSync(path.join(tempDir, "index.corrupt.sqlite"), "this is not a sqlite database");
+		const warnings: string[] = [];
+
+		const entries = loadIndexSqliteMergedMetadata(tempDir, {
+			hostname: "hosta",
+			warn: (message) => warnings.push(message),
+		});
+
+		expect(entries).toEqual([{ filePath: "a1.json:prompt", model: "alpha" }]);
+		expect(warnings.some((message) => message.includes("index.corrupt.sqlite"))).toBe(true);
 	});
 });
 

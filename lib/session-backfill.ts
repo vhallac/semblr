@@ -16,7 +16,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { classifyRoundCoverage, type EmbedRoundDeps, embedRound, FORCING_INDEX_SUFFIXES } from "./embed-round.ts";
 import { canonicalDuplicateKey, type DuplicateKeyRound } from "./hash.ts";
-import { indexRoundFileFromPath, indexRowSuffix, type VectorIndexEntry } from "./index-io.ts";
+import { indexRoundFileFromPath, indexRowSuffix } from "./index-io.ts";
+import type { IndexEntryMetadata } from "./index-storage.ts";
 import { parsePiSessionJsonl, reconstructPiSessionRounds } from "./pi-session.ts";
 import type { PromptNoiseOptions } from "./round-capture.ts";
 import { buildAgentEndRoundData, deriveRoundFile, isPromptOnlyRound } from "./round-capture.ts";
@@ -676,19 +677,19 @@ export interface StartupEmbedPlan {
  * what "this round is indexed" means: index rows, not the promptEmbedding
  * marker.
  */
-export function buildCurrentModelRowPredicate(
-	entries: readonly VectorIndexEntry[],
+export function buildCurrentModelRowPredicate<T extends IndexEntryMetadata>(
+	entries: readonly T[],
 	currentModel: string,
 	forcingSuffixesFor?: (fileName: string) => ReadonlySet<string>,
 ): (fileName: string) => boolean {
-	const entriesByRound = new Map<string, VectorIndexEntry[]>();
+	const entriesByRound = new Map<string, IndexEntryMetadata[]>();
 	for (const entry of entries) {
 		const roundFile = path.basename(indexRoundFileFromPath(entry.filePath));
 		const list = entriesByRound.get(roundFile);
 		if (list) list.push(entry);
 		else entriesByRound.set(roundFile, [entry]);
 	}
-	const isCurrent = (entry: VectorIndexEntry): boolean => entry.model === undefined || entry.model === currentModel;
+	const isCurrent = (entry: IndexEntryMetadata): boolean => entry.model === undefined || entry.model === currentModel;
 	const coverage = new Map<string, boolean>();
 	for (const [roundFile, roundEntries] of entriesByRound) {
 		const hasPromptRow = roundEntries.some((entry) => indexRowSuffix(entry.filePath) === ":prompt");

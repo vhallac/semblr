@@ -1,17 +1,19 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { DatabaseSync } from "node:sqlite";
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadOrRebuildBm25Index, ownBm25IndexPath } from "./bm25-index.ts";
 import { createRoundFilePath } from "./hash.ts";
 import { ownSqliteArtifactPath } from "./index-sqlite.ts";
 import { loadIndexSqliteMerged } from "./index-sqlite-query.ts";
 import { appendIndexRowToSqlite, readIndexSqliteRows } from "./index-sqlite-write.ts";
+import { countUniqueIndexedRounds } from "./index-storage.ts";
 import { createRecoveryIndexDeps } from "./recovery-index-deps.ts";
 import { loadScanCutoff, saveScanCutoff } from "./scan-register.ts";
 import { loadToolIndex, ownToolIndexPath } from "./search-tools.ts";
 import { backfillMissingRounds, type IndexRecoveredRoundsDeps } from "./session-backfill.ts";
-import { runStartupBackfill } from "./startup-backfill.ts";
+import { runStartupBackfill, type StartupBackfillOutcome } from "./startup-backfill.ts";
 
 // R1.F1 (PR !160 review): the session_start handler's startup backfill block
 // (previous-session recovery + issue #136 pending scan + inline embed or
@@ -160,8 +162,8 @@ describe("runStartupBackfill own-shard read cost (R2.F2, issue #136)", () => {
 		probe: StartupProbe,
 		sessionDir: string,
 		opts: { recoveryIndexDeps?: IndexRecoveredRoundsDeps } = {},
-	): Promise<void> {
-		await runStartupBackfill({
+	): Promise<StartupBackfillOutcome> {
+		return runStartupBackfill({
 			reason: "startup",
 			fs,
 			roundsDir,
@@ -517,5 +519,54 @@ describe("runStartupBackfill own-shard read cost (R2.F2, issue #136)", () => {
 		const rows = readIndexSqliteRows(ownArtifact);
 		expect(rows.some((row) => row.filePath.endsWith(":prompt"))).toBe(true);
 		expect(rows.some((row) => row.filePath.endsWith(":response"))).toBe(true);
+	});
+
+	// claim: pr174-r8-SC-1/issue-158-SC-1/test_startup_pending_scan_preserves_coverage_without_reading_embedding_payloads
+	// claim text: startup evaluates pending rounds and reuses the fresh result for
+	//   the indexed count from filePath/model metadata without reading or parsing
+	//   embedding vector payloads; classification matches the full-row reference.
+	// scenario: Scenario: Startup preserves coverage without reading embedding payloads
+	it("test_startup_pending_scan_preserves_coverage_without_reading_embedding_payloads", async () => {
+		const { sessionDir, recovered } = await seedStaleSession("sessions-metadata-scan", "u1", "metadata scan answer");
+		appendIndexRowToSqlite(
+			roundsDir,
+			{ filePath: `${recovered}:prompt`, vector: [1, 2], model: "text-embedding-3-small" },
+			{ hostname: HOST_ID },
+		);
+		appendIndexRowToSqlite(
+			roundsDir,
+			{ filePath: `${recovered}:response`, vector: [3, 4], model: "text-embedding-3-small" },
+			{ hostname: HOST_ID },
+		);
+		const artifact = ownSqliteArtifactPath(roundsDir, { hostname: HOST_ID });
+		const db = new DatabaseSync(artifact);
+		try {
+			db.prepare("UPDATE index_rows SET vector = ? WHERE file_path = ?").run("not-json", `${recovered}:prompt`);
+		} finally {
+			db.close();
+		}
+		// The full-row reference cannot parse this payload; metadata classification must not need it.
+		expect(() => readIndexSqliteRows(artifact)).toThrow();
+
+		const parseSpy = vi.spyOn(JSON, "parse");
+		const probe = newProbe();
+		try {
+			const outcome = await runStartup(probe, sessionDir);
+			expect(outcome.indexEntries).toEqual(
+				expect.arrayContaining([
+					{ filePath: `${recovered}:prompt`, model: "text-embedding-3-small" },
+					{ filePath: `${recovered}:response`, model: "text-embedding-3-small" },
+				]),
+			);
+			expect(outcome.indexEntries?.every((entry) => !("vector" in entry))).toBe(true);
+			expect(countUniqueIndexedRounds(outcome.indexEntries ?? [])).toBe(1);
+			expect(parseSpy.mock.calls.some(([value]) => value === "not-json")).toBe(false);
+			expect(probe.ownShardReads).toBe(0);
+			expect(probe.embedTexts).toEqual([]);
+			expect(probe.statuses.some((message) => message.includes("backfill failed"))).toBe(false);
+			expect(probe.statuses.some((message) => message.includes("pending embedding backfill"))).toBe(false);
+		} finally {
+			parseSpy.mockRestore();
+		}
 	});
 });
