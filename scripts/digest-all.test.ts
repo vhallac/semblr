@@ -2018,14 +2018,15 @@ describe("digest-all script", () => {
 		// initial in-memory load (issue #139) and one for the final rewrite's
 		// baseline re-read that merges rows appended during the sweep (decision
 		// 005). The trailing summary count comes from the in-memory rows, so it
-		// costs no extra full-index read. The single whole-index write is the one
-		// wholesale rewrite.
+		// costs no extra full-index read. The two writes are the one-time legacy
+		// import marker (R2.F2: a no-source first write commits the marker —
+		// once per host, flat in N) plus the one wholesale rewrite.
 		expect(small.indexReads).toBe(2);
 		expect(medium.indexReads).toBe(2);
 		expect(large.indexReads).toBe(2);
-		expect(small.indexWrites).toBe(1);
-		expect(medium.indexWrites).toBe(1);
-		expect(large.indexWrites).toBe(1);
+		expect(small.indexWrites).toBe(2);
+		expect(medium.indexWrites).toBe(2);
+		expect(large.indexWrites).toBe(2);
 
 		// Every mismatched round is still re-embedded (3 vectors per round) — the
 		// I/O got cheaper, not the work.

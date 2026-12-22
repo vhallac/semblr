@@ -182,23 +182,51 @@ export class Bm25Store {
 		markerKey: string,
 		markerValue: string,
 	): boolean {
+		return this.importUnderMarkerOnce(markerKey, () => ({ docs, markerValue }));
+	}
+
+	/**
+	 * The legacy import's ordered migration critical section (PR-177 R2.F2,
+	 * mirroring lib/index-sqlite-adopt.ts): `attempt` — the source read/parse
+	 * and the candidate selection — runs INSIDE one write transaction together
+	 * with the row inserts and the marker commit, after the marker is
+	 * re-checked inside that same transaction. There is no
+	 * parse-before-transaction window: a concurrent first writer that is
+	 * blocked on the write lock never parses the source it will skip, and the
+	 * source is parsed at most once per host. An empty candidate set still
+	 * commits the marker. `attempt` throwing (a source that vanished between
+	 * the existence check and the read, or write-lock contention) rolls the
+	 * transaction back with nothing committed and propagates to the caller —
+	 * no marker, so a later write retries the import.
+	 */
+	importUnderMarkerOnce(
+		markerKey: string,
+		attempt: () => {
+			docs: ReadonlyArray<{ fileName: string; length: number; termFrequencies: Readonly<Record<string, number>> }>;
+			markerValue: string;
+		},
+	): boolean {
 		let imported = false;
 		this.#runInTransaction(() => {
 			// Re-check INSIDE the write transaction: a concurrent writer that
 			// committed its import while this process was blocked on the lock
 			// is now visible, and this caller skips the import (exactly once).
 			if (this.hasMetaKey(markerKey)) return;
-			for (const doc of docs) {
+			const result = attempt();
+			for (const doc of result.docs) {
 				this.#insertDocumentRow(doc.fileName, doc.length, doc.termFrequencies);
 			}
-			this.#db
-				.prepare(
-					"INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-				)
-				.run(markerKey, markerValue);
+			this.#setMeta(markerKey, result.markerValue);
 			imported = true;
 		});
 		return imported;
+	}
+
+	/** Upsert the one-time markers (caller holds the transaction). */
+	#setMeta(key: string, value: string): void {
+		this.#db
+			.prepare("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+			.run(key, value);
 	}
 
 	/**
@@ -463,12 +491,22 @@ export function importLegacyBm25Json(
 	if (store.hasMetaKey(LEGACY_IMPORT_MARKER)) return false;
 	const { hostId } = resolveHostId({ configuredHostId: opts.configuredHostId, hostname: opts.hostname });
 	const candidates = [path.join(roundsDir, `index.bm25.${hostId}.json`), path.join(roundsDir, LEGACY_BM25_FILENAME)];
-	for (const candidate of candidates) {
-		if (!fsImpl.existsSync(candidate)) continue;
-		try {
+	// Only the cheap existence check runs outside the critical section — the
+	// source read/parse itself lives inside the import transaction (PR-177
+	// R2.F2: no parse-before-transaction window).
+	const present = candidates.filter((candidate) => fsImpl.existsSync(candidate));
+	try {
+		if (present.length === 0) {
+			// No-source first write: the import is marked done anyway, so a
+			// legacy JSON that only appears later is never imported (PR-177
+			// R2.F2: once-only includes the empty/no-source case).
+			return store.importUnderMarkerOnce(LEGACY_IMPORT_MARKER, () => ({ docs: [], markerValue: "" }));
+		}
+		const candidate = present[0];
+		return store.importUnderMarkerOnce(LEGACY_IMPORT_MARKER, () => {
 			// loadBm25Index validates and swallows parse errors (corrupt JSON
-			// imports as empty); the store commits rows + marker atomically,
-			// so a retried import after an interruption starts from nothing.
+			// imports as empty); rows + marker commit atomically, so a retried
+			// import after an interruption starts from nothing.
 			const legacy = loadBm25Index(candidate, fsImpl);
 			const docs = Object.entries(legacy.documents).map(([fileName, doc]) => ({
 				fileName,
@@ -477,16 +515,15 @@ export function importLegacyBm25Json(
 			}));
 			const admitted =
 				opts.mode === "absent-only" ? docs.filter((doc) => store.document(doc.fileName) === undefined) : docs;
-			return store.importDocumentsWithMarker(admitted, LEGACY_IMPORT_MARKER, path.basename(candidate));
-		} catch {
-			// Lost race: the legacy file was claimed/removed between the check
-			// and the read, or another first writer holds the write lock —
-			// proceed with the store (D-024 semantics). No marker was
-			// committed, so a later write retries the import.
-			return false;
-		}
+			return { docs: admitted, markerValue: path.basename(candidate) };
+		});
+	} catch {
+		// Lost race: the legacy file was claimed/removed between the existence
+		// check and the read, or another first writer holds the write lock —
+		// proceed with the store (D-024 semantics). No marker was committed,
+		// so a later write retries the import.
+		return false;
 	}
-	return false;
 }
 
 /**

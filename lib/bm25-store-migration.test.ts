@@ -85,12 +85,29 @@ describe("one-time legacy JSON import (extension 5.a)", () => {
 		expect(store.document("old.json")).toBeUndefined();
 	});
 
-	it("is a no-op when no legacy JSON artifact exists", () => {
+	it("marks the import done on a no-source first write and never imports a late-appearing legacy JSON", () => {
+		// claim: bm25-review-round2-SC-2/PR177:R2.F2/no-source-first-write-marks-import-done-late-source-absent
+		// claim text: a first write with no legacy JSON source commits the import marker, and a legacy JSON that only appears afterwards is never imported
+		// scenario: Scenario: No-source first write marks the import done
+		//   Given a host with no BM25 SQLite artifact and no legacy JSON source
+		//   When the host performs its first BM25 write
+		//   Then the import marker is committed
+		//   When a legacy JSON appears and a later write runs
+		//   Then the late content is not imported
 		const store = openBm25StoreWithImport(tempDir, { configuredHostId: "cowork" });
 		expect(store.documentCount).toBe(0);
-		// No source file → no marker committed: a later first write still owns
-		// the import (the importer's documented retry semantics).
-		expect(store.hasMetaKey("legacyImported")).toBe(false);
+		// The empty/no-source import is marked done (PR-177 R2.F2).
+		expect(store.hasMetaKey("legacyImported")).toBe(true);
+
+		// A legacy JSON arriving after the no-source marker is not imported.
+		fs.writeFileSync(
+			path.join(tempDir, "index.bm25.cowork.json"),
+			JSON.stringify(buildBm25Index([{ fileName: "late.json", text: "late arriving content" }])),
+		);
+		const again = openBm25StoreWithImport(tempDir, { configuredHostId: "cowork" });
+		expect(again.document("late.json")).toBeUndefined();
+		expect(again.score("late").size).toBe(0);
+		expect(again.documentCount).toBe(0);
 	});
 
 	it("swallows a corrupt legacy JSON artifact and proceeds", () => {
@@ -308,6 +325,50 @@ describe("atomic race-safe import (F3 interleaving probes)", () => {
 		expect(store.documentCount).toBe(2);
 		expect(store.hasMetaKey("legacyImported")).toBe(true);
 		expect(readMarkerValue()).toBe("index.bm25.json");
+	});
+
+	it("two concurrent first imports parse the legacy JSON at most once — the parse lives inside the critical section", () => {
+		// claim: bm25-review-round2-SC-2/PR177:R2.F2/concurrent-imports-parse-at-most-once
+		// claim text: two concurrent first imports parse the legacy JSON at most once because the source read/parse runs inside the migration critical section, not before it
+		// scenario: Scenario: The source parse sits inside the critical section
+		//   Given a legacy JSON source and a foreign writer holding the write lock
+		//   When a first import attempts its critical section
+		//   Then the legacy JSON is not parsed (no parse-before-transaction window)
+		//   When the lock clears and the import retries
+		//   Then the legacy JSON is parsed exactly once and the import commits
+		let parseCount = 0;
+		const countingFs: Pick<typeof fs, "existsSync" | "readFileSync"> = {
+			existsSync: fs.existsSync,
+			readFileSync: ((...args: Parameters<typeof fs.readFileSync>) => {
+				parseCount++;
+				return fs.readFileSync(...args);
+			}) as typeof fs.readFileSync,
+		};
+		touchLegacyJson("index.bm25.json", LEGACY_DOCS);
+		const store = openStore("cowork");
+
+		// A foreign writer holds the write lock: the import cannot open its
+		// transaction — and because the read/parse runs INSIDE that critical
+		// section (PR-177 R2.F2), the blocked attempt parses nothing.
+		const blocker = new DatabaseSync(ownBm25SqlitePath(tempDir, { configuredHostId: "cowork" }));
+		blocker.exec("BEGIN IMMEDIATE");
+		expect(importLegacyBm25Json(store, tempDir, { configuredHostId: "cowork", fsImpl: countingFs })).toBe(false);
+		expect(parseCount).toBe(0);
+
+		blocker.exec("ROLLBACK");
+		blocker.close();
+
+		// The retry imports fully: the source is parsed exactly once overall.
+		expect(importLegacyBm25Json(store, tempDir, { configuredHostId: "cowork", fsImpl: countingFs })).toBe(true);
+		expect(parseCount).toBe(1);
+		expect(store.documentCount).toBe(2);
+		expect(store.hasMetaKey("legacyImported")).toBe(true);
+
+		// The racing-second-writer shape: a marker-committed import never
+		// parses at all (the fast path and the in-transaction re-check agree).
+		const second = openStore("cowork");
+		expect(importLegacyBm25Json(second, tempDir, { configuredHostId: "cowork", fsImpl: countingFs })).toBe(false);
+		expect(parseCount).toBe(1);
 	});
 
 	it("a legacy JSON arriving after the marker is committed is never imported (interleaving 3)", () => {
