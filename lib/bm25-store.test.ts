@@ -35,6 +35,25 @@ function writeRound(fileName: string, round: Pick<RoundData, "userPrompt" | "res
 	fs.writeFileSync(path.join(tempDir, fileName), JSON.stringify(round));
 }
 
+/** Commit a second-connection writer on the first round-file read. */
+function hookWriterDuringRoundScan(hostId = "cowork") {
+	let writerCommitted = false;
+	const hookedReadFileSync = ((filePath: fs.PathOrFileDescriptor, options?: Parameters<typeof fs.readFileSync>[1]) => {
+		if (!writerCommitted) {
+			writerCommitted = true;
+			openBm25Store(tempDir, { configuredHostId: hostId }).upsert(
+				"writer.json",
+				"concurrentwriter survives the rebuild window",
+			);
+		}
+		return fs.readFileSync(filePath, options);
+	}) as typeof fs.readFileSync;
+	return {
+		fsImpl: { ...fs, readFileSync: hookedReadFileSync },
+		writerCommitted: () => writerCommitted,
+	};
+}
+
 /** Create a valid SQLite artifact whose docs table lacks the required length column. */
 function writeWrongSchemaArtifact(hostId = "cowork"): void {
 	const artifact = ownBm25SqlitePath(tempDir, { configuredHostId: hostId });
@@ -314,60 +333,56 @@ it("preserves __proto__ tokens in both BM25 implementations", () => {
 	expect(Object.getOwnPropertyDescriptor(store.document("a.json")?.termFrequencies, "__proto__")?.value).toBe(2);
 });
 
-it("a reader's stale empty-store rebuild revalidates in-transaction and serves a concurrent writer's committed upsert", () => {
-	// claim: bm25-review-round2-SC-4/PR177:R2.F5/empty-rebuild-recheck-preserves-concurrent-writer
-	// claim text: a reader's empty-store rebuild re-checks emptiness inside its ordered write transaction, so a writer's upsert committed while the reader scanned the round files is never erased, and the reader's cached read handle serves the surviving document
-	// scenario: Scenario: Concurrent writer survives a stale empty-store rebuild
-	//   Given an empty BM25 SQLite artifact and a historical round file
-	//   When a reader passes the empty check and scans the round files
-	//   And a second-connection writer commits an upsert before the reader's rebuild transaction
-	//   Then the reader's rebuild is skipped by the in-transaction recheck
-	//   And the reader's handle serves the writer's committed document
-	writeRound("reader.json", { userPrompt: "stalebuild scan marker", responseSequence: "round text" });
-	let writerCommitted = false;
-	// The writer's upsert lands exactly in the reader's check-to-rebuild
-	// window: the first round-file read inside the scan commits it on a
-	// second connection to the same artifact.
-	const hookedReadFileSync = ((filePath: fs.PathOrFileDescriptor, options?: Parameters<typeof fs.readFileSync>[1]) => {
-		if (!writerCommitted) {
-			writerCommitted = true;
-			openBm25Store(tempDir, { configuredHostId: "cowork" }).upsert(
-				"writer.json",
-				"concurrentwriter survives the rebuild window",
-			);
-		}
-		return fs.readFileSync(filePath, options);
-	}) as typeof fs.readFileSync;
-	const readStore = loadOrRebuildBm25StoreForRead(tempDir, {
-		configuredHostId: "cowork",
-		fsImpl: { ...fs, readFileSync: hookedReadFileSync },
-	});
-	// The rebuild saw the writer's commit inside its transaction and skipped;
-	// the interleaving observed through the reader's handle is 0→1→1, never 0→1→0.
-	expect(readStore.documentCount).toBe(1);
-	expect(readStore.document("writer.json")).toBeDefined();
-	expect(readStore.score("concurrentwriter").get("writer.json")).toBeGreaterThan(0);
-	expect(readStore.document("reader.json")).toBeUndefined();
+// claim: bm25-review-round3-SC-1/PR177:R3.F1/preserves-history-and-writer-through-read-recovery-opener
+// claim text: when a concurrent writer commits during recovery from an absent artifact, the historical round and writer document are both searchable and remain present after reopening through the real read opener
+// scenario: Scenario: Concurrent recovery preserves history and writer
+//   Given an absent artifact whose round files contain document H
+//   And a second connection commits document W after the reader's round scan but before its rebuild transaction
+//   When the reader completes recovery through the production read opener
+//   Then a search returns both H and W
+//   And reopening the store still returns both H and W
+it("preserves history and writer through the read recovery opener", () => {
+	writeRound("historical.json", { userPrompt: "historicalreadmarker", responseSequence: "historical response" });
+	const { fsImpl, writerCommitted } = hookWriterDuringRoundScan();
+
+	const store = loadOrRebuildBm25StoreForRead(tempDir, { configuredHostId: "cowork", fsImpl });
+
+	expect(writerCommitted()).toBe(true);
+	expect(store.document("historical.json")).toBeDefined();
+	expect(store.document("writer.json")).toBeDefined();
+	expect(store.score("historicalreadmarker").get("historical.json")).toBeGreaterThan(0);
+	expect(store.score("concurrentwriter").get("writer.json")).toBeGreaterThan(0);
+
+	const reopened = loadOrRebuildBm25StoreForRead(tempDir, { configuredHostId: "cowork" });
+	expect(reopened.documentCount).toBe(2);
+	expect(reopened.document("historical.json")).toBeDefined();
+	expect(reopened.document("writer.json")).toBeDefined();
 });
 
-it("rebuildIfEmpty performs the guarded rebuild only when the store is still empty in-transaction", () => {
-	// claim: bm25-review-round2-SC-4/PR177:R2.F5/rebuild-if-empty-two-connection-guard
-	// claim text: the guarded rebuild primitive re-checks emptiness inside its write transaction — a second connection's committed upsert makes it a no-op, and it only replaces when the store is still empty
-	// scenario: Scenario: Guarded rebuild skips a concurrently committed document
-	//   Given an empty BM25 SQLite artifact observed by connection A
-	//   When a second connection commits an upsert before A's guarded rebuild
-	//   Then A's guarded rebuild is a no-op and the writer's document survives
-	//   And an empty store is rebuilt normally
-	const guarded = openStore();
-	openStore().upsert("writer.json", "concurrentwriter survives the rebuild");
-	expect(guarded.rebuildIfEmpty([{ fileName: "reader.json", text: "stalebuild scan marker" }])).toBe(false);
-	expect(guarded.documentCount).toBe(1);
-	expect(guarded.document("writer.json")).toBeDefined();
-	expect(guarded.document("reader.json")).toBeUndefined();
+// claim: bm25-review-round3-SC-1/PR177:R3.F1/preserves-history-and-writer-through-write-recovery-opener
+// claim text: when a concurrent writer commits during recovery from an absent artifact, the historical round and writer document are both searchable and remain present after reopening through the real write opener
+// scenario: Scenario: Concurrent recovery preserves history and writer through the write opener
+//   Given an absent artifact whose round files contain document H
+//   And a second connection commits document W after the writer's round scan but before its rebuild transaction
+//   When recovery completes through the production write opener
+//   Then a search returns both H and W
+//   And reopening the store still returns both H and W
+it("preserves history and writer through the write recovery opener", () => {
+	writeRound("historical.json", { userPrompt: "historicalwritemarker", responseSequence: "historical response" });
+	const { fsImpl, writerCommitted } = hookWriterDuringRoundScan();
 
-	const empty = openStore("otherhost"); // fresh artifact — the temp dir's default artifact already carries rows
-	expect(empty.rebuildIfEmpty([{ fileName: "reader.json", text: "stalebuild scan marker" }])).toBe(true);
-	expect(empty.document("reader.json")).toBeDefined();
+	const store = openBm25StoreWithImport(tempDir, { configuredHostId: "cowork", fsImpl });
+
+	expect(writerCommitted()).toBe(true);
+	expect(store.document("historical.json")).toBeDefined();
+	expect(store.document("writer.json")).toBeDefined();
+	expect(store.score("historicalwritemarker").get("historical.json")).toBeGreaterThan(0);
+	expect(store.score("concurrentwriter").get("writer.json")).toBeGreaterThan(0);
+
+	const reopened = openBm25StoreWithImport(tempDir, { configuredHostId: "cowork" });
+	expect(reopened.documentCount).toBe(2);
+	expect(reopened.document("historical.json")).toBeDefined();
+	expect(reopened.document("writer.json")).toBeDefined();
 });
 
 // claim: bm25-review-round3-SC-3/PR177:R3.F3/rebuilds-wrong-schema-artifact-through-read-opener

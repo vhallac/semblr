@@ -242,21 +242,42 @@ export class Bm25Store {
 	}
 
 	/**
-	 * Rebuild from `docs` ONLY when the store is still empty inside the write
-	 * transaction (PR-177 R2.F5): the emptiness re-check runs under the write
-	 * lock, so a concurrent writer's upsert that committed while this caller
-	 * was scanning the round files is visible and the rebuild is skipped — a
-	 * stale empty-store rebuild can never erase a committed document. Returns
-	 * true when this call performed the rebuild.
+	 * Rebuild from a fresh round-file scan using short transactions.
+	 *
+	 * The scan runs outside the write transaction. Each attempt captures
+	 * SQLite's `data_version` generation before scanning and re-checks it in
+	 * the merge transaction. If another connection committed during the scan,
+	 * the attempt retries with a fresh scan. Once the generation is stable,
+	 * an empty store is replaced wholesale; a non-empty store is merged so a
+	 * concurrent writer's rows and the historical round rows both survive.
+	 * Repeated generation changes fail fast rather than holding a long lock.
+	 * Returns the number of documents in the committed scan.
 	 */
-	rebuildIfEmpty(docs: ReadonlyArray<{ fileName: string; text: string }>): boolean {
-		let rebuilt = false;
-		this.#runInTransaction(() => {
-			if (this.documentCount !== 0) return;
-			this.#replaceAllDocuments(docs);
-			rebuilt = true;
-		});
-		return rebuilt;
+	rebuildFromScan(scan: () => ReadonlyArray<{ fileName: string; text: string }>): number {
+		for (let attempt = 0; attempt < 2; attempt++) {
+			const generation = this.#generation();
+			const docs = scan();
+			let committed = false;
+			this.#runInTransaction(() => {
+				if (this.#generation() !== generation) return;
+				if (this.documentCount === 0) {
+					this.#replaceAllDocuments(docs);
+				} else {
+					for (const doc of docs) {
+						const { termFrequencies, length } = documentFromText(doc.text);
+						this.#insertDocumentRow(doc.fileName, length, termFrequencies);
+					}
+				}
+				committed = true;
+			});
+			if (committed) return docs.length;
+		}
+		throw new Error("BM25 recovery generation changed repeatedly; re-run the recovery");
+	}
+
+	#generation(): number {
+		const row = this.#db.prepare("PRAGMA data_version").get() as { data_version: number };
+		return Number(row.data_version);
 	}
 
 	/** Delete every document row and insert `docs` (caller holds the transaction). */
@@ -557,14 +578,16 @@ export function importLegacyBm25Json(
 
 /**
  * Rebuild the store from the round files (extension 5.a; BM25 is derivable,
- * unlike the embedding index): every document is replaced by the current
- * round-file contents in ONE transaction (D-010: the DB is a derived cache,
- * never the source of truth). Unreadable round files are skipped and, when
- * the caller passes `onUnreadableRound`, reported through it (PR-177 F7:
- * the standalone rebuild script restores its pre-#159 per-round stderr
- * warnings); artifact-shaped files (`index*`) and non-JSON files are
- * excluded exactly like the legacy scan. Returns the number of documents
- * rebuilt.
+ * unlike the embedding index): standalone rebuilds replace the whole document
+ * set in ONE transaction (D-010: the DB is a derived cache, never the source
+ * of truth). Recovery mode scans outside the write transaction and uses
+ * generation-checked rescan/merge short transactions so concurrent writer rows
+ * survive while historical rows are restored. Unreadable round files are
+ * skipped and, when the caller passes `onUnreadableRound`, reported through it
+ * (PR-177 F7: the standalone rebuild script restores its pre-#159 per-round
+ * stderr warnings); artifact-shaped files (`index*`) and non-JSON files are
+ * excluded exactly like the legacy scan. Returns the number of documents in
+ * the committed scan.
  */
 export function rebuildBm25StoreFromRounds(
 	store: Bm25Store,
@@ -579,44 +602,37 @@ export function rebuildBm25StoreFromRounds(
 		 */
 		onUnreadableRound?: (fileName: string, reason: string) => void;
 		/**
-		 * PR-177 R2.F5: when true, the replace-all rebuild is guarded by an
-		 * in-transaction emptiness re-check (`rebuildIfEmpty`) — a concurrent
-		 * writer's committed upsert makes the rebuild a no-op instead of
-		 * erasing it. Default false (the standalone rebuild scripts keep
-		 * unconditional replace semantics).
+		 * Recovery mode: use generation-check-and-retry/rescan-merge instead
+		 * of the former skip-on-nonempty guard. The legacy option name is
+		 * retained for caller compatibility. Default false (standalone
+		 * rebuild scripts keep unconditional replace semantics).
 		 */
 		emptyGuarded?: boolean;
 	} = {},
 ): number {
 	const fsImpl = opts.fsImpl ?? fs;
-	if (!fsImpl.existsSync(roundsDir)) {
-		if (opts.emptyGuarded) {
-			store.rebuildIfEmpty([]);
-		} else {
-			store.rebuild([]);
+	const scan = (): Array<{ fileName: string; text: string }> => {
+		if (!fsImpl.existsSync(roundsDir)) return [];
+		const roundFileNames = fsImpl
+			.readdirSync(roundsDir)
+			.filter((file) => file.endsWith(".json") && !file.startsWith("index"));
+		const docs: Array<{ fileName: string; text: string }> = [];
+		for (const fileName of roundFileNames) {
+			try {
+				const round = JSON.parse(fsImpl.readFileSync(path.join(roundsDir, fileName), "utf-8")) as RoundData;
+				docs.push({ fileName, text: roundTextForBm25(round) });
+			} catch (error) {
+				// The unreadable round is skipped — the rebuild proceeds with the
+				// remaining rounds — and reported when the caller passes a warning
+				// seam (PR-177 F7).
+				opts.onUnreadableRound?.(fileName, error instanceof Error ? error.message : String(error));
+			}
 		}
-		return 0;
-	}
-	const roundFileNames = fsImpl
-		.readdirSync(roundsDir)
-		.filter((file) => file.endsWith(".json") && !file.startsWith("index"));
-	const docs: Array<{ fileName: string; text: string }> = [];
-	for (const fileName of roundFileNames) {
-		try {
-			const round = JSON.parse(fsImpl.readFileSync(path.join(roundsDir, fileName), "utf-8")) as RoundData;
-			docs.push({ fileName, text: roundTextForBm25(round) });
-		} catch (error) {
-			// The unreadable round is skipped — the rebuild proceeds with the
-			// remaining rounds — and reported when the caller passes a warning
-			// seam (PR-177 F7).
-			opts.onUnreadableRound?.(fileName, error instanceof Error ? error.message : String(error));
-		}
-	}
-	if (opts.emptyGuarded) {
-		store.rebuildIfEmpty(docs);
-	} else {
-		store.rebuild(docs);
-	}
+		return docs;
+	};
+	if (opts.emptyGuarded) return store.rebuildFromScan(scan);
+	const docs = scan();
+	store.rebuild(docs);
 	return docs.length;
 }
 
@@ -643,10 +659,8 @@ export function loadOrRebuildBm25StoreForRead(
 	const store = openBm25Store(roundsDir, opts);
 	const artifactExists = fsImpl.existsSync(ownBm25SqlitePath(roundsDir, opts));
 	if (!artifactExists || store.documentCount === 0) {
-		// PR-177 R2.F5: the emptiness observed here is only a hint — the
-		// authoritative re-check runs inside the rebuild's write transaction,
-		// so a writer that commits while this reader scans the round files
-		// is not erased, and this cached read handle serves its document.
+		// Recovery scans outside the write transaction and uses generation
+		// checks to rescan/merge if a concurrent writer commits.
 		rebuildBm25StoreFromRounds(store, roundsDir, { ...opts, emptyGuarded: true });
 	}
 	return store;
@@ -660,31 +674,33 @@ export function loadOrRebuildBm25StoreForRead(
  * Own-artifact only by construction (D-025): the argument is the rounds
  * directory, never an artifact path.
  *
- * Recovery state (PR-177 R2.F1): the opener explicitly handles the absent,
+ * Recovery state (PR-177 R3.F1): the opener explicitly handles the absent,
  * empty, and corrupt artifact — `openBm25Store` discards a corrupt artifact
- * under the recovery guard (D-033), and an absent or empty store is rebuilt
- * from the round files BEFORE the incremental upsert, so the first flush
- * after a loss never starts from zero. Precedence on that recovery path:
- * the rebuild wins, and the legacy import runs insert-if-absent — it fills
- * only filenames with no round-derived row, never replacing one. A healthy,
- * non-empty artifact skips the rebuild entirely.
+ * under the recovery guard (D-033), and an absent or empty store is recovered
+ * from the round files BEFORE the incremental upsert. Recovery scans outside
+ * the write transaction and uses generation-check-and-retry/rescan-merge, so
+ * a concurrent writer's committed rows survive while historical rows are
+ * restored. Round-derived rows replace matching filenames; other concurrent
+ * writer rows are preserved. The legacy import then runs insert-if-absent —
+ * it fills only filenames with no round-derived row. A healthy, non-empty
+ * artifact skips recovery entirely.
  */
 export function openBm25StoreWithImport(
 	roundsDir: string,
-	opts: OpenBm25StoreOptions & { fsImpl?: Pick<typeof fs, "existsSync" | "mkdirSync" | "readFileSync"> } = {},
+	opts: OpenBm25StoreOptions & {
+		fsImpl?: Pick<typeof fs, "existsSync" | "mkdirSync" | "readFileSync" | "readdirSync">;
+	} = {},
 ): Bm25Store {
 	const fsImpl = opts.fsImpl ?? fs;
 	const store = openBm25Store(roundsDir, opts);
 	const artifactExists = fsImpl.existsSync(ownBm25SqlitePath(roundsDir, opts));
 	if (!artifactExists || store.documentCount === 0) {
-		// The opener's fsImpl seam lacks readdirSync; the rebuild reads the
-		// real rounds directory at the same path. PR-177 R2.F5: guarded by
-		// the in-transaction emptiness re-check — a concurrent writer's
-		// committed upsert is not erased by this recovery rebuild.
-		rebuildBm25StoreFromRounds(store, roundsDir, { ...opts, fsImpl: undefined, emptyGuarded: true });
-		importLegacyBm25Json(store, roundsDir, { ...opts, fsImpl: undefined });
+		// Pass the full scan seam so recovery can rescan after a generation
+		// change; the merge transaction remains short.
+		rebuildBm25StoreFromRounds(store, roundsDir, { ...opts, fsImpl, emptyGuarded: true });
+		importLegacyBm25Json(store, roundsDir, { ...opts, fsImpl });
 		return store;
 	}
-	importLegacyBm25Json(store, roundsDir, opts);
+	importLegacyBm25Json(store, roundsDir, { ...opts, fsImpl });
 	return store;
 }

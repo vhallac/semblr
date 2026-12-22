@@ -45,9 +45,12 @@ directory**, with:
   leaves the previous committed state intact.
 - **Rebuild-from-rounds recovery.** BM25 is derivable from the round
   files, so an absent, empty, or corrupt artifact is discarded
-  (lock-serialized, Story A's guard) and rebuilt whole-set in one
-  transaction. A foreign artifact is never opened through the write
-  surface (D-025) — `Bm25Store` is own-artifact by construction.
+  (lock-serialized, Story A's guard) and rebuilt from rounds through
+  short transactions. Recovery scans outside the write transaction and
+  uses generation-check-and-retry/rescan-merge so concurrent writer rows
+  survive while historical rows are restored. A foreign artifact is never
+  opened through the write surface (D-025) — `Bm25Store` is own-artifact
+  by construction.
 
 ## Consequences
 
@@ -83,16 +86,22 @@ because the read-path rebuild persists to the artifact and round-derived
 rows are always fresher than legacy content. On a plain first write the
 store is empty, so every legacy row is admitted there — behavior on that
 path is unchanged.
-- **Ordered empty-store rebuild (R2.F5).** The emptiness observed outside a
-transaction is only a hint: the rebuild re-checks emptiness INSIDE the write
-transaction (`rebuildIfEmpty`), so a concurrent writer's committed upsert is
-never erased by a recovery rebuild (D-015 short-transaction shape kept — the
-round-file scan stays outside, the recheck + replace is one short
-transaction).
+- **Ordered empty-store rebuild (R2.F5, superseded by R3.F1).** The previous
+in-transaction emptiness re-check skipped the historical rebuild when a
+concurrent writer made the store nonempty. R3.F1 replaces that skip with
+generation-check-and-retry/rescan-merge while retaining the short-transaction
+shape and the round-file scan outside the write transaction.
 
 ## Amendments (PR #177 review round 3 — proposed)
 
 - **Wrong-schema recovery (R3.F3).** BM25 artifact health requires the complete schema: `docs(id, file_name, length)`, `postings(doc_id, term, tf)`, and `meta(key, value)`. A readable SQLite artifact with an incompatible or incomplete schema is discarded under the same recovery guard as a corrupt artifact and rebuilt from round files; the under-lock health re-check uses the BM25 predicate.
+- **Generation-checked recovery merge (R3.F1).** Each recovery attempt captures SQLite
+`PRAGMA data_version` before scanning round files outside the write transaction.
+The short merge transaction re-checks the generation: a concurrent commit causes
+a fresh scan and retry, while a stable generation replaces an empty store or
+merges scanned round rows into the latest non-empty store. Thus both historical
+and concurrent writer documents survive. After one retry, repeated generation
+changes fail fast with a re-run error rather than holding a long lock.
 
 ## Enforced by
 
@@ -101,3 +110,4 @@ transaction).
 - invariant | heap growth bounded across corpus sizes (<lib/bm25-store.test.ts — SC-2 probe under --expose-gc>)
 - invariant | own-artifact-only writes (<lib/multi-host-keyword-integration.test.ts>)
 - invariant | wrong-schema artifact recovery (<lib/bm25-store.test.ts — R3.F3 read/write opener tests>)
+- invariant | concurrent recovery preserves history and writer (<lib/bm25-store.test.ts — SC-1 read/write opener tests>)
