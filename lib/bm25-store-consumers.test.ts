@@ -249,44 +249,23 @@ describe("unit-004: the named BM25 consumers all serve the SQLite store", () => 
 	});
 });
 
-// ────────────────────────────────────────────────────────────────────────
-// claim: bm25-review-round2-SC-5/issue-159-SC-3/hybrid-context-hook-injects-the-flushed-round
-// claim text: the hybrid-search injection entry point — the REAL context hook —
-//   retrieves a round the real agent_end flush stored, through the read store
-//   and the per-model hybrid scoring seam
-// scenario: Scenario: The hybrid context hook injects the flushed round
-//   Given a round the real agent_end handler persisted and embedded
-//   When the real context hook runs for a lexically and semantically matching prompt
-//   Then the injected context contains the stored round
-// ────────────────────────────────────────────────────────────────────────
-// claim: bm25-review-round2-SC-5/issue-159-EXT-1/corrupt-flush-rebuilds-historical-rounds-through-the-real-agent-end
-// claim text: a write/flush through the REAL agent_end handler against a corrupt
-//   BM25 SQLite artifact recovers the historical round documents from the round
-//   files before the incremental upsert — the new round still lands
-// scenario: Scenario: Absent or corrupt artifact is rebuilt from rounds
-//   Given a host whose BM25 SQLite artifact is corrupt and a historical round file
-//   When the extension flush runs (the real agent_end handler chain)
-//   Then the index is rebuilt from the round files
-//   And the historical round document is present
-//   And the new round's upsert scores
-// ────────────────────────────────────────────────────────────────────────
-// claim: bm25-review-round2-SC-5/issue-159-EXT-1/absent-or-corrupt-artifact-rebuilt-through-the-real-search-consumer
-// claim text: an absent or corrupt BM25 artifact is rebuilt from the round files
-//   through the REAL search consumer — the search_interactions tool's BM25 read
-//   path — and answers keyword queries with the rounds the known text predicts
-// scenario: Scenario: Absent or corrupt artifact is rebuilt from rounds
-//   Given round files whose text is known and no valid BM25 SQLite artifact
-//   When a search-tool text-match query runs
-//   Then the index is rebuilt from the round files
-//   And the query returns the rounds the known text predicts
-// ────────────────────────────────────────────────────────────────────────
 describe("unit-005 (R2.F3a): the claim tests drive the real consumers", () => {
+	// claim: bm25-review-round2-SC-5/issue-159-SC-3/hybrid-context-hook-injects-the-flushed-round
+	// claim text: the hybrid-search injection entry point — the REAL context hook —
+	//   retrieves a round the real agent_end flush stored, through the read store
+	//   and the per-model hybrid scoring seam
+	// scenario: Scenario: The hybrid context hook injects the flushed round
+	//   Given a round the real agent_end handler persisted and embedded
+	//   When the real context hook runs for a lexically and semantically matching prompt
+	//   Then the injected relevance section contains the stored round's filename
 	it("the hybrid context hook injects a round the real agent_end flush stored", async () => {
 		const roundsDir = tmpDir();
 		const ext = await bootExtension(roundsDir);
 		const flushedPrompt =
 			"how should the zephyrquartz reconciliation ledger handle midnight rollovers, timezone drift, and clock skew across distributed replicas and offline branches";
 		await driveAgentRound(ext, flushedPrompt, "the zephyrquartz ledger answer ships in the next release");
+		const flushedName = fs.readdirSync(roundsDir).find((file) => file.endsWith(".json"));
+		if (!flushedName) throw new Error("the real flush did not persist a round file");
 
 		// The REAL hybrid injection entry point: the context hook. The prompt is
 		// long enough to clear the short-prompt/relevance drops and lexically
@@ -309,9 +288,23 @@ describe("unit-005 (R2.F3a): the claim tests drive the real consumers", () => {
 			ext.ctx,
 		)) as { messages: unknown[] } | undefined;
 		expect(out?.messages).toBeDefined();
-		expect(JSON.stringify(out?.messages)).toContain("zephyrquartz");
+		const relevanceMessage = out?.messages.find((message) =>
+			JSON.stringify(message).includes("--- RELEVANCE LIST (all sessions, by hybrid relevance) ---"),
+		);
+		expect(relevanceMessage).toBeDefined();
+		expect(JSON.stringify(relevanceMessage)).toContain(flushedName);
 	});
 
+	// claim: bm25-review-round2-SC-5/issue-159-EXT-1/corrupt-flush-rebuilds-historical-rounds-through-the-real-agent-end
+	// claim text: a write/flush through the REAL agent_end handler against a corrupt
+	//   BM25 SQLite artifact recovers the historical round documents from the round
+	//   files before the incremental upsert — the new round still lands
+	// scenario: Scenario: Corrupt artifact is rebuilt through the real flush
+	//   Given a host whose BM25 SQLite artifact is corrupt and a historical round file
+	//   When the extension flush runs (the real agent_end handler chain)
+	//   Then the index is rebuilt from the round files
+	//   And the historical round document is present
+	//   And the new round's upsert scores
 	it("a corrupt artifact plus a historical round: the real agent_end flush rebuilds the historical documents before the upsert", async () => {
 		const roundsDir = tmpDir();
 		const ext = await bootExtension(roundsDir);
@@ -339,45 +332,61 @@ describe("unit-005 (R2.F3a): the claim tests drive the real consumers", () => {
 		expect(store.score("registry").get("hist.json")).toBeGreaterThan(0);
 	});
 
-	it("an absent artifact is rebuilt from rounds through the real search tool", async () => {
-		const roundsDir = tmpDir();
-		const ext = await bootExtension(roundsDir);
+	// claim: bm25-sqlite-EXT-1/E5a/rebuilds-the-store-from-the-round-files
+	// claim text: an absent or corrupt BM25 artifact is rebuilt from rounds through the REAL search consumer and produces a working keyword index
+	// scenario: Scenario: Absent or corrupt artifact is rebuilt through real search
+	//   Given round files whose text is known and no valid BM25 SQLite artifact
+	//   When a search-tool text-match query runs through the real extension consumer
+	//   Then the index is rebuilt from the round files
+	//   And the query returns the rounds the known text predicts
+	//   And the same recovery succeeds when the artifact is corrupt
+	it("absent and corrupt artifacts are rebuilt from rounds through the real search tool", async () => {
+		const absentDir = tmpDir();
+		const absentExt = await bootExtension(absentDir);
 		fs.writeFileSync(
-			path.join(roundsDir, "absent.json"),
+			path.join(absentDir, "absent.json"),
 			JSON.stringify({
 				userPrompt: "the absent artifact probe round text for rebuild",
 				responseSequence: "response about rebuilds",
 				turnIndex: 0,
 			}),
 		);
-
-		const result = searchToolResult(
-			await ext.tools
+		const absentResult = searchToolResult(
+			await absentExt.tools
 				.get("search_interactions")
-				?.execute("id", { query: "absent artifact probe", mode: "text-match" }, undefined, undefined, ext.ctx),
+				?.execute(
+					"id",
+					{ query: "absent artifact probe", mode: "text-match" },
+					undefined,
+					undefined,
+					absentExt.ctx,
+				),
 		);
-		expect(result.content[0].text).toContain("absent.json");
-	});
+		expect(absentResult.content[0].text).toContain("absent.json");
 
-	it("a corrupt artifact is discarded and rebuilt through the real search tool", async () => {
-		const roundsDir = tmpDir();
-		const ext = await bootExtension(roundsDir);
+		const corruptDir = tmpDir();
+		const corruptExt = await bootExtension(corruptDir);
 		fs.writeFileSync(
-			path.join(roundsDir, "corrupt.json"),
+			path.join(corruptDir, "corrupt.json"),
 			JSON.stringify({
 				userPrompt: "corrupt artifact probe round text",
 				responseSequence: "r",
 				turnIndex: 0,
 			}),
 		);
-		fs.writeFileSync(path.join(roundsDir, ownBm25SqliteFilename(CLAIM_HOST_ID)), "not a sqlite database");
-
-		const result = searchToolResult(
-			await ext.tools
+		fs.writeFileSync(path.join(corruptDir, ownBm25SqliteFilename(CLAIM_HOST_ID)), "not a sqlite database");
+		const corruptResult = searchToolResult(
+			await corruptExt.tools
 				.get("search_interactions")
-				?.execute("id", { query: "corrupt artifact probe", mode: "text-match" }, undefined, undefined, ext.ctx),
+				?.execute(
+					"id",
+					{ query: "corrupt artifact probe", mode: "text-match" },
+					undefined,
+					undefined,
+					corruptExt.ctx,
+				),
 		);
-		expect(result.content[0].text).toContain("corrupt.json");
+		expect(corruptResult.content[0].text).toContain("corrupt.json");
 	});
 });
 

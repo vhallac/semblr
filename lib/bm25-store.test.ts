@@ -191,13 +191,6 @@ describe("store upserts and deletes", () => {
 	});
 });
 
-// claim: bm25-sqlite-SC-4/4/keyword-results-match-the-legacy-json-index
-// claim text: a keyword-only query returns the same rounds, with the same ranking, as the legacy JSON index for the golden-eval corpus
-// scenario: Scenario: Keyword results match the legacy JSON index
-//   Given the golden-eval corpus scored by the legacy JSON index and by the SQLite store
-//   When a keyword-only query runs through both paths
-//   Then both paths return the same rounds
-//   And the ranking of returned rounds is identical
 it("matches the legacy JSON index on the golden-shaped corpus with lexically active queries", () => {
 	// F5: the anchor is golden-eval shaped — a rounds directory of round files
 	// (prompt + response + tool text) loaded through the production corpus→store

@@ -128,14 +128,6 @@ describe("one-time legacy JSON import (extension 5.a)", () => {
 });
 
 describe("rebuild from round files (extension 5.a)", () => {
-	// claim: bm25-sqlite-EXT-1/E5a/rebuilds-the-store-from-the-round-files
-	// claim text: an absent or corrupt BM25 artifact is rebuilt from rounds and produces a working index (BM25 is derivable)
-	// scenario: Scenario: Absent or corrupt artifact is rebuilt from rounds
-	//   Given a host whose BM25 SQLite artifact is corrupt
-	//   And round files whose text is known
-	//   When the BM25 index is loaded or flushed
-	//   Then the index is rebuilt from the round files
-	//   And a keyword query returns the rounds the known text predicts
 	it("rebuilds a corrupt store from the round files and answers keyword queries", () => {
 		writeRound("r1.json", {
 			userPrompt: "registry lookup failing",

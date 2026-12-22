@@ -41,7 +41,7 @@ function pickSubsetRoundFiles(snapshotRoundsDir: string, count: number): string[
 }
 
 describe("frozen golden-eval corpus differential (issue-159 SC-4)", () => {
-	// claim: bm25-review-round2-SC-5/issue-159-SC-4/frozen-corpus-score-rank-equivalence
+	// claim: bm25-sqlite-SC-4/4/keyword-results-match-the-legacy-json-index
 	// claim text: on the frozen golden-eval corpus, the SQLite store returns the same rounds with the same scores and the same ranking as the legacy JSON index for lexically active queries
 	// scenario: Scenario: Frozen-corpus score/rank differential
 	//   Given a deterministic subset of the frozen golden-eval corpus loaded through the production corpus→store path and the frozen legacy index over the same rounds
