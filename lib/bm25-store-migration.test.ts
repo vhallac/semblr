@@ -7,9 +7,10 @@ import { buildBm25Index } from "./bm25-index.ts";
 import {
 	type Bm25Store,
 	importLegacyBm25Json,
+	loadOrRebuildBm25StoreForRead,
 	openBm25Store,
+	openBm25StoreWithImport,
 	ownBm25SqlitePath,
-	rebuildBm25StoreFromRounds,
 } from "./bm25-store.ts";
 
 let tempDir: string;
@@ -48,26 +49,27 @@ describe("one-time legacy JSON import (extension 5.a)", () => {
 	it("imports the legacy JSON index on the first write and never parses it again", () => {
 		fs.writeFileSync(path.join(tempDir, "index.bm25.json"), JSON.stringify(buildBm25Index(LEGACY_DOCS)));
 
-		const store = openStore("cowork");
-		// First BM25 write: the legacy content is imported into the store...
-		expect(importLegacyBm25Json(store, tempDir, { configuredHostId: "cowork" })).toBe(true);
-		expect(store.documentCount).toBe(2);
-		expect(store.document("b.json")?.termFrequencies.beta).toBe(2);
-		expect(store.score("alpha").get("a.json")).toBeGreaterThan(0);
+		// Production write wiring: the extension's flush opener — the lazy
+		// handle src/semblr.ts's getBm25Store holds — runs the one-time import
+		// as part of the first write (no direct importer call; F5).
+		const first = openBm25StoreWithImport(tempDir, { configuredHostId: "cowork" });
+		expect(first.documentCount).toBe(2);
+		expect(first.document("b.json")?.termFrequencies.beta).toBe(2);
+		expect(first.score("alpha").get("a.json")).toBeGreaterThan(0);
 
 		// ...and the host's own round is upserted alongside it.
-		store.upsert("c.json", "new round after import");
+		first.upsert("c.json", "new round after import");
 
 		// The JSON file stays on disk (D-b) but is never parsed again: mutate
-		// it after the import and a second import attempt must be a no-op.
+		// it after the import and the next write-opener open must be a no-op.
 		fs.writeFileSync(
 			path.join(tempDir, "index.bm25.json"),
 			JSON.stringify({ documents: { "ghost.json": { length: 5, termFrequencies: { ghost: 5 } } } }),
 		);
-		expect(importLegacyBm25Json(store, tempDir, { configuredHostId: "cowork" })).toBe(false);
-		expect(store.document("ghost.json")).toBeUndefined();
-		expect(store.score("ghost").size).toBe(0);
-		expect(store.documentCount).toBe(3);
+		const second = openBm25StoreWithImport(tempDir, { configuredHostId: "cowork" });
+		expect(second.document("ghost.json")).toBeUndefined();
+		expect(second.score("ghost").size).toBe(0);
+		expect(second.documentCount).toBe(3);
 	});
 
 	it("imports from the per-host JSON artifact when present (D-c)", () => {
@@ -78,25 +80,33 @@ describe("one-time legacy JSON import (extension 5.a)", () => {
 			JSON.stringify(buildBm25Index([{ fileName: "old.json", text: "stale" }])),
 		);
 
-		const store = openStore("cowork");
-		expect(importLegacyBm25Json(store, tempDir, { configuredHostId: "cowork" })).toBe(true);
+		const store = openBm25StoreWithImport(tempDir, { configuredHostId: "cowork" });
 		expect(store.document("a.json")).toBeDefined();
 		expect(store.document("old.json")).toBeUndefined();
 	});
 
 	it("is a no-op when no legacy JSON artifact exists", () => {
-		const store = openStore("cowork");
-		expect(importLegacyBm25Json(store, tempDir, { configuredHostId: "cowork" })).toBe(false);
+		const store = openBm25StoreWithImport(tempDir, { configuredHostId: "cowork" });
 		expect(store.documentCount).toBe(0);
+		// No source file → no marker committed: a later first write still owns
+		// the import (the importer's documented retry semantics).
+		expect(store.hasMetaKey("legacyImported")).toBe(false);
 	});
 
 	it("swallows a corrupt legacy JSON artifact and proceeds", () => {
 		fs.writeFileSync(path.join(tempDir, "index.bm25.json"), "{ not json at all");
-		const store = openStore("cowork");
-		expect(importLegacyBm25Json(store, tempDir, { configuredHostId: "cowork" })).toBe(true);
+		const store = openBm25StoreWithImport(tempDir, { configuredHostId: "cowork" });
 		expect(store.documentCount).toBe(0);
-		// The corrupt artifact is consumed once — the marker keeps it from being re-read.
-		expect(importLegacyBm25Json(store, tempDir, { configuredHostId: "cowork" })).toBe(false);
+		// The corrupt artifact is consumed once — the empty import is marked, so
+		// it is never parsed again: a later valid JSON does not reach the parser.
+		fs.writeFileSync(
+			path.join(tempDir, "index.bm25.json"),
+			JSON.stringify(buildBm25Index([{ fileName: "late.json", text: "late arriving content" }])),
+		);
+		const again = openBm25StoreWithImport(tempDir, { configuredHostId: "cowork" });
+		expect(again.document("late.json")).toBeUndefined();
+		expect(again.score("late").size).toBe(0);
+		expect(again.hasMetaKey("legacyImported")).toBe(true);
 	});
 });
 
@@ -124,11 +134,11 @@ describe("rebuild from round files (extension 5.a)", () => {
 		// Corrupt the artifact on disk.
 		fs.writeFileSync(path.join(tempDir, "index.bm25.cowork.sqlite"), "this is not a sqlite file");
 
-		// Reopen: unit-001's guarded recovery discards the corrupt artifact...
-		const recovered = openStore("cowork");
-		expect(recovered.documentCount).toBe(0);
-		// ...and the rebuild path repopulates the store from the round files.
-		expect(rebuildBm25StoreFromRounds(recovered, tempDir)).toBe(2);
+		// Production read wiring (F5): the read loader discards the corrupt
+		// artifact under the recovery lock and rebuilds from the round files —
+		// no manual rebuild call.
+		const recovered = loadOrRebuildBm25StoreForRead(tempDir, { configuredHostId: "cowork" });
+		expect(recovered.documentCount).toBe(2);
 
 		// The rebuild replaces, it does not merge.
 		expect(recovered.document("stale.json")).toBeUndefined();
@@ -144,9 +154,10 @@ describe("rebuild from round files (extension 5.a)", () => {
 			userPrompt: "absent artifact rebuild",
 			responseSequence: "fresh index from rounds",
 		});
-		const store = openStore("cowork");
-		expect(store.documentCount).toBe(0);
-		expect(rebuildBm25StoreFromRounds(store, tempDir)).toBe(1);
+		// Production read wiring (F5): the read loader rebuilds an absent
+		// store from the round files — no manual rebuild call.
+		const store = loadOrRebuildBm25StoreForRead(tempDir, { configuredHostId: "cowork" });
+		expect(store.documentCount).toBe(1);
 		expect(store.score("absent").get("r1.json")).toBeGreaterThan(0);
 	});
 
@@ -154,10 +165,26 @@ describe("rebuild from round files (extension 5.a)", () => {
 		writeRound("good.json", { userPrompt: "good round", responseSequence: "readable" });
 		fs.writeFileSync(path.join(tempDir, "broken.json"), "{ not json");
 		fs.writeFileSync(path.join(tempDir, "index.bm25.cowork.json"), "{}"); // not a round file
-		const store = openStore("cowork");
-		expect(rebuildBm25StoreFromRounds(store, tempDir)).toBe(1);
+		const store = loadOrRebuildBm25StoreForRead(tempDir, { configuredHostId: "cowork" });
+		expect(store.documentCount).toBe(1);
 		expect(store.document("good.json")).toBeDefined();
 		expect(store.document("broken.json")).toBeUndefined();
+	});
+
+	it("recovers a corrupt artifact through the flush consumer (write-opener wiring)", () => {
+		writeRound("r1.json", { userPrompt: "flush recovery round", responseSequence: "text" });
+		const seeded = openStore("cowork");
+		seeded.upsert("x.json", "text that must not survive corruption recovery");
+		fs.writeFileSync(path.join(tempDir, "index.bm25.cowork.sqlite"), "not a sqlite file");
+
+		// The write opener's open discards the corrupt artifact (guarded, D-033)
+		// and proceeds with a fresh empty store; the next write starts from
+		// nothing and the index works again (F5: recovery through each named
+		// consumer — here the extension's flush path).
+		const store = openBm25StoreWithImport(tempDir, { configuredHostId: "cowork" });
+		expect(store.documentCount).toBe(0);
+		store.upsert("fresh.json", "fresh after corruption recovery");
+		expect(store.score("fresh").get("fresh.json")).toBeGreaterThan(0);
 	});
 });
 

@@ -12,19 +12,14 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { LEGACY_BM25_FILENAME } from "../lib/bm25-index.ts";
-import {
-	loadOrRebuildBm25StoreForRead,
-	openBm25Store,
-	ownBm25SqliteFilename,
-	ownBm25SqlitePath,
-} from "../lib/bm25-store.ts";
+import { openBm25Store, openBm25StoreWithImport, ownBm25SqliteFilename, ownBm25SqlitePath } from "../lib/bm25-store.ts";
 import { createRoundFilePath } from "../lib/hash.ts";
 import { appendIndexRowsToSqlite } from "../lib/index-sqlite-write.ts";
 import type { RoundData } from "../lib/round-data.ts";
 import { loadSemblrConfig } from "../lib/semblr-config.ts";
 import { runEvalRetrieval } from "../scripts/eval-retrieval.ts";
 import { runRebuildBm25 } from "../scripts/rebuild-bm25.ts";
-import { type InjectionQueryCache, scoreInjectionRounds } from "../src/semblr.ts";
+import { type InjectionQueryCache, loadBm25ReadStore, scoreInjectionRounds } from "../src/semblr.ts";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -61,8 +56,17 @@ describe("unit-004: the named BM25 consumers all serve the SQLite store", () => 
 		const roundsDir = tmpDir();
 		const hostId = "host-a";
 
-		// A JSON BM25 artifact exists and holds DIFFERENT content than the rounds.
-		// If any consumer read it, the assertions below would surface that content.
+		// (1) The extension-flush seam: the write opener the extension's lazy
+		// handle holds (openBm25StoreWithImport — src/semblr.ts getBm25Store).
+		// No legacy JSON exists yet: a fresh host's first write opens clean.
+		const flushed = openBm25StoreWithImport(roundsDir, { configuredHostId: hostId });
+		flushed.upsert("flushed.json", "the extension flush persists rounds into the sqlite store");
+		expect(flushed.score("sqlite").get("flushed.json")).toBeGreaterThan(0);
+
+		// A legacy JSON artifact exists and holds DIFFERENT content than the
+		// rounds. If the rebuild or the read path consulted it, the assertions
+		// below would surface that content. (The write opener ran before this
+		// file appeared — a fresh host's flush has nothing to import.)
 		const legacyPath = path.join(roundsDir, `index.bm25.${hostId}.json`);
 		fs.writeFileSync(
 			legacyPath,
@@ -73,12 +77,6 @@ describe("unit-004: the named BM25 consumers all serve the SQLite store", () => 
 				documents: { "poison-round.json": { length: 3, termFrequencies: { poison: 3 } } },
 			}),
 		);
-
-		// (1) The extension-flush shape: upsert through the write-path store
-		// (openBm25StoreWithImport — the lazy-handle seam src/semblr.ts uses).
-		const store = openBm25Store(roundsDir, { configuredHostId: hostId });
-		store.upsert("flushed.json", "the extension flush persists rounds into the sqlite store");
-		expect(store.score("sqlite").get("flushed.json")).toBeGreaterThan(0);
 
 		// (2) just rebuild-bm25: driven by the round files alone (D-010) — the
 		// flushed doc's round file is absent, so the rebuild drops it.
@@ -95,9 +93,12 @@ describe("unit-004: the named BM25 consumers all serve the SQLite store", () => 
 		expect(afterRebuild.document("flushed.json")).toBeUndefined();
 		expect(afterRebuild.document("poison-round.json")).toBeUndefined();
 
-		// (3) The hybrid-read seam: the store scores the query — not the JSON.
-		expect(afterRebuild.score("get_round_details").get("rebuilt.json")).toBeGreaterThan(0);
-		expect(afterRebuild.score("poison").size).toBe(0);
+		// (3) The hybrid-read seam: the extension's read opener (loadBm25ReadStore
+		// — the seam the context hook and the search tool call) scores from the
+		// SQLite store — not the JSON.
+		const readStore = loadBm25ReadStore(roundsDir, hostId);
+		expect(readStore.score("get_round_details").get("rebuilt.json")).toBeGreaterThan(0);
+		expect(readStore.score("poison").size).toBe(0);
 
 		// The JSON artifact stays on disk (D-b) but is never rewritten or read:
 		// its content is byte-identical to what we wrote above.
@@ -122,21 +123,23 @@ describe("unit-004: the named BM25 consumers all serve the SQLite store", () => 
 			}),
 		);
 
-		// Absent artifact: the read load rebuilds from rounds. The artifact
-		// itself is created by the open; the content comes from the round file.
-		const rebuilt = loadOrRebuildBm25StoreForRead(roundsDir, { configuredHostId: hostId });
+		// Absent artifact: the extension's read seam rebuilds from rounds. The
+		// artifact itself is created by the open; the content comes from the
+		// round file.
+		const rebuilt = loadBm25ReadStore(roundsDir, hostId);
 		expect(rebuilt.score("rebuild").get("absent.json")).toBeGreaterThan(0);
 		expect(rebuilt.document("absent.json")).toBeDefined();
 		expect(fs.existsSync(ownBm25SqlitePath(roundsDir, { configuredHostId: hostId }))).toBe(true);
 
-		// Corrupt artifact: discarded under the recovery lock, rebuilt, queries work.
+		// Corrupt artifact: discarded under the recovery lock, rebuilt, queries
+		// work — through the same production read seam.
 		const corruptDir = tmpDir();
 		fs.writeFileSync(
 			path.join(corruptDir, "corrupt.json"),
 			JSON.stringify({ userPrompt: "corrupt artifact probe round text", responseSequence: "r", turnIndex: 0 }),
 		);
 		fs.writeFileSync(path.join(corruptDir, ownBm25SqliteFilename(hostId)), "not a sqlite database");
-		const recovered = loadOrRebuildBm25StoreForRead(corruptDir, { configuredHostId: hostId });
+		const recovered = loadBm25ReadStore(corruptDir, hostId);
 		expect(recovered.score("probe").get("corrupt.json")).toBeGreaterThan(0);
 	});
 });

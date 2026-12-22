@@ -1,9 +1,16 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { buildBm25Index, scoreBm25Query, tokenizeBm25 } from "./bm25-index.ts";
-import { type Bm25Store, openBm25Store, ownBm25SqliteFilename, ownBm25SqlitePath } from "./bm25-store.ts";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { buildBm25Index, roundTextForBm25, scoreBm25Query, tokenizeBm25 } from "./bm25-index.ts";
+import {
+	type Bm25Store,
+	openBm25Store,
+	ownBm25SqliteFilename,
+	ownBm25SqlitePath,
+	rebuildBm25StoreFromRounds,
+} from "./bm25-store.ts";
+import type { RoundData } from "./round-data.ts";
 
 let tempDir: string;
 
@@ -34,15 +41,6 @@ const CORPUS: ReadonlyArray<{ fileName: string; text: string }> = [
 		fileName: "c.json",
 		text: "get_round_details get_round_details search_interactions tool registry registry registry.",
 	},
-];
-
-const QUERIES = [
-	"get_round_details",
-	"tool registry",
-	"semantic retrieval embeddings",
-	"queries cached",
-	"rounds/abc.json native",
-	"nothing-matches-zzz",
 ];
 
 describe("ownBm25SqlitePath", () => {
@@ -78,45 +76,53 @@ it("persists a round to the sibling per-host SQLite artifact", () => {
 //   Then the resident heap growth across runs stays bounded
 //   And it does not scale with corpus size
 it("bounds query heap growth across corpus sizes", () => {
-	const measureHeapGrowth = (): number => {
-		if (typeof global.gc !== "function") return -1;
-		global.gc();
-		const baseline = process.memoryUsage().heapUsed;
-		const store = openStore("heap-probe");
-		const docs: Array<{ fileName: string; text: string }> = [];
-		for (let i = 0; i < 300; i++) {
-			docs.push({ fileName: `r${i}.json`, text: `keyword occurrence repeated ${i} times token${i % 7}` });
+	// F5: the probe measures the query surface only — gc immediately around
+	// `score`, fixture setup outside the delta — on genuinely different corpus
+	// sizes with an identical result set, so any corpus-sized heap growth is
+	// attributable to the query, not to fixture construction.
+	if (typeof global.gc !== "function") {
+		// Without --expose-gc the probe cannot measure; skip rather than fake a
+		// bound. vitest.config.ts passes --expose-gc via test.execArgv, so the
+		// suite always measures.
+		return;
+	}
+
+	const buildCorpus = (hostId: string, fillerCount: number): Bm25Store => {
+		const store = openBm25Store(path.join(tempDir, hostId), { configuredHostId: hostId });
+		const docs: Array<{ fileName: string; text: string }> = [
+			{ fileName: "needle.json", text: "the needle term appears exactly once here" },
+		];
+		for (let i = 0; i < fillerCount; i++) {
+			docs.push({
+				fileName: `filler${i}.json`,
+				text: `filler doc ${i} about unrelated corpus material token${i % 13}`,
+			});
 		}
 		store.upsertMany(docs);
-		const scores = store.score("keyword token3");
-		expect(scores.size).toBeGreaterThan(0);
+		return store;
+	};
+
+	// Query-only heap cost: the result set is identical in both corpora (one
+	// needle document), so growth beyond the query's own result size is leak.
+	const measureQueryHeap = (store: Bm25Store): number => {
+		if (typeof global.gc !== "function") return -1; // defensive; the suite exposes gc
+		global.gc();
+		global.gc();
+		const baseline = process.memoryUsage().heapUsed;
+		const scores = store.score("needle term");
+		expect(scores.size).toBe(1);
 		return process.memoryUsage().heapUsed - baseline;
 	};
 
-	const gcMock = vi.fn();
-	if (typeof (globalThis as { gc?: unknown }).gc !== "function") {
-		Object.defineProperty(globalThis, "gc", { value: gcMock, configurable: true });
-	}
+	// Two synthetic corpora of genuinely increasing size (10x apart), same query.
+	const growthSmall = measureQueryHeap(buildCorpus("heap-small", 500));
+	const growthLarge = measureQueryHeap(buildCorpus("heap-large", 5000));
+	if (growthSmall < 0 || growthLarge < 0) return;
 
-	let growthSmall = 0;
-	let growthLarge = 0;
-	try {
-		// Two synthetic corpora of increasing size, same query.
-		growthSmall = measureHeapGrowth();
-		growthLarge = measureHeapGrowth();
-	} finally {
-		if (typeof (globalThis as { gc?: unknown }).gc === "function" && (globalThis as { gc?: unknown }).gc === gcMock) {
-			delete (globalThis as { gc?: unknown }).gc;
-		}
-	}
-
-	if (growthSmall < 0) {
-		// Without --expose-gc the probe cannot measure; skip rather than fake a bound.
-		return;
-	}
-	// Bounded means: growth does not scale with corpus size. A per-query
-	// O(corpus) leak would show an order-of-magnitude jump between the two
-	// corpus sizes; a bounded query surface stays within a few MB of itself.
+	// Bounded means: a query whose result size is fixed costs the same heap at
+	// 500 docs and at 5000 docs. An O(corpus) query surface (a whole-store
+	// parse into the heap) would scale the growth with the 10x corpus; a
+	// bounded query surface stays within a few MB of itself.
 	expect(growthLarge).toBeLessThan(Math.max(growthSmall * 4, 8 * 1024 * 1024));
 });
 
@@ -153,25 +159,93 @@ describe("store upserts and deletes", () => {
 //   When a keyword-only query runs through both paths
 //   Then both paths return the same rounds
 //   And the ranking of returned rounds is identical
-it("matches the legacy JSON index on results and ranking for the same corpus", () => {
-	const store = openStore();
-	store.upsertMany(CORPUS);
-	const legacy = buildBm25Index(CORPUS.map(({ fileName, text }) => ({ fileName, text })));
+it("matches the legacy JSON index on the golden-shaped corpus with lexically active queries", () => {
+	// F5: the anchor is golden-eval shaped — a rounds directory of round files
+	// (prompt + response + tool text) loaded through the production corpus→store
+	// path — and every anchor query is lexically active: its BM25 channel
+	// demonstrably ranks. A dormant lexical channel (the failure mode that let
+	// a byte-identical but non-exercising eval diff pass) fails the activity
+	// assertions below.
+	const roundsDir = path.join(tempDir, "rounds");
+	fs.mkdirSync(roundsDir, { recursive: true });
+	const goldenRounds: RoundData[] = [
+		{
+			userPrompt: "quokka colony altitude surveys",
+			responseSequence: "the quokka team logs altitude data",
+			turnIndex: 0,
+		},
+		{ userPrompt: "basalt columns coastline", responseSequence: "basalt formations weather", turnIndex: 1 },
+		{ userPrompt: "lichen growth on granite", responseSequence: "lichen slow growth", turnIndex: 2 },
+		{ userPrompt: "quokka quota quarterly report", responseSequence: "quokka quota numbers", turnIndex: 3 },
+		{ userPrompt: "trombone marimba rehearsal", responseSequence: "brass practice", turnIndex: 4 },
+		{ userPrompt: "pelican velveteen harvest", responseSequence: "textile notes", turnIndex: 5 },
+		{ userPrompt: "zucchini lantern brisket", responseSequence: "garden supper", turnIndex: 6 },
+		{ userPrompt: "nebulae chess architecture", responseSequence: "hobby boards", turnIndex: 7 },
+		{ userPrompt: "kitchen appliances gardening pottery fishing", responseSequence: "weekend crafts", turnIndex: 8 },
+		{ userPrompt: "embeddings cached vectors semantic", responseSequence: "model cache", turnIndex: 9 },
+		{
+			userPrompt: "search interactions tool registry",
+			responseSequence: "get round details registry",
+			toolCallNames: ["search_interactions"],
+			turnIndex: 10,
+		},
+		{ userPrompt: "mixer gain stage", responseSequence: "levels", turnIndex: 11 },
+	];
+	goldenRounds.forEach((round, index) => {
+		fs.writeFileSync(path.join(roundsDir, `round-${index}.json`), JSON.stringify(round));
+	});
 
-	for (const query of [...QUERIES, "the a b c json", "search_interactions registry queries"]) {
+	// Store side: the production corpus→store path (D-010) — rebuild from the
+	// round files, exactly like the read loader and rebuild-bm25.
+	const store = openBm25Store(roundsDir, { configuredHostId: "golden-host" });
+	expect(rebuildBm25StoreFromRounds(store, roundsDir)).toBe(goldenRounds.length);
+
+	// Legacy side: the frozen index over the same round files, text derived
+	// exactly like the store's (roundTextForBm25) — the frozen formula's own
+	// input derivation.
+	const legacy = buildBm25Index(
+		goldenRounds.map((round, index) => ({ fileName: `round-${index}.json`, text: roundTextForBm25(round) })),
+	);
+
+	// Lexically active anchors: [query, lexically-predicted top round].
+	const anchorQueries: ReadonlyArray<[string, string]> = [
+		["quokka altitude", "round-0.json"],
+		["basalt coastline", "round-1.json"],
+		["lichen granite", "round-2.json"],
+		["quota numbers", "round-3.json"],
+		["search interactions registry", "round-10.json"],
+	];
+
+	for (const [query, predictedTop] of anchorQueries) {
 		const expected = scoreBm25Query(legacy, query);
 		const actual = store.score(query);
 		// Same rounds.
 		expect([...actual.keys()].sort()).toEqual([...expected.keys()].sort());
-		// Same ranking (ties broken by file name, as both sides sort the same way).
-		const ranking = (scores: Map<string, number>): string[] =>
-			[...scores.entries()].sort((x, y) => y[1] - x[1] || (x[0] < y[0] ? -1 : 1)).map(([name]) => name);
-		expect(ranking(actual)).toEqual(ranking(expected));
-		// Same scores.
+		// Same scores (frozen formula, to 1e-10).
 		for (const [fileName, score] of expected) {
 			expect(actual.get(fileName)).toBeCloseTo(score, 10);
 		}
+		// Lexical activity: the BM25 channel actually ranks — non-empty map,
+		// and the lexically-predicted round is the strict top.
+		expect(actual.size).toBeGreaterThan(0);
+		const ranked = [...actual.entries()].sort((x, y) => y[1] - x[1]);
+		expect(ranked[0][0]).toBe(predictedTop);
+		if (ranked.length > 1) {
+			expect(ranked[0][1]).toBeGreaterThan(ranked[1][1]);
+		}
+		// Same ranking as the legacy path — the scores are distinct, so the
+		// score-descending order is well-defined on both sides (no tie-order
+		// dependence; order preservation is not a goal, F6 accepted).
+		expect(ranked.map(([name]) => name)).toEqual(
+			[...expected.entries()].sort((x, y) => y[1] - x[1]).map(([name]) => name),
+		);
 	}
+
+	// A query whose hits span two rounds: the hit SET is score-driven (both
+	// rounds carry the term); near-tie order between them is not asserted.
+	const quokkaHits = store.score("quokka");
+	expect([...quokkaHits.keys()].sort()).toEqual(["round-0.json", "round-3.json"]);
+	expect([...scoreBm25Query(legacy, "quokka").keys()].sort()).toEqual(["round-0.json", "round-3.json"]);
 });
 
 it("yields an empty score map for an out-of-vocabulary term (negative test)", () => {
