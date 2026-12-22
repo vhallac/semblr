@@ -60,6 +60,36 @@ on disk as inert leftovers until an explicit operator cleanup. The plan's
 superseded D-d contingency (Story B planned standalone-capable) is moot —
 Story B stacks on PR 174 (decision 033 plumbing).
 
+## Amendments (PR #177 review round 2 — proposed)
+
+- **Recovery precedence (R2.F1).** On the write path, an absent, empty, or
+corrupt artifact is rebuilt from the round files BEFORE the incremental
+upsert; the rebuild wins, and the legacy import on that recovery path runs
+insert-if-absent — it fills only filenames with no round-derived row. A
+healthy, non-empty artifact skips the rebuild entirely. (Amends the recovery
+bullet above: the rebuild is not only a read-path behavior.)
+- **Import-once critical section (R2.F2).** The import marker re-check, the
+legacy JSON read/parse, candidate selection, row inserts, and the marker
+commit all run inside ONE write transaction — the parse-before-transaction
+window is removed, so a blocked-while-locked attempt parses the source zero
+times. A host with no legacy JSON commits the marker anyway (empty candidate
+set marked done), so a late-appearing legacy JSON is never imported
+afterwards. A vanished source or lock contention still aborts with nothing
+committed.
+- **Legacy import is insert-if-absent (R2.F4, amends D-c).** The imported
+legacy rows are no longer inserted "verbatim" over existing content: a
+legacy row whose filename already carries a round-derived row is skipped,
+because the read-path rebuild persists to the artifact and round-derived
+rows are always fresher than legacy content. On a plain first write the
+store is empty, so every legacy row is admitted there — behavior on that
+path is unchanged.
+- **Ordered empty-store rebuild (R2.F5).** The emptiness observed outside a
+transaction is only a hint: the rebuild re-checks emptiness INSIDE the write
+transaction (`rebuildIfEmpty`), so a concurrent writer's committed upsert is
+never erased by a recovery rebuild (D-015 short-transaction shape kept — the
+round-file scan stays outside, the recheck + replace is one short
+transaction).
+
 ## Enforced by
 
 - invariant | frozen scoring/tokenizer equivalence (<lib/bm25-store.test.ts — differential vs scoreBm25Query>) | golden (score-map differential over the frozen snapshot, unit-006 acceptance evidence)

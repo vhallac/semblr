@@ -12,7 +12,7 @@ One indexed line per decision. Newest at the top.
 
 ## Multi-host index layout
 
-- 034 — BM25 keyword store as a per-host SQLite artifact (postings schema, not FTS5) — proposed
+- 034 — BM25 keyword store as a per-host SQLite artifact (postings schema, not FTS5) — proposed (amended by #177 R2: rebuild-first recovery, insert-if-absent legacy import, in-transaction import/rebuild guards)
 - 033 — SQLite per-host embedding-index artifact — accepted
 - 026 — Per-host keyword indexes: BM25 and tool-index shards — accepted
 - 025 — Foreign shards are read-only; shared round files are kept and reported — accepted (amended for SQLite, PR #174 R5.F1: marker-based adoption replaces claim-by-rename)
