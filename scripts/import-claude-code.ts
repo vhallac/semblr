@@ -66,7 +66,6 @@ export function walkJsonlFiles(dir: string, deps: { fsImpl?: typeof fs } = {}): 
 export interface ImportClaudeCodeOptions extends ScriptConfigOptions {
 	projectsDir?: string;
 	roundsDir?: string;
-	indexPath?: string;
 	dryRun?: boolean;
 	includeSidechains?: boolean;
 	limit?: number | null;
@@ -87,7 +86,7 @@ export async function runImportClaudeCode(options: ImportClaudeCodeOptions = {})
 	const roundsDir = options.roundsDir ?? config.roundsDir;
 	// Issue #149: the index is a set of per-host shards — the merged view
 	// decides what is already indexed, writes land in the host's own shard.
-	const index = resolveScriptIndexContext(config, roundsDir, options.indexPath);
+	const index = resolveScriptIndexContext(config, roundsDir);
 	const modelRegistry = resolveScriptModelRegistry(config, options);
 	const embeddingConfig = scriptEmbeddingConfig(config);
 	const dryRun = options.dryRun ?? false;

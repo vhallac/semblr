@@ -44,7 +44,6 @@ describe("erase-short-embeddings", () => {
 				{ configuredHostId: HOST },
 			);
 		}
-		return artifactPath(roundsDir);
 	}
 
 	function retainedRows(roundsDir: string): string[] {
@@ -71,7 +70,7 @@ describe("erase-short-embeddings", () => {
 			{ roundFile: "short1.json", suffix: "response" },
 		]);
 
-		const exitCode = runEraseShortEmbeddings({ roundsDir: dir, indexPath: artifactPath(dir), hostname: HOST });
+		const exitCode = runEraseShortEmbeddings({ roundsDir: dir, hostname: HOST });
 		expect(exitCode).toBe(0);
 
 		// Verify index: short entries should be removed
@@ -95,7 +94,7 @@ describe("erase-short-embeddings", () => {
 		const dir = makeTempDir();
 		// No artifact and no legacy CSV: the first-write import creates an empty
 		// artifact and the run is a no-op.
-		const exitCode = runEraseShortEmbeddings({ roundsDir: dir, indexPath: artifactPath(dir), hostname: HOST });
+		const exitCode = runEraseShortEmbeddings({ roundsDir: dir, hostname: HOST });
 		expect(exitCode).toBe(0);
 		expect(readIndexSqliteRows(artifactPath(dir))).toEqual([]);
 
@@ -117,13 +116,13 @@ describe("erase-short-embeddings", () => {
 		// This has 2 words — below even the custom min
 		createRoundFile(dir, "short1.json", "hi");
 
-		const seedPath = seedIndexRows(dir, [
+		seedIndexRows(dir, [
 			{ roundFile: "mid1.json", suffix: "prompt" },
 			{ roundFile: "mid2.json", suffix: "prompt" },
 			{ roundFile: "short1.json", suffix: "prompt" },
 		]);
 
-		const exitCode = runEraseShortEmbeddings({ roundsDir: dir, indexPath: seedPath, minWords: 10, hostname: HOST });
+		const exitCode = runEraseShortEmbeddings({ roundsDir: dir, minWords: 10, hostname: HOST });
 		expect(exitCode).toBe(0);
 
 		const retained = retainedRows(dir);
@@ -140,11 +139,10 @@ describe("erase-short-embeddings", () => {
 		const dir = makeTempDir();
 
 		createRoundFile(dir, "short1.json", "yes");
-		const seedPath = seedIndexRows(dir, [{ roundFile: "short1.json", suffix: "prompt" }]);
+		seedIndexRows(dir, [{ roundFile: "short1.json", suffix: "prompt" }]);
 
 		const exitCode = runEraseShortEmbeddings({
 			roundsDir: dir,
-			indexPath: seedPath,
 			args: ["--dry-run"],
 			hostname: HOST,
 		});
@@ -175,12 +173,12 @@ describe("erase-short-embeddings", () => {
 			"long2.json",
 			"another very much longer prompt that should definitely never be filtered out because it has quite plenty of words included here now today",
 		);
-		const seedPath = seedIndexRows(dir, [
+		seedIndexRows(dir, [
 			{ roundFile: "long1.json", suffix: "prompt" },
 			{ roundFile: "long2.json", suffix: "prompt" },
 		]);
 
-		const exitCode = runEraseShortEmbeddings({ roundsDir: dir, indexPath: seedPath, hostname: HOST });
+		const exitCode = runEraseShortEmbeddings({ roundsDir: dir, hostname: HOST });
 		expect(exitCode).toBe(0);
 
 		// Index should be unchanged
@@ -210,7 +208,6 @@ describe("erase-short-embeddings", () => {
 
 		const exitCode = runEraseShortEmbeddings({
 			roundsDir: dir,
-			indexPath: legacyPath,
 			hostname: HOST,
 			stdout: { log: () => {}, error: () => {} },
 		});

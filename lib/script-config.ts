@@ -28,10 +28,6 @@ export function resolveScriptConfig(options: ScriptConfigOptions = {}): SemblrCo
 	return options.config ?? loadSemblrConfig(options.configDeps);
 }
 
-export function resolveScriptIndexPath(roundsDir: string, indexPath?: string): string {
-	return indexPath ?? path.resolve(roundsDir, LEGACY_INDEX_FILENAME);
-}
-
 /** fs seam for the script shard context; defaults to node:fs. */
 export type ScriptIndexFs = typeof fs;
 
@@ -83,22 +79,19 @@ export interface ScriptIndexContext {
 
 /**
  * Resolve the script's index context (issue #158): the shard root is the
- * directory of the resolved index path — the rounds dir in the default
- * configuration and under a custom `--rounds-dir`, the index dir under an
- * explicit `--index-path`. Reads iterate every host's SQLite artifact; writes
- * land in the host's own artifact.
+ * resolved rounds dir. Reads iterate every host's SQLite artifact; writes land
+ * in the host's own artifact.
  */
 export function resolveScriptIndexContext(
 	config: SemblrConfig,
 	roundsDir: string,
-	indexPath?: string,
 	deps: ScriptIndexContextDeps = {},
 ): ScriptIndexContext {
 	// Issue #149 (OI-6): the own artifact is named after the resolved host id,
 	// not after the raw machine name, so a renamed host keeps its artifact.
 	const hostId = deps.hostname ?? config.hostId;
-	const resolvedIndexPath = resolveScriptIndexPath(roundsDir, indexPath);
-	const shardRoot = path.dirname(resolvedIndexPath);
+	const shardRoot = path.resolve(roundsDir);
+	const resolvedIndexPath = path.resolve(shardRoot, LEGACY_INDEX_FILENAME);
 	const ownArtifact = ownSqliteArtifactPath(shardRoot, { hostname: hostId });
 
 	return {

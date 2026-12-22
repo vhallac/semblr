@@ -220,7 +220,6 @@ describe("digest-session script", () => {
 			runDigestSession({
 				sessionFile,
 				roundsDir,
-				indexPath,
 				apiKey: "key",
 				fetchImpl,
 				stdout: logs.out,

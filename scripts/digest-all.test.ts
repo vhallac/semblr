@@ -271,7 +271,6 @@ describe("digest-all script", () => {
 			runDigestAll({
 				sessionsDir,
 				roundsDir,
-				indexPath,
 				apiKey: "key",
 				fetchImpl,
 				stdout: logger().out,
@@ -321,7 +320,6 @@ describe("digest-all script", () => {
 			runDigestAll({
 				sessionsDir,
 				roundsDir,
-				indexPath,
 				apiKey: "key",
 				fetchImpl,
 				stdout: logs.out,
@@ -391,7 +389,6 @@ describe("digest-all script", () => {
 		const sDir = path.join(sessionsDir, "--test");
 		fs.mkdirSync(sDir, { recursive: true });
 		const roundsDir = path.join(root, "rounds");
-		const indexPath = ownSqliteArtifactPath(roundsDir);
 		const userPrompt = "What is the capital of France?";
 		const responseSequence = "The capital of France is Paris.";
 
@@ -411,7 +408,6 @@ describe("digest-all script", () => {
 			runDigestAll({
 				sessionsDir,
 				roundsDir,
-				indexPath,
 				apiKey: "key",
 				fetchImpl: firstFetch,
 				stdout: logger().out,
@@ -428,7 +424,6 @@ describe("digest-all script", () => {
 			runDigestAll({
 				sessionsDir,
 				roundsDir,
-				indexPath,
 				apiKey: "key",
 				fetchImpl: secondFetch,
 				stdout: secondLogs.out,
@@ -472,7 +467,6 @@ describe("digest-all script", () => {
 			runDigestAll({
 				sessionsDir,
 				roundsDir,
-				indexPath,
 				apiKey: "key",
 				fetchImpl,
 				stdout: logs.out,
@@ -519,7 +513,6 @@ describe("digest-all script", () => {
 			runDigestAll({
 				sessionsDir,
 				roundsDir,
-				indexPath,
 				apiKey: "key",
 				fetchImpl: embeddingFetch(
 					[
@@ -594,7 +587,6 @@ describe("digest-all script", () => {
 			runDigestAll({
 				sessionsDir,
 				roundsDir,
-				indexPath,
 				apiKey: "key",
 				fetchImpl: embeddingFetch(
 					[
@@ -644,7 +636,6 @@ describe("digest-all script", () => {
 			runDigestAll({
 				sessionsDir,
 				roundsDir,
-				indexPath,
 				apiKey: "key",
 				fetchImpl: embeddingFetch([
 					[3, 4],
@@ -686,7 +677,6 @@ describe("digest-all script", () => {
 			runDigestAll({
 				sessionsDir,
 				roundsDir,
-				indexPath,
 				apiKey: "key",
 				fetchImpl: embeddingFetch(
 					[
@@ -725,7 +715,6 @@ describe("digest-all script", () => {
 			runDigestAll({
 				sessionsDir,
 				roundsDir,
-				indexPath,
 				apiKey: "key",
 				fetchImpl: embeddingFetch([], requests),
 				stdout: secondLogs.out,
@@ -766,7 +755,6 @@ describe("digest-all script", () => {
 			runDigestAll({
 				sessionsDir,
 				roundsDir,
-				indexPath,
 				apiKey: "key",
 				fetchImpl: embeddingFetch(
 					[
@@ -812,7 +800,6 @@ describe("digest-all script", () => {
 			runDigestAll({
 				sessionsDir,
 				roundsDir,
-				indexPath,
 				apiKey: "key",
 				fetchImpl: embeddingFetch(
 					[
@@ -840,7 +827,6 @@ describe("digest-all script", () => {
 			runDigestAll({
 				sessionsDir,
 				roundsDir,
-				indexPath,
 				apiKey: "key",
 				fetchImpl: embeddingFetch([], requests),
 				stdout: secondLogs.out,
@@ -884,7 +870,6 @@ describe("digest-all script", () => {
 				runDigestAll({
 					sessionsDir,
 					roundsDir,
-					indexPath,
 					apiKey: "key",
 					fetchImpl: embeddingFetch([[9, 9]], requests),
 					stdout: logs.out,
@@ -904,7 +889,6 @@ describe("digest-all script", () => {
 				runDigestAll({
 					sessionsDir,
 					roundsDir,
-					indexPath,
 					apiKey: "key",
 					fetchImpl: embeddingFetch([], requests),
 					stdout: secondLogs.out,
@@ -949,7 +933,6 @@ describe("digest-all script", () => {
 			runDigestAll({
 				sessionsDir,
 				roundsDir,
-				indexPath,
 				apiKey: "key",
 				fetchImpl: embeddingFetch([], requests),
 				stdout: logs.out,
@@ -1003,7 +986,6 @@ describe("digest-all script", () => {
 			runDigestAll({
 				sessionsDir,
 				roundsDir,
-				indexPath,
 				apiKey: "key",
 				fetchImpl: embeddingFetch([], requests),
 				stdout: logs.out,
@@ -1045,7 +1027,6 @@ describe("digest-all script", () => {
 			runDigestAll({
 				sessionsDir,
 				roundsDir,
-				indexPath,
 				apiKey: "key",
 				fetchImpl,
 				stdout: logs.out,
@@ -1070,7 +1051,6 @@ describe("digest-all script", () => {
 		fs.mkdirSync(s1Dir, { recursive: true });
 		fs.mkdirSync(s2Dir, { recursive: true });
 		const roundsDir = path.join(root, "rounds");
-		const indexPath = ownSqliteArtifactPath(roundsDir);
 
 		const userPrompt1 = "What is a good prompt?";
 		const resp1 = "A good prompt is clear and specific.";
@@ -1097,7 +1077,6 @@ describe("digest-all script", () => {
 			runDigestAll({
 				sessionsDir,
 				roundsDir,
-				indexPath,
 				apiKey: "key",
 				fetchImpl,
 				stdout: logs.out,
@@ -1120,7 +1099,6 @@ describe("digest-all script", () => {
 		const sDir = path.join(sessionsDir, "--test");
 		fs.mkdirSync(sDir, { recursive: true });
 		const roundsDir = path.join(root, "rounds");
-		const indexPath = ownSqliteArtifactPath(roundsDir);
 		const requests: unknown[] = [];
 
 		const longPrompt = `${"A".repeat(10000)}`;
@@ -1141,7 +1119,6 @@ describe("digest-all script", () => {
 			runDigestAll({
 				sessionsDir,
 				roundsDir,
-				indexPath,
 				apiKey: "key",
 				fetchImpl,
 				stdout: logger().out,
@@ -1163,7 +1140,6 @@ describe("digest-all script", () => {
 		const sDir = path.join(sessionsDir, "--test");
 		fs.mkdirSync(sDir, { recursive: true });
 		const roundsDir = path.join(root, "rounds");
-		const indexPath = ownSqliteArtifactPath(roundsDir);
 		const requests: unknown[] = [];
 
 		writeSession(path.join(sDir, "session.jsonl"), [
@@ -1183,7 +1159,6 @@ describe("digest-all script", () => {
 			runDigestAll({
 				sessionsDir,
 				roundsDir,
-				indexPath,
 				apiKey: "key",
 				fetchImpl,
 				stdout: logger().out,
@@ -1213,7 +1188,6 @@ describe("digest-all script", () => {
 		]);
 
 		const roundsDir = path.join(root, "rounds");
-		const indexPath = ownSqliteArtifactPath(roundsDir);
 		const logs = logger();
 		const requests: unknown[] = [];
 
@@ -1230,7 +1204,6 @@ describe("digest-all script", () => {
 			runDigestAll({
 				sessionsDir,
 				roundsDir,
-				indexPath,
 				apiKey: "key",
 				fetchImpl,
 				stdout: logs.out,
@@ -1248,7 +1221,6 @@ describe("digest-all script", () => {
 		const root = tmpDir();
 		const _sessionsDir = tmpDir();
 		const roundsDir = path.join(root, "rounds");
-		const indexPath = ownSqliteArtifactPath(roundsDir);
 
 		const oldKey = process.env.OPENROUTER_API_KEY;
 		const oldFetch = globalThis.fetch;
@@ -1265,7 +1237,7 @@ describe("digest-all script", () => {
 		]);
 
 		try {
-			await expect(runDigestAll({ sessionsDir: sessionsOnlyDir, roundsDir, indexPath })).resolves.toBe(0);
+			await expect(runDigestAll({ sessionsDir: sessionsOnlyDir, roundsDir })).resolves.toBe(0);
 
 			expect(fetchSpy).toHaveBeenCalledWith(
 				"https://openrouter.ai/api/v1/embeddings",
@@ -1301,7 +1273,6 @@ describe("digest-all script", () => {
 			runDigestAll({
 				sessionsDir,
 				roundsDir,
-				indexPath,
 				apiKey: "key",
 				fetchImpl: embeddingFetch(
 					[
@@ -1347,7 +1318,6 @@ describe("digest-all script", () => {
 			runDigestAll({
 				sessionsDir,
 				roundsDir,
-				indexPath,
 				apiKey: "key",
 				fetchImpl: embeddingFetch([
 					[1, 0],
@@ -1366,7 +1336,6 @@ describe("digest-all script", () => {
 			runDigestAll({
 				sessionsDir,
 				roundsDir,
-				indexPath,
 				apiKey: "key",
 				fetchImpl: secondFetch,
 				stdout: logs.out,
@@ -1406,7 +1375,6 @@ describe("digest-all script", () => {
 			runDigestAll({
 				sessionsDir,
 				roundsDir,
-				indexPath,
 				apiKey: "key",
 				fetchImpl,
 				stdout: logs.out,
@@ -1459,7 +1427,6 @@ describe("digest-all script", () => {
 			runDigestAll({
 				sessionsDir,
 				roundsDir,
-				indexPath,
 				apiKey: "key",
 				fetchImpl,
 				stdout: logs.out,
@@ -1481,7 +1448,6 @@ describe("digest-all script", () => {
 			runDigestAll({
 				sessionsDir,
 				roundsDir,
-				indexPath,
 				apiKey: "key",
 				fetchImpl: secondFetch,
 				stdout: secondLogs.out,
@@ -1507,7 +1473,6 @@ describe("digest-all script", () => {
 			runDigestAll({
 				sessionsDir,
 				roundsDir,
-				indexPath,
 				apiKey: "key",
 				fetchImpl,
 				stdout: logs.out,
@@ -1557,7 +1522,6 @@ describe("digest-all script", () => {
 			runDigestAll({
 				sessionsDir,
 				roundsDir,
-				indexPath,
 				apiKey: "key",
 				fetchImpl,
 				stdout: logs.out,
@@ -1584,7 +1548,6 @@ describe("digest-all script", () => {
 			runDigestAll({
 				sessionsDir,
 				roundsDir,
-				indexPath,
 				apiKey: "key",
 				fetchImpl: secondFetch,
 				stdout: secondLogs.out,
@@ -1622,7 +1585,6 @@ describe("digest-all script", () => {
 			runDigestAll({
 				sessionsDir,
 				roundsDir,
-				indexPath,
 				apiKey: "key",
 				fetchImpl: embeddingFetch(
 					[
@@ -1674,7 +1636,6 @@ describe("digest-all script", () => {
 			runDigestAll({
 				sessionsDir,
 				roundsDir,
-				indexPath,
 				apiKey: "key",
 				fetchImpl: embeddingFetch(
 					[
@@ -1701,7 +1662,6 @@ describe("digest-all script", () => {
 		const sessionsDir = tmpDir();
 		const roundsDir = path.join(root, "rounds");
 		fs.mkdirSync(roundsDir, { recursive: true });
-		const indexPath = ownSqliteArtifactPath(roundsDir);
 
 		// Recovered round (no session JSONL) forces the sweep -> processRound path,
 		// which performs both writes under test: the round file, then the
@@ -1718,7 +1678,6 @@ describe("digest-all script", () => {
 			runDigestAll({
 				sessionsDir,
 				roundsDir,
-				indexPath,
 				apiKey: "key",
 				fetchImpl: embeddingFetch([
 					[1, 0],
@@ -1763,7 +1722,6 @@ describe("digest-all script", () => {
 		const sessionsDir = tmpDir(); // no session files: force the rounds-dir sweep
 		const roundsDir = path.join(root, "rounds");
 		fs.mkdirSync(roundsDir, { recursive: true });
-		const indexPath = ownSqliteArtifactPath(roundsDir);
 
 		// Seed an existing own artifact so the run genuinely reads it (a missing
 		// artifact read would also count, but a populated index exercises the
@@ -1819,7 +1777,6 @@ describe("digest-all script", () => {
 			runDigestAll({
 				sessionsDir,
 				roundsDir,
-				indexPath,
 				apiKey: "key",
 				fetchImpl: embeddingFetch(vectors),
 				fsImpl,
@@ -1849,7 +1806,6 @@ describe("digest-all script", () => {
 		const sessionsDir = tmpDir(); // no session files: force the rounds-dir sweep
 		const roundsDir = path.join(root, "rounds");
 		fs.mkdirSync(roundsDir, { recursive: true });
-		const indexPath = ownSqliteArtifactPath(roundsDir);
 
 		// A round only present in the legacy BM25 artifact — its round file is
 		// gone from disk (e.g. swept/migrated elsewhere), so the sweep must not
@@ -1877,7 +1833,6 @@ describe("digest-all script", () => {
 			runDigestAll({
 				sessionsDir,
 				roundsDir,
-				indexPath,
 				apiKey: "key",
 				fetchImpl: embeddingFetch([
 					[1, 0],
@@ -1964,7 +1919,6 @@ describe("digest-all script", () => {
 			runDigestAll({
 				sessionsDir,
 				roundsDir,
-				indexPath,
 				apiKey: "key",
 				fetchImpl: embeddingFetch(vectors, requests),
 				fsImpl,
@@ -1984,7 +1938,6 @@ describe("digest-all script", () => {
 			runDigestAll({
 				sessionsDir,
 				roundsDir,
-				indexPath,
 				apiKey: "key",
 				fetchImpl: embeddingFetch([], secondRequests),
 				fsImpl: second.fsImpl,
@@ -2067,7 +2020,6 @@ describe("digest-all script", () => {
 				runDigestAll({
 					sessionsDir,
 					roundsDir,
-					indexPath,
 					apiKey: "key",
 					fetchImpl: embeddingFetch([[1, 0]], requests),
 					stdout: logger().out,
@@ -2112,7 +2064,6 @@ describe("digest-all script", () => {
 			runDigestAll({
 				sessionsDir,
 				roundsDir,
-				indexPath,
 				apiKey: "key",
 				fetchImpl: embeddingFetch(
 					[
@@ -2158,7 +2109,6 @@ describe("digest-all script", () => {
 			runDigestAll({
 				sessionsDir: tmpDir(), // no session files — sweep only
 				roundsDir: roundsDirA,
-				indexPath: ownSqliteArtifactPath(roundsDirA),
 				apiKey: "key",
 				fetchImpl: embeddingFetch(
 					[
@@ -2272,7 +2222,6 @@ describe("digest-all script", () => {
 			const sDir = path.join(sessionsDir, "--test");
 			fs.mkdirSync(sDir, { recursive: true });
 			const roundsDir = path.join(root, "rounds");
-			const indexPath = ownSqliteArtifactPath(roundsDir);
 
 			writeSessionWithToolCall(
 				path.join(sDir, "session.jsonl"),
@@ -2284,7 +2233,6 @@ describe("digest-all script", () => {
 				runDigestAll({
 					sessionsDir,
 					roundsDir,
-					indexPath,
 					apiKey: "key",
 					fetchImpl: embeddingFetch([
 						[1, 0],
@@ -2320,7 +2268,6 @@ describe("digest-all script", () => {
 			await runDigestAll({
 				sessionsDir,
 				roundsDir,
-				indexPath,
 				apiKey: "key",
 				fetchImpl: embeddingFetch([
 					[1, 0],
@@ -2343,7 +2290,6 @@ describe("digest-all script", () => {
 			await runDigestAll({
 				sessionsDir,
 				roundsDir,
-				indexPath,
 				apiKey: "key",
 				fetchImpl: embeddingFetch([
 					[1, 0],
@@ -2434,7 +2380,6 @@ describe("digest-all shard isolation (issue #149)", () => {
 			runDigestAll({
 				sessionsDir,
 				roundsDir,
-				indexPath: ownSqliteArtifactPath(roundsDir, { hostname: "host-a" }),
 				hostname: "host-a",
 				apiKey: "key",
 				fetchImpl: embeddingFetch(
@@ -2483,7 +2428,6 @@ describe("digest-all shard isolation (issue #149)", () => {
 			runDigestAll({
 				sessionsDir,
 				roundsDir,
-				indexPath: ownSqliteArtifactPath(roundsDir, { hostname: "host-a" }),
 				hostname: "host-a",
 				apiKey: "key",
 				fetchImpl: embeddingFetch([], requests),
@@ -2516,7 +2460,6 @@ describe("digest-all shard isolation (issue #149)", () => {
 			runDigestAll({
 				sessionsDir,
 				roundsDir,
-				indexPath: ownSqliteArtifactPath(roundsDir, { hostname: "host-a" }),
 				hostname: "host-a",
 				apiKey: "key",
 				fetchImpl: embeddingFetch(
@@ -2595,7 +2538,6 @@ describe("digest-all per-shard staleness (issue #149 OI-5)", () => {
 			runDigestAll({
 				sessionsDir,
 				roundsDir,
-				indexPath: ownShard,
 				hostname: "host-a",
 				apiKey: "key",
 				fetchImpl: embeddingFetch(
@@ -2628,7 +2570,6 @@ describe("digest-all per-shard staleness (issue #149 OI-5)", () => {
 		writeSession(path.join(sDir, "session.jsonl"), [{ userPrompt, responseSequence }]);
 		const roundFile = `${computeContentHash(userPrompt, responseSequence, [])}.json`;
 
-		const ownShard = ownSqliteArtifactPath(roundsDir, { hostname: "host-a" });
 		appendIndexRowsToSqlite(roundsDir, [{ filePath: `${roundFile}:response`, vector: [1], model: STALE_MODEL }], {
 			hostname: "host-a",
 		});
@@ -2646,7 +2587,6 @@ describe("digest-all per-shard staleness (issue #149 OI-5)", () => {
 			runDigestAll({
 				sessionsDir,
 				roundsDir,
-				indexPath: ownShard,
 				hostname: "host-a",
 				apiKey: "key",
 				fetchImpl: embeddingFetch([], firstRequests),
@@ -2662,7 +2602,6 @@ describe("digest-all per-shard staleness (issue #149 OI-5)", () => {
 			runDigestAll({
 				sessionsDir,
 				roundsDir,
-				indexPath: ownShard,
 				hostname: "host-a",
 				apiKey: "key",
 				fetchImpl: embeddingFetch([], secondRequests),

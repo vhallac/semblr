@@ -93,7 +93,6 @@ describe("pruneRecoveryDuplicates scan filter", () => {
 		const lines: string[] = [];
 		await pruneRecoveryDuplicates({
 			roundsDir: dir,
-			indexPath: path.join(dir, "index.bm25.json"),
 			cutoffMs: 0,
 			args: [],
 			out: (line) => lines.push(line),

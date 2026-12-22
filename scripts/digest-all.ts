@@ -47,7 +47,6 @@ import { buildCheckpointSummaryText, type CheckpointSummary, type RoundData } fr
 import {
 	resolveScriptApiKey,
 	resolveScriptConfig,
-	resolveScriptIndexPath,
 	resolveScriptModelRegistry,
 	type ScriptConfigOptions,
 	scriptEmbeddingConfig,
@@ -239,7 +238,6 @@ function findOrphanIndexEntries(existingEntries: VectorIndexEntry[], entries: Ve
 export interface DigestAllOptions extends ScriptConfigOptions {
 	sessionsDir?: string;
 	roundsDir?: string;
-	indexPath?: string;
 	apiKey?: string;
 	fetchImpl?: typeof fetch;
 	modelRegistry?: EmbeddingModelRegistry;
@@ -260,14 +258,11 @@ export async function runDigestAll(options: DigestAllOptions = {}): Promise<numb
 	const config = resolveScriptConfig(options);
 	const sessionsDir = options.sessionsDir ?? defaultSessionsDir(config.agentDir);
 	const roundsDir = options.roundsDir ?? config.roundsDir;
-	const indexPath = resolveScriptIndexPath(roundsDir, options.indexPath);
+	const shardRoot = path.resolve(roundsDir);
 	// Issue #149: the vector index is a set of per-host shards
 	// (`index.<hostname>`), not one shared `index.csv`. The shard root is the
-	// directory that holds the index artifact — the rounds dir in every
-	// default configuration, and the directory of an explicit `--index-path`
-	// (issue 4.a). The sweep reads the merged view of every shard but writes
-	// only its own shard.
-	const shardRoot = path.dirname(indexPath);
+	// resolved rounds dir. The sweep reads the merged view of every shard but
+	// writes only its own shard.
 	// Issue #149 (OI-6): the own shard is named after the resolved host id.
 	const hostId = options.hostname ?? config.hostId;
 	// Issue #152: the keyword artifacts are the host's own
@@ -310,9 +305,7 @@ export async function runDigestAll(options: DigestAllOptions = {}): Promise<numb
 
 	// Ensure rounds dir
 	f.mkdirSync(roundsDir, { recursive: true });
-	// Issue #149/#158: ensure the index root exists (it is the rounds dir in
-	// every default configuration, and the directory of an explicit
-	// `--index-path`).
+	// Issue #149/#158: ensure the index root exists (the resolved rounds dir).
 	f.mkdirSync(shardRoot, { recursive: true });
 
 	// Issue #158 (unit-018): ensure the host's own SQLite artifact before

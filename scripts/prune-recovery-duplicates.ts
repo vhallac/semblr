@@ -113,7 +113,6 @@ function parseDaysArg(args: string[]): number {
 export interface PruneOptions extends ScriptConfigOptions {
 	args?: string[];
 	roundsDir?: string;
-	indexPath?: string;
 	cutoffMs?: number;
 	/** Hostname override for tests; defaults to os.hostname(). */
 	hostname?: string;
@@ -137,7 +136,7 @@ export async function pruneRecoveryDuplicates(options: PruneOptions = {}): Promi
 	// foreign artifact is never rewritten (D-025), and a duplicate round file
 	// a foreign artifact still references is kept (the other host prunes it).
 	// The tools fulltext index and the BM25 index stay single artifacts.
-	const index = resolveScriptIndexContext(config, roundsDir, options.indexPath, {
+	const index = resolveScriptIndexContext(config, roundsDir, {
 		hostname: options.hostname,
 	});
 	// A round file a foreign artifact still references is kept: the foreign row

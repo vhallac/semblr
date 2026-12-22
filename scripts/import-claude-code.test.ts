@@ -119,7 +119,6 @@ describe("import-claude-code script", () => {
 			runImportClaudeCode({
 				projectsDir,
 				roundsDir,
-				indexPath,
 				dryRun: true,
 				fetchImpl: fetchSpy,
 				stdout: logs.out,
@@ -141,7 +140,6 @@ describe("import-claude-code script", () => {
 		const projectsDir = path.join(root, "projects");
 		fs.mkdirSync(projectsDir, { recursive: true });
 		const roundsDir = path.join(root, "rounds");
-		const indexPath = path.join(roundsDir, "index.csv");
 		const logs = logger();
 		const requests: unknown[] = [];
 
@@ -171,7 +169,6 @@ describe("import-claude-code script", () => {
 			runImportClaudeCode({
 				projectsDir,
 				roundsDir,
-				indexPath,
 				apiKey: "key",
 				fetchImpl,
 				concurrency: 1,
@@ -271,7 +268,6 @@ describe("import-claude-code script", () => {
 		const logs = logger();
 		const projectsDir = tmpDir();
 		const roundsDir = tmpDir();
-		const indexPath = path.join(roundsDir, "index.csv");
 		const requests: unknown[] = [];
 
 		const entries: Record<string, any>[] = [];
@@ -305,7 +301,6 @@ describe("import-claude-code script", () => {
 			runImportClaudeCode({
 				projectsDir,
 				roundsDir,
-				indexPath,
 				limit: 2,
 				apiKey: "key",
 				fetchImpl,
@@ -324,7 +319,6 @@ describe("import-claude-code script", () => {
 		const logs = logger();
 		const projectsDir = tmpDir();
 		const roundsDir = tmpDir();
-		const indexPath = path.join(roundsDir, "index.csv");
 
 		writeClaudeJsonl(path.join(projectsDir, "session.jsonl"), [
 			validUserEntry({
@@ -350,7 +344,6 @@ describe("import-claude-code script", () => {
 			runImportClaudeCode({
 				projectsDir,
 				roundsDir,
-				indexPath,
 				apiKey: "key",
 				fetchImpl: firstFetch,
 				concurrency: 1,
@@ -368,7 +361,6 @@ describe("import-claude-code script", () => {
 			runImportClaudeCode({
 				projectsDir,
 				roundsDir,
-				indexPath,
 				apiKey: "key",
 				fetchImpl: secondFetch,
 				stdout: secondLogs.out,
@@ -422,7 +414,6 @@ describe("import-claude-code script", () => {
 		const logs = logger();
 		const projectsDir = tmpDir();
 		const roundsDir = tmpDir();
-		const indexPath = path.join(roundsDir, "index.csv");
 
 		// Good file
 		fs.writeFileSync(
@@ -448,7 +439,6 @@ describe("import-claude-code script", () => {
 			runImportClaudeCode({
 				projectsDir,
 				roundsDir,
-				indexPath,
 				dryRun: true,
 				stdout: logs.out,
 				stderr: logs.err,
@@ -514,7 +504,6 @@ describe("import-claude-code script", () => {
 			runImportClaudeCode({
 				projectsDir,
 				roundsDir,
-				indexPath: path.join(roundsDir, "index.csv"),
 				apiKey: "key",
 				fetchImpl: embeddingFetch([[1]]),
 				concurrency: 1,

@@ -74,7 +74,6 @@ function toWriteRow(entry: IndexEntry): IndexSqliteWriteRow {
 export interface EraseShortEmbeddingsOptions extends ScriptConfigOptions {
 	args?: string[];
 	roundsDir?: string;
-	indexPath?: string;
 	minWords?: number;
 	now?: () => number;
 	/** Hostname override for tests; defaults to os.hostname(). */
@@ -92,7 +91,7 @@ export function runEraseShortEmbeddings(options: EraseShortEmbeddingsOptions = {
 	// Issue #158 (unit-009): the index is the host's own SQLite artifact
 	// (index.<hostId>.sqlite). The rewrite touches the own artifact only —
 	// a foreign artifact is never rewritten (D-025) and stays byte-identical.
-	const index = resolveScriptIndexContext(config, roundsDir, options.indexPath, {
+	const index = resolveScriptIndexContext(config, roundsDir, {
 		hostname: options.hostname,
 	});
 	const hostId = options.hostname ?? config.hostId;

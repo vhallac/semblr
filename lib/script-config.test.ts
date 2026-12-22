@@ -28,7 +28,7 @@ describe("resolveScriptIndexContext", () => {
 	});
 
 	it("resolves the shard root from the rounds dir by default", () => {
-		const index = resolveScriptIndexContext(config, roundsDir, undefined, { hostname: "host-a" });
+		const index = resolveScriptIndexContext(config, roundsDir, { hostname: "host-a" });
 		expect(index.shardRoot).toBe(roundsDir);
 		expect(index.ownArtifactPath).toBe(path.join(roundsDir, "index.host-a.sqlite"));
 		expect(index.indexPath).toBe(path.join(roundsDir, "index.csv"));
@@ -42,19 +42,19 @@ describe("resolveScriptIndexContext", () => {
 	it("honors a custom rounds dir (issue #149 ext 4.a)", () => {
 		const otherDir = path.join(root, "other-rounds");
 		fs.mkdirSync(otherDir, { recursive: true });
-		const index = resolveScriptIndexContext(config, otherDir, undefined, { hostname: "host-a" });
+		const index = resolveScriptIndexContext(config, otherDir, { hostname: "host-a" });
 		expect(index.shardRoot).toBe(otherDir);
 		expect(index.ownArtifactPath).toBe(path.join(otherDir, "index.host-a.sqlite"));
 	});
 
-	it("honors an explicit index path (issue #149 ext 4.a)", () => {
-		const indexDir = path.join(root, "index-dir");
-		fs.mkdirSync(indexDir, { recursive: true });
-		const index = resolveScriptIndexContext(config, roundsDir, path.join(indexDir, "custom.csv"), {
-			hostname: "host-a",
-		});
-		expect(index.shardRoot).toBe(indexDir);
-		expect(index.ownArtifactPath).toBe(path.join(indexDir, "index.host-a.sqlite"));
+	// claim: pr174-r7-R7.F2/artifact-root-derives-from-rounds-dir-only
+	// claim text: script artifact roots derive from the resolved rounds dir with no script-level index-path override
+	// scenario: a script resolves its embedding-index artifact context — the artifact root is the rounds dir and no override parameter exists
+	it("derives the artifact root from the rounds dir without an index path override", () => {
+		const index = resolveScriptIndexContext(config, roundsDir, { hostname: "host-a" });
+		expect(index.shardRoot).toBe(roundsDir);
+		expect(index.ownArtifactPath).toBe(path.join(roundsDir, "index.host-a.sqlite"));
+		expect(index.indexPath).toBe(path.join(roundsDir, "index.csv"));
 	});
 
 	it("reads the merged view across every host's SQLite artifact (issue #158 unit-018)", () => {
@@ -64,7 +64,7 @@ describe("resolveScriptIndexContext", () => {
 		appendIndexRowsToSqlite(roundsDir, [{ filePath: "b.json:prompt", vector: [2], model: "m1" }], {
 			hostname: "host-b",
 		});
-		const index = resolveScriptIndexContext(config, roundsDir, undefined, { hostname: "host-a" });
+		const index = resolveScriptIndexContext(config, roundsDir, { hostname: "host-a" });
 
 		// Sorted artifact order: host-a before host-b.
 		expect(index.readMergedEntries().map((entry) => entry.filePath)).toEqual(["a.json:prompt", "b.json:prompt"]);
@@ -79,7 +79,7 @@ describe("resolveScriptIndexContext", () => {
 		);
 		const foreignPath = path.join(roundsDir, "index.host-b.sqlite");
 		const foreignBefore = fs.readFileSync(foreignPath);
-		const index = resolveScriptIndexContext(config, roundsDir, undefined, { hostname: "host-a" });
+		const index = resolveScriptIndexContext(config, roundsDir, { hostname: "host-a" });
 
 		index.appendRow("new.json:prompt", [1], "test-model");
 
@@ -96,7 +96,7 @@ describe("resolveScriptIndexContext", () => {
 		// The first write's adoption converts the legacy CSV into the own
 		// artifact (A-2); the context's merged read then sees every row.
 		ensureOwnIndexArtifact(roundsDir, { hostname: "host-a" });
-		const index = resolveScriptIndexContext(config, roundsDir, undefined, { hostname: "host-a" });
+		const index = resolveScriptIndexContext(config, roundsDir, { hostname: "host-a" });
 
 		index.appendRow("new.json:prompt", [2], "test-model");
 
@@ -118,7 +118,7 @@ describe("resolveScriptIndexContext", () => {
 			],
 			{ hostname: "host-a" },
 		);
-		const index = resolveScriptIndexContext(config, roundsDir, undefined, { hostname: "host-a" });
+		const index = resolveScriptIndexContext(config, roundsDir, { hostname: "host-a" });
 
 		index.migrateOwnRows("stale111.json", "fresh222.json");
 
@@ -136,7 +136,7 @@ describe("resolveScriptIndexContext", () => {
 			{ filePath: "old.json:prompt", vector: [2], model: "m1" },
 			{ hostname: "host-b" },
 		);
-		const index = resolveScriptIndexContext(config, roundsDir, undefined, { hostname: "host-a" });
+		const index = resolveScriptIndexContext(config, roundsDir, { hostname: "host-a" });
 
 		expect(index.foreignShardsReferencing("old.json")).toEqual([path.join(roundsDir, "index.host-b.sqlite")]);
 		expect(index.foreignShardsReferencing("other.json")).toHaveLength(0);
