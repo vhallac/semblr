@@ -62,17 +62,12 @@ export function roundTextForBm25(
 }
 
 function documentFromText(text: string): Bm25Document {
-	const termFrequencies: Record<string, number> = {};
+	const termFrequencies = Object.create(null) as Record<string, number>;
 	const tokens = tokenizeBm25(text);
 	for (const token of tokens) {
-		// Store hygiene (PR !131): `termFrequencies[token] ?? 0` reads through
-		// the prototype chain — for the token "constructor" it resolves to the
-		// inherited Object.prototype.constructor function, and `function + 1`
-		// stores the string "function Object() { [native code] }1". One corrupt
-		// doc makes isBm25Documents (the .every across all documents) reject the
-		// ENTIRE persisted index, forcing a full rebuild on every load. Use
-		// own-property semantics instead.
-		termFrequencies[token] = (Object.hasOwn(termFrequencies, token) ? termFrequencies[token] : 0) + 1;
+		// Null-prototype storage keeps tokens such as "__proto__" and
+		// "constructor" as ordinary own properties, without prototype-chain reads.
+		termFrequencies[token] = (termFrequencies[token] ?? 0) + 1;
 	}
 	return { length: tokens.length, termFrequencies };
 }

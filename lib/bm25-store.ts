@@ -145,7 +145,7 @@ export class Bm25Store {
 			term: string;
 			tf: number;
 		}>;
-		const termFrequencies: Record<string, number> = {};
+		const termFrequencies = Object.create(null) as Record<string, number>;
 		for (const row of termRows) termFrequencies[row.term] = row.tf;
 		return { fileName, length: docRow.length, termFrequencies };
 	}
@@ -373,13 +373,12 @@ export class Bm25Store {
 }
 
 function documentFromText(text: string): { termFrequencies: Record<string, number>; length: number } {
-	const termFrequencies: Record<string, number> = {};
+	const termFrequencies = Object.create(null) as Record<string, number>;
 	let length = 0;
 	for (const token of tokenizeBm25(text)) {
-		// Own-property semantics — the "constructor" prototype-chain hazard
-		// that corrupted the legacy JSON index (PR !131) cannot arise here:
-		// the frequencies are counted into SQL rows, not a JS object.
-		termFrequencies[token] = (Object.hasOwn(termFrequencies, token) ? termFrequencies[token] : 0) + 1;
+		// Null-prototype storage preserves tokens such as "__proto__" as own
+		// properties before they are inserted into the SQL postings rows.
+		termFrequencies[token] = (termFrequencies[token] ?? 0) + 1;
 		length++;
 	}
 	return { termFrequencies, length };

@@ -280,6 +280,27 @@ it("treats the token 'constructor' like the legacy store (own-property counting)
 	expect(store.document("a.json")?.termFrequencies.constructor).toBe(2);
 });
 
+// claim: bm25-review-round3-SC-6/PR177:R3.F8/preserves-proto-tokens-in-both-bm25-implementations
+// claim text: a document containing __proto__ tokens retains their term frequency and is returned by token queries in both BM25 implementations
+// scenario: Scenario: __proto__ tokens remain retrievable in both BM25 implementations
+//   Given a document containing __proto__ twice
+//   When the document is indexed by the legacy BM25 implementation and the SQLite store
+//   Then both implementations retain a term frequency of 2 for __proto__
+//   And both implementations return the document for a __proto__ query
+it("preserves __proto__ tokens in both BM25 implementations", () => {
+	const text = "__proto__ __proto__ other";
+	expect(tokenizeBm25(text).filter((token) => token === "__proto__")).toHaveLength(2);
+
+	const legacy = buildBm25Index([{ fileName: "a.json", text }]);
+	const store = openStore();
+	store.upsert("a.json", text);
+
+	expect(scoreBm25Query(legacy, "__proto__").get("a.json")).toBeGreaterThan(0);
+	expect(store.score("__proto__").get("a.json")).toBeGreaterThan(0);
+	expect(Object.getOwnPropertyDescriptor(legacy.documents["a.json"]?.termFrequencies, "__proto__")?.value).toBe(2);
+	expect(Object.getOwnPropertyDescriptor(store.document("a.json")?.termFrequencies, "__proto__")?.value).toBe(2);
+});
+
 it("a reader's stale empty-store rebuild revalidates in-transaction and serves a concurrent writer's committed upsert", () => {
 	// claim: bm25-review-round2-SC-4/PR177:R2.F5/empty-rebuild-recheck-preserves-concurrent-writer
 	// claim text: a reader's empty-store rebuild re-checks emptiness inside its ordered write transaction, so a writer's upsert committed while the reader scanned the round files is never erased, and the reader's cached read handle serves the surviving document
