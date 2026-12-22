@@ -55,7 +55,7 @@ import {
 	loadIndexSqliteMerged,
 	queryIndexSqliteRounds,
 } from "../lib/index-sqlite-query.ts";
-import { appendIndexRowToSqlite, readIndexSqliteRows } from "../lib/index-sqlite-write.ts";
+import { appendIndexRowToSqlite, readIndexSqliteLabelMetadata } from "../lib/index-sqlite-write.ts";
 import { buildSessionStartStatus, countUniqueIndexedRounds, type IndexEntry } from "../lib/index-storage.ts";
 import { createRecoveryIndexDeps } from "../lib/recovery-index-deps.ts";
 import {
@@ -1376,8 +1376,12 @@ export default function (pi: ExtensionAPI) {
 			appendToIndex,
 			// R2.F2 (PR !160 review): the own artifact is read lazily — only when the
 			// inline embed pass runs, never on nothing-pending or defer startups.
-			loadOwnShardEntries: () =>
-				readIndexSqliteRows(ownSqliteArtifactPath(ROUNDS_DIR, { configuredHostId: SEMBLR_CONFIG.hostId })),
+			loadOwnShardEntries: (pendingFiles, embeddingModel) =>
+				readIndexSqliteLabelMetadata(
+					ownSqliteArtifactPath(ROUNDS_DIR, { configuredHostId: SEMBLR_CONFIG.hostId }),
+					pendingFiles,
+					embeddingModel,
+				),
 			ui: ctx.ui,
 			getSessionFile: () => ctx.sessionManager?.getSessionFile?.(),
 			getApiKey: () => getApiKey(ctx, { config: SEMBLR_CONFIG }),
@@ -1388,7 +1392,7 @@ export default function (pi: ExtensionAPI) {
 		// when fresh; otherwise use COUNT(DISTINCT round) here (issue #149:
 		// startup status counts rounds across the merged artifact view; an empty
 		// artifact set reports zero without error). The scan reads no vector payloads.
-		// The separate inline own-shard full-row label guard runs only for inline
+		// The separate inline own-shard metadata-only label guard runs only for inline
 		// pending embedding; offline full-row script consumers are unchanged.
 		const totalRounds =
 			outcome.indexEntries !== null

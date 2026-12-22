@@ -7,8 +7,12 @@ import { loadOrRebuildBm25Index, ownBm25IndexPath } from "./bm25-index.ts";
 import { createRoundFilePath } from "./hash.ts";
 import { ownSqliteArtifactPath } from "./index-sqlite.ts";
 import { loadIndexSqliteMerged } from "./index-sqlite-query.ts";
-import { appendIndexRowToSqlite, readIndexSqliteRows } from "./index-sqlite-write.ts";
-import { countUniqueIndexedRounds } from "./index-storage.ts";
+import {
+	appendIndexRowToSqlite,
+	readIndexSqliteLabelMetadata,
+	readIndexSqliteRows,
+} from "./index-sqlite-write.ts";
+import { countUniqueIndexedRounds, type IndexEntryMetadata } from "./index-storage.ts";
 import { createRecoveryIndexDeps } from "./recovery-index-deps.ts";
 import { loadScanCutoff, saveScanCutoff } from "./scan-register.ts";
 import { loadToolIndex, ownToolIndexPath } from "./search-tools.ts";
@@ -48,13 +52,20 @@ const HOST_ID = "r2f2-test";
 
 interface StartupProbe {
 	ownShardReads: number;
+	ownShardMetadata: IndexEntryMetadata[];
 	statuses: string[];
 	embedTexts: string[];
 	appendedLabels: string[];
 }
 
 function newProbe(): StartupProbe {
-	return { ownShardReads: 0, statuses: [], embedTexts: [], appendedLabels: [] };
+	return {
+		ownShardReads: 0,
+		ownShardMetadata: [],
+		statuses: [],
+		embedTexts: [],
+		appendedLabels: [],
+	};
 }
 
 beforeAll(async () => {
@@ -176,9 +187,15 @@ describe("runStartupBackfill own-shard read cost (R2.F2, issue #136)", () => {
 				probe.appendedLabels.push(filePath);
 				appendIndexRowToSqlite(roundsDir, { filePath, vector, model, embeddingInputHash }, { hostname: HOST_ID });
 			},
-			loadOwnShardEntries: () => {
+			loadOwnShardEntries: (pendingFiles, embeddingModel) => {
 				probe.ownShardReads++;
-				return readIndexSqliteRows(ownSqliteArtifactPath(roundsDir, { hostname: HOST_ID }));
+				const entries = readIndexSqliteLabelMetadata(
+					ownSqliteArtifactPath(roundsDir, { hostname: HOST_ID }),
+					pendingFiles,
+					embeddingModel,
+				);
+				probe.ownShardMetadata = entries;
+				return entries;
 			},
 			ui: { setStatus: (_source: string, message: string) => probe.statuses.push(message) },
 			// Like the handler: the current session file need not exist on disk;
@@ -292,6 +309,49 @@ describe("runStartupBackfill own-shard read cost (R2.F2, issue #136)", () => {
 		const marker = JSON.parse(fs.readFileSync(path.join(roundsDir, recovered), "utf-8")).promptEmbedding;
 		expect(Array.isArray(marker)).toBe(true);
 		expect(probe.statuses).toContainEqual("\u{1f9e0} backfill: embedded 1 recovered round(s)");
+	});
+
+	// claim: pr-174-r9-inline-SC-1/PR174:R9.F2/test_inline_label_guard_skips_unrelated_rows
+	// claim text: the inline own-artifact label guard fetches only metadata for pending rounds'
+	//   possible labels and current/legacy models, without reading or parsing unrelated rows or vectors.
+	// scenario: Scenario: Unrelated own-artifact rows and vectors are not fetched
+	//   Given an own SQLite artifact contains unrelated indexed rounds with vector payloads
+	//   And one round is pending for inline embedding below the defer threshold
+	//   When startup checks existing labels before embedding the pending round
+	//   Then only metadata for labels the pending work can emit and applicable models is fetched
+	//   And no unrelated row or vector payload is read or JSON-parsed
+	it("test_inline_label_guard_skips_unrelated_rows", async () => {
+		const { sessionDir, recovered } = await seedStaleSession(
+			"sessions-inline-label-guard",
+			"u1",
+			"unrelated rows answer",
+		);
+		for (const row of [
+			{ filePath: "unrelated.json:round", model: "text-embedding-3-small" },
+			{ filePath: "unrelated.json:prompt", model: "text-embedding-2" },
+			{ filePath: `${recovered}:prompt`, model: "text-embedding-2" },
+		]) {
+			appendIndexRowToSqlite(roundsDir, { ...row, vector: [1, 2] }, { hostname: HOST_ID });
+		}
+		const artifact = ownSqliteArtifactPath(roundsDir, { hostname: HOST_ID });
+		const db = new DatabaseSync(artifact);
+		try {
+			db.prepare("UPDATE index_rows SET vector = ?").run("not-json");
+		} finally {
+			db.close();
+		}
+		const parseSpy = vi.spyOn(JSON, "parse");
+		const probe = newProbe();
+		try {
+			await runStartup(probe, sessionDir);
+			expect(probe.ownShardReads).toBe(1);
+			expect(probe.ownShardMetadata).toEqual([]);
+			expect(probe.appendedLabels.sort()).toEqual([`${recovered}:prompt`, `${recovered}:response`].sort());
+			expect(parseSpy.mock.calls.some(([value]) => value === "not-json")).toBe(false);
+			expect(probe.statuses.some((message) => message.includes("backfill failed"))).toBe(false);
+		} finally {
+			parseSpy.mockRestore();
+		}
 	});
 
 	it("label guard appends only the missing label's row (R3.F1)", async () => {

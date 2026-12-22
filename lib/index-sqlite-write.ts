@@ -8,7 +8,7 @@ import {
 	isOwnArtifactHealthy,
 	type RecoveryLockAcquire,
 } from "./index-sqlite-recovery.ts";
-import type { IndexEntry } from "./index-storage.ts";
+import type { IndexEntry, IndexEntryMetadata } from "./index-storage.ts";
 
 /**
  * SQLite write path for the per-host embedding-index artifact (issue #158,
@@ -395,6 +395,48 @@ export function readIndexSqliteRows(artifactPath: string): IndexEntry[] {
 	} catch (err) {
 		// A corrupt artifact must not crash readers that treat it as empty;
 		// the recovery path (unit-008) decides what a missing table means.
+		if (/no such table/.test(err instanceof Error ? err.message : String(err))) return [];
+		throw err;
+	} finally {
+		db.close();
+	}
+}
+
+/**
+ * Read only the own-artifact metadata that the inline pending-embedding label
+ * guard can consume. The file-path candidates are the exact labels embedRound
+ * can check for the pending files; label and model predicates exclude legacy
+ * row kinds and stale models in SQLite. No vector column is selected or parsed.
+ * Model-less rows (`''`, and legacy NULL values) remain current-model rows.
+ */
+export function readIndexSqliteLabelMetadata(
+	artifactPath: string,
+	pendingFiles: readonly string[],
+	embeddingModel: string,
+): IndexEntryMetadata[] {
+	if (pendingFiles.length === 0 || !fs.existsSync(artifactPath)) return [];
+	const filePaths = pendingFiles.flatMap((fileName) => [
+		`${fileName}:prompt`,
+		`${fileName}:response`,
+		`${fileName}:summary`,
+	]);
+	const placeholders = filePaths.map(() => "?").join(", ");
+	const db = new DatabaseSync(artifactPath, { allowExtension: true, readOnly: true });
+	try {
+		const rows = db
+			.prepare(
+				`SELECT file_path, model FROM index_rows
+				 WHERE file_path IN (${placeholders})
+				   AND label IN ('prompt', 'response', 'summary')
+				   AND (model = '' OR model IS NULL OR model = ?)`,
+			)
+			.all(...filePaths, embeddingModel) as Array<{ file_path: unknown; model: unknown }>;
+		return rows.map((row) => {
+			const entry: IndexEntryMetadata = { filePath: String(row.file_path) };
+			if (typeof row.model === "string" && row.model !== "") entry.model = row.model;
+			return entry;
+		});
+	} catch (err) {
 		if (/no such table/.test(err instanceof Error ? err.message : String(err))) return [];
 		throw err;
 	} finally {

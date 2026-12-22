@@ -1,7 +1,6 @@
 import type * as fs from "node:fs";
 import * as path from "node:path";
 import { FORCING_INDEX_SUFFIXES, forcingReproducibleSuffixes } from "./embed-round.ts";
-import type { VectorIndexEntry } from "./index-io.ts";
 import { loadIndexSqliteMergedMetadata } from "./index-sqlite-query.ts";
 import { recoverOwnIndexSqlite } from "./index-sqlite-recovery.ts";
 import type { IndexEntryMetadata } from "./index-storage.ts";
@@ -44,9 +43,12 @@ export interface StartupBackfillDeps {
 	recoveryIndexDeps: IndexRecoveredRoundsDeps;
 	/** Live agent_end append surface — recovery rows land in the host's own shard. */
 	appendToIndex: (filePath: string, vector: number[], model: string, embeddingInputHash?: string) => void;
-	/** Own-shard loader (R2.F2): invoked only when the inline embed pass runs,
-	 * so nothing-pending and defer startups never read the own shard. */
-	loadOwnShardEntries: () => VectorIndexEntry[];
+	/** Own-shard metadata loader (R2.F2): invoked only when the inline embed pass runs,
+	 * with the pending files and current model so the SQLite lookup is scoped. */
+	loadOwnShardEntries: (
+		pendingFiles: readonly string[],
+		embeddingModel: string,
+	) => IndexEntryMetadata[];
 	ui: { setStatus(source: string, message: string): void };
 	getSessionFile: () => string | undefined;
 	getApiKey: () => Promise<string | null>;
@@ -67,10 +69,10 @@ export interface StartupInlineEmbedDeps {
 	/** The scanned pending file list (embedPlan.pendingFiles). */
 	pendingFiles: string[];
 	roundsDir: string;
-	/** The host's own-shard full rows, backing the per-run label guard snapshot.
+	/** Metadata-only own-shard rows backing the per-run label guard snapshot.
 	 * R2.F2: injected and called only after the API-key gate passes for inline
 	 * pending embedding, so non-embedding startups never read the own shard. */
-	loadOwnShardEntries: () => VectorIndexEntry[];
+	loadOwnShardEntries: () => IndexEntryMetadata[];
 	fs: Pick<typeof fs, "readFileSync" | "writeFileSync" | "renameSync">;
 	/** Live agent_end append surface — inline rows land in the host's own shard. */
 	appendToIndex: (filePath: string, vector: number[], model: string, embeddingInputHash?: string) => void;
@@ -93,10 +95,9 @@ export async function runStartupInlineEmbed(
 	try {
 		const embedKey = await deps.getApiKey();
 		if (!embedKey) return null;
-		// R2.F2 (PR !160 review): this full-row own-shard read is only the inline
-		// pending-embedding label guard, never the metadata-only merged pending
-		// scan or a nothing-pending/defer startup. The loader is injected so tests
-		// can count reads.
+		// R2.F2 (PR !160 review): this metadata-only own-shard read is only the
+		// inline pending-embedding label guard, never the merged pending scan or
+		// a nothing-pending/defer startup. Tests can count reads through the loader.
 		const ownShardEntries = deps.loadOwnShardEntries();
 		// Label guard backed by a single index load: the index is read
 		// once before embedding, kept as an in-memory Set, and updated on
@@ -198,7 +199,7 @@ export async function runStartupBackfill(deps: StartupBackfillDeps): Promise<Sta
 	// R1.F2 (PR !160 review): the merged pending scan loads metadata at most
 	// once per startup. Fresh entries are reused for the final status line
 	// unless the inline embed pass appended rows; otherwise the caller uses the
-	// COUNT(DISTINCT round) aggregate. The separate inline own-shard full-row
+	// COUNT(DISTINCT round) aggregate. The separate inline own-shard metadata-only
 	// label guard runs only for inline pending embedding; offline full-row
 	// script consumers are unchanged.
 	if (!isBackfillStartReason(deps.reason)) {
@@ -330,7 +331,8 @@ export async function runStartupBackfill(deps: StartupBackfillDeps): Promise<Sta
 					roundsDir,
 					// R2.F2 (PR !160 review): the own shard is read lazily — only when
 					// the inline pass runs (nothing-pending and defer startups skip it).
-					loadOwnShardEntries: deps.loadOwnShardEntries,
+					loadOwnShardEntries: () =>
+						deps.loadOwnShardEntries(embedPlan.pendingFiles, config.embeddingModel),
 					fs,
 					appendToIndex: deps.appendToIndex,
 					embeddingModel: config.embeddingModel,
