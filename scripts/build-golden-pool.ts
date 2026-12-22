@@ -2,7 +2,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
-import { type Bm25Index, buildBm25Index, roundTextForBm25 } from "../lib/bm25-index.ts";
+import { roundTextForBm25, tokenizeBm25 } from "../lib/bm25-index.ts";
+import { type Bm25Store, openBm25Store, rebuildBm25StoreFromRounds } from "../lib/bm25-store.ts";
 import { gatherSessionFiles, parseArgValue, readCorpusRounds } from "../lib/eval-corpus.ts";
 import {
 	collectReplayableGoldenUniverse,
@@ -241,24 +242,36 @@ export async function runBuildGoldenPool(options: RunBuildGoldenPoolOptions = {}
 	const index = loadIndexSqliteMerged(roundsDir, { hostname: hostId, warn: (message) => err.error(message) });
 	out.log(`Corpus shards read: ${describeShardSet(shardNames(shards))}`);
 	// Issue #165 SC-6: the lexical candidate channel ranks with production BM25.
-	// Issue #159 unit-005: the JSON artifact surface is retired — the index is
-	// rebuilt deterministically in memory from the round files (round files are
-	// truth, D-010). Nothing is ever written here.
-	let bm25Index: Bm25Index | null = null;
+	// Issue #177 F4: the channel routes through the SQLite store — an isolated
+	// temp store rebuilt from the round files (round files are truth, D-010),
+	// never the corpus artifact and never an in-memory index build; scoring is
+	// pushed down to SQL, so the builder holds no corpus-sized BM25 structure.
+	// Nothing is ever written to the corpus. A build failure degrades to
+	// lexical-unavailable (poolCandidates' naive-overlap fallback), never to a
+	// crash. The temp directory is disposable once the store is built (the open
+	// handle keeps serving the unlinked file, as in eval-retrieval).
+	let bm25Store: Bm25Store | null = null;
+	let poolStoreDir: string | null = null;
 	try {
-		const built = buildBm25Index(
-			[...rounds.entries()]
-				.filter(([fileName]) => !fileName.startsWith("index"))
-				.map(([fileName, round]) => ({ fileName, text: roundTextForBm25(round) })),
-		);
-		bm25Index = built.documentCount > 0 ? built : null;
+		poolStoreDir = fsImpl.mkdtempSync(path.join(os.tmpdir(), "semblr-golden-pool-bm25-"));
+		const store = openBm25Store(poolStoreDir, { configuredHostId: hostId, fsImpl });
+		rebuildBm25StoreFromRounds(store, roundsDir, { fsImpl });
+		bm25Store = store.documentCount > 0 ? store : null;
 	} catch {
-		bm25Index = null;
+		bm25Store = null;
+	} finally {
+		if (poolStoreDir !== null) {
+			try {
+				fsImpl.rmSync(poolStoreDir, { recursive: true, force: true });
+			} catch {
+				// Best-effort cleanup: the temp directory is disposable.
+			}
+		}
 	}
 	const weakEntries = readWeakEntries(resolvedBaselineFile, fsImpl);
 	// Issue #165 SC-7: rare-anchor detection needs the strictly earlier-round
 	// texts and the corpus term frequencies — both derivable from the round
-	// files and the BM25 artifact already loaded above.
+	// files (the term sets from the frozen BM25 tokenizer, below).
 	// R1.F3: the anchor search set is per candidate query — rounds with
 	// userTimestamp strictly earlier than the candidate only (matching the
 	// eval's filterCandidatesAsOf contract). A-1 baseline-query policy
@@ -286,12 +299,16 @@ export async function runBuildGoldenPool(options: RunBuildGoldenPoolOptions = {}
 		earlierTextsByQuery.set(file, earlier);
 	}
 	// R2.F1: the rarity cap is measured at phrase level — collect the per-doc
-	// normalized term sets (one set per BM25 document) the anchor check counts
+	// normalized term sets (one set per indexed document) the anchor check counts
 	// whole-phrase document frequency over, not a per-term frequency map.
+	// Issue #177 F4: derived from the round files with the frozen BM25
+	// tokenizer — the same term sets the store holds, without materialising the
+	// index itself. Gated on the store build exactly like the pre-F4 index gate.
 	const corpusDocTerms = new Map<string, ReadonlySet<string>>();
-	if (bm25Index) {
-		for (const [fileName, document] of Object.entries(bm25Index.documents)) {
-			corpusDocTerms.set(fileName, new Set(Object.keys(document.termFrequencies)));
+	if (bm25Store) {
+		for (const [fileName, round] of rounds) {
+			if (fileName.startsWith("index")) continue;
+			corpusDocTerms.set(fileName, new Set(tokenizeBm25(roundTextForBm25(round))));
 		}
 	}
 	const queryInfo = collectQueryInfo(resolvedSessionsDir, fsImpl);
@@ -345,7 +362,7 @@ export async function runBuildGoldenPool(options: RunBuildGoldenPoolOptions = {}
 				mode: declaredTaxonomy.get(query.query)?.mode ?? query.mode,
 				tool_query: declaredTaxonomy.get(query.query)?.tool_query ?? query.tool_query,
 				stratum: declaredTaxonomy.get(query.query)?.stratum ?? (query as GoldenQueryCandidate).stratum,
-				candidates: poolCandidates(query, { index, rounds, bm25: bm25Index, seed: seed + indexOffset }).map(
+				candidates: poolCandidates(query, { index, rounds, bm25: bm25Store, seed: seed + indexOffset }).map(
 					(file) => ({
 						file,
 						excerpt: buildCandidateExcerpt(rounds.get(file) ?? {}),
