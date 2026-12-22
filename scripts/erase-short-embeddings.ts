@@ -1,14 +1,15 @@
 /**
- * erase-short-embeddings.ts — Remove embeddings for short-prompt rounds from index.csv
+ * erase-short-embeddings.ts — Remove embeddings for short-prompt rounds from the own SQLite index
  *
  * Short prompts (< RELEVANCE_LIST_MIN_WORDS words, default 20) produce noisy embeddings
  * that waste API credits, pollute the vector index, and cause false-positive search matches.
  *
  * This script:
- *   1. Reads all :prompt rows from index.csv
- *   2. For each, loads the round JSON and checks userPrompt word count
- *   3. If word count < 20, deletes BOTH :prompt and :response rows from index.csv
- *   4. Deletes promptEmbedding field from the round JSON file
+ *   1. Ensures the own `index.<hostId>.sqlite` artifact, adopting a legacy CSV on first write
+ *   2. Reads all :prompt rows from that artifact
+ *   3. For each, loads the round JSON and checks userPrompt word count
+ *   4. If word count < 20, deletes BOTH :prompt and :response rows from the own SQLite artifact
+ *   5. Deletes promptEmbedding from round JSON files not referenced by a foreign artifact
  *
  * Usage:
  *   npx tsx scripts/erase-short-embeddings.ts          # perform removal

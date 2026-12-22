@@ -1,5 +1,5 @@
 /**
- * digest-all.ts — Bulk-embed all pi session JSONL files into the semblr index.
+ * digest-all.ts — Bulk-embed all pi session JSONL files into the semblr SQLite index.
  *
  * Iterates every session in ~/.pi/agent/sessions/, skips already-indexed rounds,
  * and embeds through the configured Semblr provider/model.
@@ -7,8 +7,9 @@
  * Usage:
  *   npx tsx scripts/digest-all.ts
  *
- * Re-runnable: appends new rows and rewrites rows whose explicit model differs
- * from the current configured embedding model.
+ * Re-runnable: reads the merged SQLite artifact set and rewrites stale rows in the
+ * host's own artifact when the explicit model differs from the current configured
+ * embedding model.
  */
 
 import * as fs from "node:fs";
@@ -69,8 +70,9 @@ function defaultSessionsDir(agentDir: string): string {
 	return path.resolve(agentDir, "sessions");
 }
 
-// Keep bulk digest single-worker: stale-hash migrations rewrite index.csv and delete
-// duplicate files, so concurrent duplicate-content rounds can race and leave stale refs.
+// Keep bulk digest single-worker: stale-hash migrations rewrite the own SQLite
+// artifact and delete duplicate files, so concurrent duplicate-content rounds can
+// race and leave stale refs.
 const CONCURRENCY = 1;
 
 // ─────────────────────────────────────────────
@@ -259,10 +261,9 @@ export async function runDigestAll(options: DigestAllOptions = {}): Promise<numb
 	const sessionsDir = options.sessionsDir ?? defaultSessionsDir(config.agentDir);
 	const roundsDir = options.roundsDir ?? config.roundsDir;
 	const shardRoot = path.resolve(roundsDir);
-	// Issue #149: the vector index is a set of per-host shards
-	// (`index.<hostname>`), not one shared `index.csv`. The shard root is the
-	// resolved rounds dir. The sweep reads the merged view of every shard but
-	// writes only its own shard.
+	// Issue #149: the vector index is a set of per-host SQLite artifacts
+	// (`index.<hostId>.sqlite`). The artifact root is the resolved rounds dir. The
+	// sweep reads the merged view of every artifact but writes only its own artifact.
 	// Issue #149 (OI-6): the own shard is named after the resolved host id.
 	const hostId = options.hostname ?? config.hostId;
 	// Issue #152: the keyword artifacts are the host's own
@@ -315,7 +316,7 @@ export async function runDigestAll(options: DigestAllOptions = {}): Promise<numb
 	// When the host already has its artifact, this is a no-op.
 	const { ownPath: ownArtifact } = ensureOwnIndexArtifact(shardRoot, { configuredHostId: hostId, fsImpl: f });
 
-	// Issue #139/#149: parse the index exactly once per run and derive every
+	// Issue #139/#149: load the merged SQLite artifact set once per run and derive every
 	// index-level structure from that single pass — the dedup set, the
 	// model-mismatch set, and the F2 sweep-heal response-vector map. processRound
 	// used to re-read and re-parse the index twice per round (O(n²)); the
@@ -485,7 +486,7 @@ export async function runDigestAll(options: DigestAllOptions = {}): Promise<numb
 	// flushed exactly once after the batch (mirroring indexRecoveredRounds'
 	// flushBm25 seam, lib/session-backfill.ts). The tool-index and vector-index
 	// sets are seeded once and updated in memory as rows are appended/replaced,
-	// so processRound never re-parses index.csv or the tool index per round.
+	// so processRound never re-parses the SQLite artifacts or the tool index per round.
 	let bm25Index = loadBm25Index(bm25IndexPath, f);
 	// Issue #152 F2: seed-from-legacy — when the host has no own BM25 artifact
 	// yet but a legacy `index.bm25.json` exists, load the legacy content into
@@ -686,7 +687,7 @@ export async function runDigestAll(options: DigestAllOptions = {}): Promise<numb
 		// Skip embedding if already indexed under the correct hash and current model.
 		// Issue #139: indexedRounds/modelMismatched are kept current in memory (seeded
 		// from the one index load, updated on migration above and on row writes below),
-		// so this no longer re-parses index.csv per round.
+		// so this no longer re-parses the SQLite artifacts per round.
 		const needsModelReindex = modelMismatched.has(roundFile);
 		if (indexedRounds.has(roundFile) && !needsModelReindex) {
 			completed++;
@@ -853,8 +854,7 @@ export async function runDigestAll(options: DigestAllOptions = {}): Promise<numb
 	// one wholesale rewrite of the own SQLite artifact per run, mirroring the
 	// writeBm25Index seam. The rewrite re-reads under its write transaction and
 	// preserves rows the baseline does not hold, so an append that landed while
-	// the sweep worked is never dropped (the DB form of the CSV flush's
-	// concurrent-append semantics; SQLite's journal replaces the lockfile).
+	// the sweep worked is never dropped; SQLite's journal replaces the lockfile.
 	// A crash before this point self-heals: round files are durable and the
 	// next run re-derives the rows. Skipped when the batch mutated nothing
 	// (no-op run) so the on-disk bytes are left untouched. A foreign artifact
