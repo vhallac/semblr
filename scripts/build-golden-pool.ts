@@ -148,7 +148,13 @@ export function renderWorksheet(
 	const selectedSection = selectedStrata
 		? `\n\nSelected strata summary:\n\n${renderSelectedStratumSummary(selectedStrata)}`
 		: "";
-	return `# Golden worksheet\n\nSource pool: ${pool.source_pool}\nCorpus: ${pool.corpus}\n\nStratum summary:\n\n${renderStratumSummary(strata)}${selectedSection}\n\n${sections.join("\n\n")}${sections.length ? "\n" : ""}`;
+	// R2.F6: the lexical channel's status is stated explicitly so a degraded
+	// (naive-overlap) build is visible to the worksheet reader.
+	const bm25StatusLine =
+		pool.bm25_status === "degraded-naive-overlap"
+			? "BM25 lexical channel: DEGRADED — store build failed; candidates ranked with naive token-overlap fallback (intended degraded behavior, issue #177 R2.F6)\n\n"
+			: "BM25 lexical channel: bm25\n\n";
+	return `# Golden worksheet\n\nSource pool: ${pool.source_pool}\nCorpus: ${pool.corpus}\n${bm25StatusLine}\nStratum summary:\n\n${renderStratumSummary(strata)}${selectedSection}\n\n${sections.join("\n\n")}${sections.length ? "\n" : ""}`;
 }
 
 export interface GoldenPoolCandidate {
@@ -176,6 +182,8 @@ export interface GoldenPoolFile {
 	strata?: StratumReport[];
 	/** R1.F5: per-stratum target bands against the selected (delivered) counts. */
 	selected_strata?: StratumSelectionReport[];
+	/** R2.F6: lexical-channel status — "degraded-naive-overlap" when the BM25 store build failed. */
+	bm25_status?: "active" | "degraded-naive-overlap";
 	queries: GoldenPoolQuery[];
 }
 
@@ -248,8 +256,14 @@ export async function runBuildGoldenPool(options: RunBuildGoldenPoolOptions = {}
 	// pushed down to SQL, so the builder holds no corpus-sized BM25 structure.
 	// Nothing is ever written to the corpus. A build failure degrades to
 	// lexical-unavailable (poolCandidates' naive-overlap fallback), never to a
-	// crash. The temp directory is disposable once the store is built (the open
-	// handle keeps serving the unlinked file, as in eval-retrieval).
+	// crash. That scoped naive fallback is the intended degraded behavior, not
+	// an anomaly: it is announced (a warning on stderr) and recorded as an
+	// explicit degraded status (`bm25_status: "degraded-naive-overlap"`) in the
+	// pool file and the rendered worksheet (issue #177 R2.F6), so a silently
+	// degraded pool is never mistaken for a fully-scored one. The temp
+	// directory is disposable once the store is built (the open handle keeps
+	// serving the unlinked file, as in eval-retrieval).
+	let bm25Status: "active" | "degraded-naive-overlap" = "active";
 	let bm25Store: Bm25Store | null = null;
 	let poolStoreDir: string | null = null;
 	try {
@@ -257,8 +271,14 @@ export async function runBuildGoldenPool(options: RunBuildGoldenPoolOptions = {}
 		const store = openBm25Store(poolStoreDir, { configuredHostId: hostId, fsImpl });
 		rebuildBm25StoreFromRounds(store, roundsDir, { fsImpl });
 		bm25Store = store.documentCount > 0 ? store : null;
-	} catch {
+	} catch (error) {
 		bm25Store = null;
+		bm25Status = "degraded-naive-overlap";
+		err.error(
+			`Warning: BM25 store build failed (${error instanceof Error ? error.message : String(error)}); ` +
+				"lexical candidates degrade to naive token-overlap scoring " +
+				"(intended degraded behavior, issue #177 R2.F6).",
+		);
 	} finally {
 		if (poolStoreDir !== null) {
 			try {
@@ -350,6 +370,8 @@ export async function runBuildGoldenPool(options: RunBuildGoldenPoolOptions = {}
 		version: 1,
 		corpus: path.basename(resolvedCorpusDir),
 		source_pool: resolvedOutFile,
+		/** R2.F6: explicit lexical-channel status — degraded when the store build failed. */
+		bm25_status: bm25Status,
 		strata,
 		selected_strata: selectedStrata,
 		queries: chosen.map((candidate, indexOffset) => {
