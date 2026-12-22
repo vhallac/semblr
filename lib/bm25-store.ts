@@ -479,15 +479,26 @@ export function importLegacyBm25Json(
  * Rebuild the store from the round files (extension 5.a; BM25 is derivable,
  * unlike the embedding index): every document is replaced by the current
  * round-file contents in ONE transaction (D-010: the DB is a derived cache,
- * never the source of truth). Unreadable round files are skipped, matching
- * the legacy standalone rebuild path; artifact-shaped files (`index*`) and
- * non-JSON files are excluded exactly like the legacy scan. Returns the
- * number of documents rebuilt.
+ * never the source of truth). Unreadable round files are skipped and, when
+ * the caller passes `onUnreadableRound`, reported through it (PR-177 F7:
+ * the standalone rebuild script restores its pre-#159 per-round stderr
+ * warnings); artifact-shaped files (`index*`) and non-JSON files are
+ * excluded exactly like the legacy scan. Returns the number of documents
+ * rebuilt.
  */
 export function rebuildBm25StoreFromRounds(
 	store: Bm25Store,
 	roundsDir: string,
-	opts: { fsImpl?: Bm25MigrationFs } = {},
+	opts: {
+		fsImpl?: Bm25MigrationFs;
+		/**
+		 * PR-177 F7: called once per round file that could not be read or
+		 * parsed during the rebuild (fileName + reason). The standalone
+		 * rebuild script wires it to stderr; callers that pass nothing keep
+		 * the silent skip.
+		 */
+		onUnreadableRound?: (fileName: string, reason: string) => void;
+	} = {},
 ): number {
 	const fsImpl = opts.fsImpl ?? fs;
 	if (!fsImpl.existsSync(roundsDir)) {
@@ -502,8 +513,11 @@ export function rebuildBm25StoreFromRounds(
 		try {
 			const round = JSON.parse(fsImpl.readFileSync(path.join(roundsDir, fileName), "utf-8")) as RoundData;
 			docs.push({ fileName, text: roundTextForBm25(round) });
-		} catch {
-			// Ignore unreadable round files, matching the legacy rebuild path.
+		} catch (error) {
+			// The unreadable round is skipped — the rebuild proceeds with the
+			// remaining rounds — and reported when the caller passes a warning
+			// seam (PR-177 F7).
+			opts.onUnreadableRound?.(fileName, error instanceof Error ? error.message : String(error));
 		}
 	}
 	store.rebuild(docs);

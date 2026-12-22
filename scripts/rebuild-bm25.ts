@@ -41,7 +41,13 @@ export async function runRebuildBm25(options: RebuildBm25Options = {}): Promise<
 	}
 
 	const store = openBm25Store(roundsDir, { configuredHostId: hostId, fsImpl: f });
-	const rebuilt = rebuildBm25StoreFromRounds(store, roundsDir, { fsImpl: f });
+	// PR-177 F7: restore the pre-#159 standalone-rebuild behavior — every
+	// unreadable round is reported on stderr in the legacy message format,
+	// while the rebuild still proceeds with the remaining rounds.
+	const rebuilt = rebuildBm25StoreFromRounds(store, roundsDir, {
+		fsImpl: f,
+		onUnreadableRound: (fileName, reason) => err.error(`Skipping unreadable round ${fileName}: ${reason}`),
+	});
 	out.log(`Rebuilt BM25 index: ${rebuilt} rounds at ${ownBm25SqlitePath(roundsDir, { configuredHostId: hostId })}`);
 	return 0;
 }

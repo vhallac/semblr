@@ -86,4 +86,45 @@ describe("rebuild-bm25 script", () => {
 
 		expect(stderr).toEqual([`Rounds directory does not exist: ${roundsDir}`]);
 	});
+
+	it("warns on each unreadable round and rebuilds the rest (PR-177 F7)", async () => {
+		const roundsDir = tmpDir();
+		fs.writeFileSync(
+			path.join(roundsDir, "good-a.json"),
+			JSON.stringify({
+				userPrompt: "first readable round",
+				responseSequence: "rebuilt from the round files",
+				turnIndex: 0,
+			}),
+		);
+		fs.writeFileSync(
+			path.join(roundsDir, "good-b.json"),
+			JSON.stringify({
+				userPrompt: "second readable round",
+				responseSequence: "also rebuilt",
+				turnIndex: 1,
+			}),
+		);
+		fs.writeFileSync(path.join(roundsDir, "broken.json"), "{ not json");
+		const stderr: string[] = [];
+
+		await expect(
+			runRebuildBm25({
+				roundsDir,
+				hostname: "host-a",
+				stderr: { error: (line: string) => stderr.push(line) },
+			}),
+		).resolves.toBe(0);
+
+		// One warning naming the unreadable round, in the legacy message format.
+		expect(stderr).toHaveLength(1);
+		expect(stderr[0]).toMatch(/^Skipping unreadable round broken\.json: .+/);
+
+		// The remaining rounds are still rebuilt.
+		const store = openBm25Store(roundsDir, { hostname: "host-a" });
+		expect(store.documentCount).toBe(2);
+		expect(store.document("good-a.json")).toBeDefined();
+		expect(store.document("good-b.json")).toBeDefined();
+		expect(store.document("broken.json")).toBeUndefined();
+	});
 });
