@@ -8,7 +8,6 @@ import {
 	type Bm25Store,
 	loadOrRebuildBm25StoreForRead,
 	openBm25Store,
-	openBm25StoreWithImport,
 	ownBm25SqliteFilename,
 	ownBm25SqlitePath,
 	rebuildBm25StoreFromRounds,
