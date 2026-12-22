@@ -124,17 +124,27 @@ describe("discoverIndexArtifacts", () => {
 		expect(names).toEqual(["index.cowork.sqlite"]);
 	});
 
-	it("classifies a leftover BM25 JSON artifact as an inert legacy artifact (issue #159 unit-005)", () => {
-		// The JSON artifact name is no longer special-cased in discovery: the
-		// runtime JSON surface is retired, and a leftover legacy file is
-		// discovered as a legacy artifact — no read surface consumes legacy
-		// artifacts (merged reads, snapshots, and eval all filter them out).
+	it("excludes BM25 keyword artifacts from shard discovery (PR #177 F8, decisions 024/026)", () => {
+		// The BM25 keyword-store artifacts — the retired legacy and per-host
+		// JSON forms (issue #159 unit-005) and the per-host SQLite form
+		// (decision 034) — are excluded from discovery by naming pattern
+		// (decision 026: pattern-based, not a one-off name; decision 024:
+		// never classified as legacy CSV shards, in any format). Leftover
+		// JSON files stay on disk (D-034 D-b); discovery must not list them
+		// as shards — the exclusion covers every host-id and format variant,
+		// not just the literal legacy name.
 		touch("index.cowork.sqlite");
+		touch("index.other.sqlite");
+		touch("index.csv");
+		touch("index.bm25.json");
 		touch("index.bm25.cowork.json");
+		touch("index.bm25.some-other-host.json");
+		touch("index.bm25.cowork.sqlite");
 		const pairs = discoverIndexArtifacts(tempDir).map((artifact) => [artifact.name, artifact.ownership]);
 		expect(pairs).toEqual([
-			["index.bm25.cowork.json", "legacy"],
 			["index.cowork.sqlite", "foreign"],
+			["index.csv", "legacy"],
+			["index.other.sqlite", "foreign"],
 		]);
 	});
 });

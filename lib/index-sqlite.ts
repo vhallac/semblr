@@ -199,10 +199,14 @@ function isLegacyShardFilename(filename: string): boolean {
 	if (isSqliteArtifactFilename(filename)) return false;
 	if (filename.endsWith(WAL_SUFFIX) || filename.endsWith(SHM_SUFFIX) || filename.endsWith(JOURNAL_SUFFIX))
 		return false;
-	// Sibling artifacts of the index (decision 024 exclusions): the BM25 JSON
-	// artifact name is no longer special-cased here — the runtime JSON surface
-	// was retired (issue #159 unit-005), and a leftover legacy JSON file is
-	// discovered as an inert legacy artifact that no read surface consumes.
+	// Sibling artifacts of the index (decision 024 exclusions, pattern-based
+	// per decision 026): the BM25 keyword-store artifacts — the retired legacy
+	// and per-host JSON forms (issue #159 unit-005) and the per-host SQLite
+	// form (decision 034) — are never vector-index shards, in any format.
+	// Leftover JSON files stay on disk (D-034 D-b) but are no longer
+	// discovered as legacy CSV shards (PR #177 F8).
+	if (/^index\.bm25(?:\..+)?\.json$/.test(filename)) return false;
+	if (/^index\.bm25(?:\..+)?\.sqlite$/.test(filename)) return false;
 	if (/^index-tools(?:\..+)?\.fulltext\.csv$/.test(filename)) return false;
 	if (filename === "index.backlog.json") return false;
 	if (BACKUP_PATTERN.test(filename) || LOCK_PATTERN.test(filename) || TMP_PATTERN.test(filename)) return false;
