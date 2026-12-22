@@ -97,19 +97,27 @@ the shard model (023/024/025 as amended); the artifact format is new:
     materialize the full row set measure a merged store load of ~850 MB heap
     / ~1.05 GB RSS (~2.7 s); the BM25 lexical index — not the vector store —
     dominates the process footprint (~3–4 GB resident); the vector store
-    alone stays near ~1 GB heap. Full-row materialization remains only on
-    these offline script surfaces by design.
+    alone stays near ~1 GB heap. Full-row merged-store materialization remains
+    on these offline script surfaces by design; the startup pending scan uses
+    the metadata-only read described below.
   - **Production aggregate regime:** every production aggregate surface —
     distinct models (`distinctIndexModelsSqlite`), the LIMIT 1 emptiness
     probe (`indexStoreHasRowsSqlite`), the round count
     (`countIndexedRoundsSqlite`), and scoped `search_interactions` probes —
     stays under ~2.5 MB heap and <80 ms. Call-site surfaces in
-    `src/semblr.ts`: the startup status path (COUNT (DISTINCT round)
-    aggregate for the status line and session-start status) and the
+    `src/semblr.ts`: the startup status path (metadata-only pending-scan
+    entries reused when fresh, otherwise COUNT (DISTINCT round) aggregate for
+    the status line and session-start status) and the
     retrieval paths — prompt-time model/emptiness assembly, and the
     `search_interactions` handler's scoped probes over the push-down
-    `queryIndexSqliteRounds` surface. Production paths never materialize the
-    merged store.
+    `queryIndexSqliteRounds` surface. The startup pending scan selects only
+    `file_path` and `model` across the sorted read-only artifact set, without
+    reading or parsing vector payloads; fresh metadata is reused for status
+    counts. Production paths do not materialize the merged store. Full-row
+    reads are not exclusively offline: the inline own-shard label guard reads
+    full rows only from the host's own artifact, and only when inline pending
+    embedding actually runs; offline script consumers may also materialize
+    full merged rows.
 - One writer per artifact plus concurrent readers, serialized by SQLite;
   the short-lock merge model (D-005) survives as API-boundary semantics,
   not as a lockfile.

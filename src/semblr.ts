@@ -1384,13 +1384,12 @@ export default function (pi: ExtensionAPI) {
 			embed: (text, apiKey) => embedText(text, apiKey, embeddingClientDeps(ctx)),
 			previousSessionFile: event.previousSessionFile,
 		});
-		// R1.F2 (PR !160 review): reuse the pending scan's metadata load
-		// when it is still fresh; otherwise one merged read here (issue #149:
-		// the startup status counts rounds across the merged artifact view; an
-		// empty artifact set (fresh machine) reports zero without error).
-		// PR-174 F2: the status counts via the aggregate surface; the pending
-		// scan's metadata is reused when fresh, otherwise a COUNT(DISTINCT round)
-		// query replaces the metadata load.
+		// R1.F2 / PR-174 F2: reuse the pending scan's metadata-only merged load
+		// when fresh; otherwise use COUNT(DISTINCT round) here (issue #149:
+		// startup status counts rounds across the merged artifact view; an empty
+		// artifact set reports zero without error). The scan reads no vector payloads.
+		// The separate inline own-shard full-row label guard runs only for inline
+		// pending embedding; offline full-row script consumers are unchanged.
 		const totalRounds =
 			outcome.indexEntries !== null
 				? countUniqueIndexedRounds(outcome.indexEntries)

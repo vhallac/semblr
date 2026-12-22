@@ -67,9 +67,9 @@ export interface StartupInlineEmbedDeps {
 	/** The scanned pending file list (embedPlan.pendingFiles). */
 	pendingFiles: string[];
 	roundsDir: string;
-	/** The host's own-shard rows, backing the per-run label guard snapshot.
-	 * R2.F2: injected and called only after the API-key gate passes, so a
-	 * non-embedding startup never reads the own shard. */
+	/** The host's own-shard full rows, backing the per-run label guard snapshot.
+	 * R2.F2: injected and called only after the API-key gate passes for inline
+	 * pending embedding, so non-embedding startups never read the own shard. */
 	loadOwnShardEntries: () => VectorIndexEntry[];
 	fs: Pick<typeof fs, "readFileSync" | "writeFileSync" | "renameSync">;
 	/** Live agent_end append surface — inline rows land in the host's own shard. */
@@ -93,9 +93,10 @@ export async function runStartupInlineEmbed(
 	try {
 		const embedKey = await deps.getApiKey();
 		if (!embedKey) return null;
-		// R2.F2 (PR !160 review): the own shard is read only here — when the
-		// inline pass actually runs — never on nothing-pending or defer
-		// startups. The loader is injected so tests can count reads.
+		// R2.F2 (PR !160 review): this full-row own-shard read is only the inline
+		// pending-embedding label guard, never the metadata-only merged pending
+		// scan or a nothing-pending/defer startup. The loader is injected so tests
+		// can count reads.
 		const ownShardEntries = deps.loadOwnShardEntries();
 		// Label guard backed by a single index load: the index is read
 		// once before embedding, kept as an in-memory Set, and updated on
@@ -194,10 +195,12 @@ export async function runStartupBackfill(deps: StartupBackfillDeps): Promise<Sta
 	// dir scan, since a source live at startup may be closed by the time
 	// /reload restarts the extension. Sessions outside the current cwd's dir
 	// are not ours.
-	// R1.F2 (PR !160 review): the merged index is loaded at most once per
-	// startup. The pending scan's load is reused for the final status line
-	// unless the inline embed pass appended rows (then it is stale and the
-	// status re-reads); startups without a pending scan still read once.
+	// R1.F2 (PR !160 review): the merged pending scan loads metadata at most
+	// once per startup. Fresh entries are reused for the final status line
+	// unless the inline embed pass appended rows; otherwise the caller uses the
+	// COUNT(DISTINCT round) aggregate. The separate inline own-shard full-row
+	// label guard runs only for inline pending embedding; offline full-row
+	// script consumers are unchanged.
 	if (!isBackfillStartReason(deps.reason)) {
 		return { indexEntries: null };
 	}
@@ -276,6 +279,8 @@ export async function runStartupBackfill(deps: StartupBackfillDeps): Promise<Sta
 			// model must not be re-embedded locally on every startup.
 			// Issue #158 (unit-009): the pending predicate is built over the merged
 			// SQLite artifact view — the own artifact plus every foreign artifact.
+			// The read selects only file_path/model; vector payloads are neither
+			// selected nor parsed.
 			const indexEntries = loadIndexSqliteMergedMetadata(roundsDir, { configuredHostId: config.hostId });
 			mergedIndexForStatus.value = indexEntries;
 			// F2 (PR !141 review): the pending count and the `just index` sweep must
