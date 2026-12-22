@@ -26,7 +26,6 @@ describe("loadSemblrConfig", () => {
 			embeddingMaxTokens: 8000,
 			embeddingApiUrl: undefined,
 			roundsDir: "/agent/semblr/rounds",
-			indexPath: "/agent/semblr/rounds/index.csv",
 			hostId: os.hostname(),
 			groupThreshold: 0.77,
 			minSimilarity: 0.3,
@@ -145,7 +144,6 @@ describe("loadSemblrConfig", () => {
 		const config = loadSemblrConfig({ cwd: "/repo", agentDir: "/agent", env: {}, fsImpl });
 
 		expect(config.roundsDir).toBe("/repo/local-rounds");
-		expect(config.indexPath).toBe("/repo/local-rounds/index.csv");
 	});
 
 	it("resolves global relative roundsDir under the pi agent dir", () => {
@@ -166,7 +164,6 @@ describe("loadSemblrConfig", () => {
 		const config = loadSemblrConfig({ cwd: "/repo", agentDir: "/agent", env: {}, fsImpl });
 
 		expect(config.roundsDir).toBe("/absolute/rounds");
-		expect(config.indexPath).toBe("/absolute/rounds/index.csv");
 	});
 
 	it("resolves env relative roundsDir under the pi agent dir", () => {

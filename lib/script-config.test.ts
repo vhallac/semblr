@@ -20,7 +20,6 @@ describe("resolveScriptIndexContext", () => {
 		config = {
 			...loadSemblrConfig({ cwd: root, agentDir: path.join(root, "agent"), env: {} }),
 			roundsDir,
-			indexPath: path.join(roundsDir, "index.csv"),
 		};
 	});
 

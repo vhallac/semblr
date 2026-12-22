@@ -8,6 +8,7 @@ import {
 } from "./embedding-client.ts";
 import { clearForeignBacklog, describeForeignIndexArtifacts, recordForeignBacklog } from "./foreign-backlog.ts";
 import type { VectorIndexEntry } from "./index-io.ts";
+import { LEGACY_INDEX_FILENAME } from "./index-shards.ts";
 import { ownSqliteArtifactPath } from "./index-sqlite.ts";
 import { foreignSqliteShardsReferencing, loadIndexSqliteMerged } from "./index-sqlite-query.ts";
 import { appendIndexRowToSqlite, migrateOwnIndexRowsSqlite } from "./index-sqlite-write.ts";
@@ -27,8 +28,8 @@ export function resolveScriptConfig(options: ScriptConfigOptions = {}): SemblrCo
 	return options.config ?? loadSemblrConfig(options.configDeps);
 }
 
-export function resolveScriptIndexPath(config: SemblrConfig, roundsDir: string, indexPath?: string): string {
-	return indexPath ?? (roundsDir === config.roundsDir ? config.indexPath : path.resolve(roundsDir, "index.csv"));
+export function resolveScriptIndexPath(roundsDir: string, indexPath?: string): string {
+	return indexPath ?? path.resolve(roundsDir, LEGACY_INDEX_FILENAME);
 }
 
 /** fs seam for the script shard context; defaults to node:fs. */
@@ -96,7 +97,7 @@ export function resolveScriptIndexContext(
 	// Issue #149 (OI-6): the own artifact is named after the resolved host id,
 	// not after the raw machine name, so a renamed host keeps its artifact.
 	const hostId = deps.hostname ?? config.hostId;
-	const resolvedIndexPath = resolveScriptIndexPath(config, roundsDir, indexPath);
+	const resolvedIndexPath = resolveScriptIndexPath(roundsDir, indexPath);
 	const shardRoot = path.dirname(resolvedIndexPath);
 	const ownArtifact = ownSqliteArtifactPath(shardRoot, { hostname: hostId });
 

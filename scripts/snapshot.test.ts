@@ -25,7 +25,6 @@ function testConfig(root: string): SemblrConfig {
 		embeddingModel: "openai/text-embedding-3-small",
 		embeddingMaxTokens: 8000,
 		roundsDir,
-		indexPath: path.join(roundsDir, "index.csv"),
 		hostId: "test-host",
 		groupThreshold: 0.77,
 		minSimilarity: 0.3,
@@ -104,7 +103,7 @@ describe("snapshot script", () => {
 
 		await expect(runSnapshot({ config, stderr: { error: (line: string) => stderr.push(line) } })).resolves.toBe(1);
 
-		expect(stderr).toEqual([`Source index does not exist: ${config.indexPath}`]);
+		expect(stderr).toEqual(["Source index does not exist: " + path.join(config.roundsDir, "index.csv")]);
 	});
 
 	it("copies the whole artifact set of a store that has no legacy index.csv", async () => {

@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
+import { LEGACY_INDEX_FILENAME } from "../lib/index-shards.ts";
 import { discoverIndexArtifacts } from "../lib/index-sqlite.ts";
 import { resolveScriptConfig, type ScriptConfigOptions } from "../lib/script-config.ts";
 import { createDefaultStatsState } from "../lib/stats.ts";
@@ -39,7 +40,7 @@ export async function runSnapshot(options: RunSnapshotOptions = {}): Promise<num
 	const now = options.now ?? new Date();
 
 	const roundsDir = config.roundsDir;
-	const indexPath = config.indexPath;
+	const indexPath = path.join(roundsDir, LEGACY_INDEX_FILENAME);
 	const semblrDir = path.dirname(roundsDir);
 	const statsPath = path.join(semblrDir, "chain-read-stats.json");
 	const sessionsDir = path.join(config.agentDir, "sessions");

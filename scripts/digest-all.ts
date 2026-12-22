@@ -260,7 +260,7 @@ export async function runDigestAll(options: DigestAllOptions = {}): Promise<numb
 	const config = resolveScriptConfig(options);
 	const sessionsDir = options.sessionsDir ?? defaultSessionsDir(config.agentDir);
 	const roundsDir = options.roundsDir ?? config.roundsDir;
-	const indexPath = resolveScriptIndexPath(config, roundsDir, options.indexPath);
+	const indexPath = resolveScriptIndexPath(roundsDir, options.indexPath);
 	// Issue #149: the vector index is a set of per-host shards
 	// (`index.<hostname>`), not one shared `index.csv`. The shard root is the
 	// directory that holds the index artifact — the rounds dir in every
