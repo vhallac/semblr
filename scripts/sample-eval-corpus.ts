@@ -2,7 +2,7 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
-import { type Bm25Index, buildBm25Index, refreshBm25Stats, roundTextForBm25 } from "../lib/bm25-index.ts";
+import { openBm25Store, rebuildBm25StoreFromRounds } from "../lib/bm25-store.ts";
 import { indexRoundFileFromPath } from "../lib/index-io.ts";
 import { loadIndexSqliteMerged } from "../lib/index-sqlite-query.ts";
 import { appendIndexRowsToSqlite } from "../lib/index-sqlite-write.ts";
@@ -479,16 +479,13 @@ export function exportSampledSnapshot(
 	);
 	const vectorRowCount = filteredEntries.length;
 
-	// 3. BM25 documents: rebuild from the selected round files only.
-	const bm25Documents = [...selectedFiles].sort().map((fileName) => {
-		const round = JSON.parse(fsImpl.readFileSync(path.join(roundsDir, fileName), "utf-8")) as RoundData;
-		return { fileName, text: roundTextForBm25(round) };
+	// 3. BM25 documents: rebuild the snapshot's own SQLite store from the
+	//    selected round files only; no legacy JSON artifact is written.
+	const bm25Store = openBm25Store(snapshotRoundsDir, {
+		configuredHostId: opts.hostId ?? "snapshot",
+		fsImpl,
 	});
-	const bm25Index: Bm25Index = buildBm25Index(bm25Documents);
-	fsImpl.writeFileSync(
-		path.join(snapshotRoundsDir, `index.bm25.${opts.hostId ?? "snapshot"}.json`),
-		`${JSON.stringify(refreshBm25Stats(bm25Index), null, 2)}\n`,
-	);
+	const bm25DocumentCount = rebuildBm25StoreFromRounds(bm25Store, snapshotRoundsDir, { fsImpl });
 
 	// 4. Tool-fulltext rows: rebuild from the selected round files only.
 	const toolRows = [...selectedFiles].sort().flatMap((fileName) => {
@@ -510,7 +507,7 @@ export function exportSampledSnapshot(
 		selectedChainCount: selection.selectedChainCount,
 		insufficient: selection.insufficient,
 		vectorRowCount,
-		bm25DocumentCount: bm25Index.documentCount,
+		bm25DocumentCount,
 		toolRowCount,
 		identity,
 	};

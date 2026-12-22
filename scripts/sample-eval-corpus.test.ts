@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { loadBm25Index } from "../lib/bm25-index.ts";
+import { openBm25Store, ownBm25SqlitePath } from "../lib/bm25-store.ts";
 import { indexRoundFileFromPath } from "../lib/index-io.ts";
 import { loadIndexSqliteMerged } from "../lib/index-sqlite-query.ts";
 import { appendIndexRowsToSqlite } from "../lib/index-sqlite-write.ts";
@@ -413,14 +413,21 @@ describe("sample-eval-corpus slim snapshot export", () => {
 		expect(exportedRoundFiles.has("chain-terminal.json")).toBe(false);
 		expect(exportedRoundFiles.has("chain-root.json")).toBe(false);
 
-		// Channel 2: BM25 documents of the snapshot — every selected round.
-		const bm25 = loadBm25Index(path.join(snapshotRoundsDir, "index.bm25.snapshot-host.json"), fs);
-		expect(Object.keys(bm25.documents).sort()).toEqual([
+		// Channel 2: BM25 documents of the snapshot — every selected round,
+		// served by the snapshot's own SQLite artifact.
+		const bm25Artifact = ownBm25SqlitePath(snapshotRoundsDir, { configuredHostId: "snapshot-host" });
+		expect(fs.existsSync(bm25Artifact)).toBe(true);
+		expect(fs.existsSync(path.join(snapshotRoundsDir, "index.bm25.snapshot-host.json"))).toBe(false);
+		const bm25 = openBm25Store(snapshotRoundsDir, { configuredHostId: "snapshot-host" });
+		expect(bm25.documentCount).toBe(4);
+		const selectedRoundFiles = [
 			"other-root.json",
 			"other-terminal.json",
 			"unselected-b-root.json",
 			"unselected-b.json",
-		]);
+		];
+		expect(selectedRoundFiles.map((fileName) => bm25.document(fileName)?.fileName)).toEqual(selectedRoundFiles);
+		expect([...bm25.score("migration").keys()].sort()).toEqual(["other-root.json", "other-terminal.json"]);
 
 		// Channel 3: tool-fulltext rows of the snapshot — selected rounds only.
 		// unselected-b.json is selected via its root closure and carries a tool
@@ -446,6 +453,37 @@ describe("sample-eval-corpus slim snapshot export", () => {
 		for (const [fileName, content] of sourceHashes) {
 			expect(fs.readFileSync(path.join(roundsDir, fileName), "utf-8")).toBe(content);
 		}
+	});
+
+	// claim: bm25-review-round3-SC-4/PR177:R3.F4/exports-bm25-through-sqlite-without-legacy-json
+	// claim text: an exported sampled snapshot contains a queryable SQLite BM25 artifact with only the selected rounds and writes no legacy per-host JSON BM25 artifact
+	// scenario: Scenario: Sampled snapshot exports SQLite BM25 only
+	//   Given a source corpus containing selected and unselected rounds
+	//   When the slim sampled snapshot is exported
+	//   Then the snapshot contains the host's SQLite BM25 artifact
+	//   And no index.bm25.<hostId>.json artifact is written
+	//   And the SQLite store scores only the selected rounds
+	it("exports BM25 through SQLite without a legacy JSON artifact", () => {
+		const root = tmpDir();
+		const { roundsDir } = writeSnapshotSource(root);
+		const outDir = path.join(root, "snapshot-out");
+		exportSampledSnapshot(roundsDir, { seed: 5, targetChains: 2, outDir, hostId: "snapshot-host" });
+
+		const snapshotRoundsDir = path.join(outDir, "rounds");
+		const sqliteArtifact = ownBm25SqlitePath(snapshotRoundsDir, { configuredHostId: "snapshot-host" });
+		expect(fs.existsSync(sqliteArtifact)).toBe(true);
+		expect(fs.existsSync(path.join(snapshotRoundsDir, "index.bm25.snapshot-host.json"))).toBe(false);
+
+		const store = openBm25Store(snapshotRoundsDir, { configuredHostId: "snapshot-host" });
+		expect(store.documentCount).toBe(4);
+		const selectedRoundFiles = [
+			"other-root.json",
+			"other-terminal.json",
+			"unselected-b-root.json",
+			"unselected-b.json",
+		];
+		expect(selectedRoundFiles.map((fileName) => store.document(fileName)?.fileName)).toEqual(selectedRoundFiles);
+		expect([...store.score("migration").keys()].sort()).toEqual(["other-root.json", "other-terminal.json"]);
 	});
 
 	// R1.F8 falsifier input: a missing-parent round is recorded in
