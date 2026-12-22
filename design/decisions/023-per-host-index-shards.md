@@ -6,7 +6,7 @@
 The vector index was a single file (`index.csv`) in the rounds directory. Every host that shares a rounds directory — a synced folder, a shared filesystem — appends to that one file, and the compaction sweep replaces it wholesale. The append lockfile serializes writers only within one host, and a wholesale rewrite is a read-modify-write of the whole file: a host that compacts while another host appends can drop the other host's rows. The same hazard applies to the index-rewriting migration scripts. Issue #149.
 
 ## Decision
-**The vector index is a set of per-host shards: one file per host, `index.<hostId>`, in the rounds directory** (the shard root is the directory of the resolved index path, so an explicitly configured index path keeps its shards beside it).
+**The vector index is a set of per-host shards: one file per host, `index.<hostId>`, in the rounds directory** (the shard root is the resolved rounds directory).
 
 - **Writes go to the host's own shard only.** Live appends, the `just index` sweep/compaction, and the index-rewriting migration scripts all publish to `index.<hostId>`.
 - **Reads see the merged shard set.** The startup load, the TUI counts, retrieval, the startup pending predicate, the sweep's "already indexed" checks, and the read-only scripts all iterate every discovered shard. The merged read deduplicates rows by round, row suffix, and embedding model, so a round embedded by two hosts is counted once while rows from different models remain distinct.
