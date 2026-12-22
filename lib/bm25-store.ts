@@ -401,16 +401,18 @@ export interface OpenBm25StoreOptions {
 }
 
 /**
- * True when `artifactPath` is a readable SQLite file carrying the BM25
- * store's `docs` table — the store's corrupt-artifact predicate. A missing,
- * unreadable, or schema-less file (including a zero-byte file) is not
- * healthy.
+ * True when `artifactPath` is a readable SQLite file carrying the complete
+ * BM25 schema: docs(id, file_name, length), postings(doc_id, term, tf), and
+ * meta(key, value). A missing, unreadable, schema-less, or incompatible file
+ * (including a zero-byte file) is not healthy.
  */
 function isBm25ArtifactHealthy(artifactPath: string): boolean {
 	try {
 		const db = new DatabaseSync(artifactPath, { readOnly: true });
 		try {
-			db.prepare("SELECT COUNT(*) AS n FROM docs").get();
+			db.prepare("SELECT id, file_name, length FROM docs LIMIT 0").get();
+			db.prepare("SELECT doc_id, term, tf FROM postings LIMIT 0").get();
+			db.prepare("SELECT key, value FROM meta LIMIT 0").get();
 			return true;
 		} finally {
 			db.close();
@@ -427,8 +429,8 @@ function isBm25ArtifactHealthy(artifactPath: string): boolean {
  * the argument, so the artifact is always the host's own (D-025).
  *
  * Corrupt-artifact tolerance (mirrors the embedding store's recovery shape):
- * a corrupt existing artifact (unreadable file, or no `docs` table) is
- * discarded under the recovery lock with a health re-check under it
+ * a corrupt or wrong-schema existing artifact (unreadable file or an
+ * incomplete/incompatible schema) is discarded under the recovery lock with a health re-check under it
  * (D-033 concurrency), and the open is retried once on a fresh empty store;
  * the next write starts from an empty store and the rebuild-from-rounds
  * path (unit-002) is driven by the scan register (D-010). A lock-busy
@@ -439,11 +441,14 @@ export function openBm25Store(roundsDir: string, opts: OpenBm25StoreOptions = {}
 	fsImpl.mkdirSync(roundsDir, { recursive: true });
 	const ownPath = ownBm25SqlitePath(roundsDir, opts);
 	try {
+		if (fsImpl.existsSync(ownPath) && !isBm25ArtifactHealthy(ownPath)) {
+			throw new Error("BM25 SQLite artifact has an incompatible or incomplete schema");
+		}
 		return new Bm25Store(openAndSchema(ownPath));
 	} catch (err) {
-		if (!fsImpl.existsSync(ownPath) || isBm25ArtifactHealthy(ownPath)) throw err;
+		if (!fsImpl.existsSync(ownPath)) throw err;
 		const reason = err instanceof Error ? err.message : String(err);
-		const outcome = discardCorruptArtifactGuarded(ownPath, opts.recoveryLockAcquire);
+		const outcome = discardCorruptArtifactGuarded(ownPath, opts.recoveryLockAcquire, isBm25ArtifactHealthy);
 		if (outcome === "lock-busy") throw err;
 		if (outcome === "discarded") {
 			console.warn(

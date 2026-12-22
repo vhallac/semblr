@@ -90,9 +90,14 @@ never erased by a recovery rebuild (D-015 short-transaction shape kept — the
 round-file scan stays outside, the recheck + replace is one short
 transaction).
 
+## Amendments (PR #177 review round 3 — proposed)
+
+- **Wrong-schema recovery (R3.F3).** BM25 artifact health requires the complete schema: `docs(id, file_name, length)`, `postings(doc_id, term, tf)`, and `meta(key, value)`. A readable SQLite artifact with an incompatible or incomplete schema is discarded under the same recovery guard as a corrupt artifact and rebuilt from round files; the under-lock health re-check uses the BM25 predicate.
+
 ## Enforced by
 
 - invariant | frozen scoring/tokenizer equivalence (<lib/bm25-store.test.ts — differential vs scoreBm25Query>) | golden (score-map differential over the frozen snapshot, unit-006 acceptance evidence)
 - invariant | import-once marker, never re-parsed (<lib/bm25-store-migration.test.ts>)
 - invariant | heap growth bounded across corpus sizes (<lib/bm25-store.test.ts — SC-2 probe under --expose-gc>)
 - invariant | own-artifact-only writes (<lib/multi-host-keyword-integration.test.ts>)
+- invariant | wrong-schema artifact recovery (<lib/bm25-store.test.ts — R3.F3 read/write opener tests>)

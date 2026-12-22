@@ -108,15 +108,18 @@ export type GuardedDiscardOutcome =
  * database, so `BEGIN IMMEDIATE` on it fails with SQLITE_NOTADB and cannot
  * serialize the discard (verified). `BEGIN IMMEDIATE` remains the
  * discipline of the recreate/import transactions that follow a discard.
+ * Other artifact formats can pass their own health predicate so the under-lock
+ * re-check validates the same schema as the caller's initial probe.
  */
 export function discardCorruptArtifactGuarded(
 	artifactPath: string,
 	acquireLock: RecoveryLockAcquire = (p) => acquireIndexLock(p),
+	isHealthy: (artifactPath: string) => boolean = isOwnArtifactHealthy,
 ): GuardedDiscardOutcome {
 	const lock = acquireLock(artifactPath);
 	if (!lock) return "lock-busy";
 	try {
-		if (isOwnArtifactHealthy(artifactPath)) return "already-healthy";
+		if (isHealthy(artifactPath)) return "already-healthy";
 		discardArtifactFiles(artifactPath);
 		return "discarded";
 	} finally {

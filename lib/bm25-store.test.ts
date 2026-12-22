@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { buildBm25Index, roundTextForBm25, scoreBm25Query, tokenizeBm25 } from "./bm25-index.ts";
 import {
@@ -32,6 +33,18 @@ function openStore(hostId = "cowork"): Bm25Store {
 /** Write one round fixture file into the temp rounds directory. */
 function writeRound(fileName: string, round: Pick<RoundData, "userPrompt" | "responseSequence">): void {
 	fs.writeFileSync(path.join(tempDir, fileName), JSON.stringify(round));
+}
+
+/** Create a valid SQLite artifact whose docs table lacks the required length column. */
+function writeWrongSchemaArtifact(hostId = "cowork"): void {
+	const artifact = ownBm25SqlitePath(tempDir, { configuredHostId: hostId });
+	const db = new DatabaseSync(artifact);
+	try {
+		db.exec("CREATE TABLE docs (id INTEGER PRIMARY KEY, file_name TEXT NOT NULL UNIQUE)");
+		db.prepare("INSERT INTO docs (file_name) VALUES (?)").run("stale.json");
+	} finally {
+		db.close();
+	}
 }
 
 /** A tiny fixed corpus used by the differential-equivalence tests. */
@@ -355,6 +368,45 @@ it("rebuildIfEmpty performs the guarded rebuild only when the store is still emp
 	const empty = openStore("otherhost"); // fresh artifact — the temp dir's default artifact already carries rows
 	expect(empty.rebuildIfEmpty([{ fileName: "reader.json", text: "stalebuild scan marker" }])).toBe(true);
 	expect(empty.document("reader.json")).toBeDefined();
+});
+
+// claim: bm25-review-round3-SC-3/PR177:R3.F3/rebuilds-wrong-schema-artifact-through-read-opener
+// claim text: a valid SQLite artifact with an incompatible BM25 schema is discarded and rebuilt from rounds by the read opener
+// scenario: Scenario: Wrong-schema artifact recovered by a reader
+//   Given a valid SQLite artifact whose docs table has id and file_name but no length column
+//   And a historical round file
+//   When the read opener loads the store
+//   Then the incompatible artifact is replaced by a rebuild from the round files
+//   And search returns the historical round
+it("rebuilds a wrong-schema artifact through the read opener", () => {
+	writeRound("historical.json", { userPrompt: "wrongschema read marker", responseSequence: "historical response" });
+	writeWrongSchemaArtifact();
+
+	const store = loadOrRebuildBm25StoreForRead(tempDir, { configuredHostId: "cowork" });
+
+	expect(store.document("historical.json")).toBeDefined();
+	expect(store.document("stale.json")).toBeUndefined();
+	expect(store.score("wrongschema").get("historical.json")).toBeGreaterThan(0);
+});
+
+// claim: bm25-review-round3-SC-3/PR177:R3.F3/rebuilds-wrong-schema-artifact-through-write-opener
+// claim text: a valid SQLite artifact with an incompatible BM25 schema is discarded and rebuilt from rounds by the write opener
+// scenario: Scenario: Wrong-schema artifact recovered by a writer
+//   Given a valid SQLite artifact whose docs table has id and file_name but no length column
+//   And a historical round file
+//   When the write opener loads the store and persists a new document
+//   Then the historical round is rebuilt and both historical and new documents are searchable
+it("rebuilds a wrong-schema artifact through the write opener", () => {
+	writeRound("historical.json", { userPrompt: "wrongschema write marker", responseSequence: "historical response" });
+	writeWrongSchemaArtifact();
+
+	const store = openBm25StoreWithImport(tempDir, { configuredHostId: "cowork" });
+	store.upsert("fresh.json", "fresh write marker");
+
+	expect(store.document("historical.json")).toBeDefined();
+	expect(store.document("stale.json")).toBeUndefined();
+	expect(store.score("wrongschema").get("historical.json")).toBeGreaterThan(0);
+	expect(store.score("fresh").get("fresh.json")).toBeGreaterThan(0);
 });
 
 it("discards a corrupt artifact and opens a fresh empty store", () => {
