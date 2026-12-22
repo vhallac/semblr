@@ -103,7 +103,7 @@ describe("snapshot script", () => {
 
 		await expect(runSnapshot({ config, stderr: { error: (line: string) => stderr.push(line) } })).resolves.toBe(1);
 
-		expect(stderr).toEqual(["Source index does not exist: " + path.join(config.roundsDir, "index.csv")]);
+		expect(stderr).toEqual([`Source index does not exist: ${path.join(config.roundsDir, "index.csv")}`]);
 	});
 
 	it("copies the whole artifact set of a store that has no legacy index.csv", async () => {
