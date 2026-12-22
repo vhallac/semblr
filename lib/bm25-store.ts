@@ -516,10 +516,10 @@ export interface Bm25MigrationFs {
  * parsed again (D-e: this importer path is the sole surviving legacy JSON
  * parser; the runtime reader/writer is deleted in unit-005). The JSON file
  * itself stays on disk (D-b: on-disk data files are an operator action). A
- * lost race (the legacy file vanishes between check and read, or another
- * first writer holds the write lock) and a corrupt legacy artifact are
- * swallowed — the store proceeds, and with no marker committed a later
- * write retries the import. Returns true when this call performed an
+ * source that vanishes or becomes unreadable after candidate selection
+ * aborts the import with nothing committed; a later write retries. Invalid
+ * JSON is still accepted as an empty import and marked done. Lock contention
+ * also aborts without a marker. Returns true when this call performed an
  * import.
  */
 export function importLegacyBm25Json(
@@ -550,9 +550,9 @@ export function importLegacyBm25Json(
 		}
 		const candidate = present[0];
 		return store.importUnderMarkerOnce(LEGACY_IMPORT_MARKER, () => {
-			// loadBm25Index validates and swallows parse errors (corrupt JSON
-			// imports as empty); rows + marker commit atomically, so a retried
-			// import after an interruption starts from nothing.
+			// loadBm25Index reads outside its parse catch: read/vanish errors
+			// propagate through this transaction and roll back rows + marker;
+			// invalid JSON is accepted as an empty index and still marked.
 			const legacy = loadBm25Index(candidate, fsImpl);
 			const docs = Object.entries(legacy.documents).map(([fileName, doc]) => ({
 				fileName,

@@ -138,9 +138,11 @@ export function loadBm25Index(
 	indexPath: string,
 	fsImpl: Pick<typeof fs, "existsSync" | "readFileSync"> = fs,
 ): Bm25Index {
-	if (!fsImpl.existsSync(indexPath)) return buildBm25Index([]);
+	// Read failures must reach the importer's transaction abort; only invalid
+	// JSON is accepted as an empty index below.
+	const source = fsImpl.readFileSync(indexPath, "utf-8");
 	try {
-		const parsed = JSON.parse(fsImpl.readFileSync(indexPath, "utf-8")) as Partial<Bm25Index>;
+		const parsed = JSON.parse(source) as Partial<Bm25Index>;
 		if (!isBm25Documents(parsed.documents)) return buildBm25Index([]);
 		return refreshStats({
 			version: parsed.version ?? BM25_VERSION,

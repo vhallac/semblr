@@ -103,6 +103,11 @@ merges scanned round rows into the latest non-empty store. Thus both historical
 and concurrent writer documents survive. After one retry, repeated generation
 changes fail fast with a re-run error rather than holding a long lock.
 
+- **Vanished or unreadable legacy source aborts (R3.F2).** An existing legacy
+JSON source that vanishes or cannot be read before parsing aborts the import
+with no rows or marker committed, so a later write retries. Invalid JSON
+remains an accepted empty import whose marker commits; it is not retried.
+
 ## Enforced by
 
 - invariant | frozen scoring/tokenizer equivalence (<lib/bm25-store.test.ts — differential vs scoreBm25Query>) | golden (score-map differential over the frozen snapshot, unit-006 acceptance evidence)
