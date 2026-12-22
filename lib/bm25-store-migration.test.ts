@@ -1,9 +1,16 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { buildBm25Index } from "./bm25-index.ts";
-import { type Bm25Store, importLegacyBm25Json, openBm25Store, rebuildBm25StoreFromRounds } from "./bm25-store.ts";
+import {
+	type Bm25Store,
+	importLegacyBm25Json,
+	openBm25Store,
+	ownBm25SqlitePath,
+	rebuildBm25StoreFromRounds,
+} from "./bm25-store.ts";
 
 let tempDir: string;
 
@@ -151,5 +158,104 @@ describe("rebuild from round files (extension 5.a)", () => {
 		expect(rebuildBm25StoreFromRounds(store, tempDir)).toBe(1);
 		expect(store.document("good.json")).toBeDefined();
 		expect(store.document("broken.json")).toBeUndefined();
+	});
+});
+
+describe("atomic race-safe import (F3 interleaving probes)", () => {
+	// Shared state: the import marker check/commit is shared across concurrent
+	// first writers. The import runs as ONE serialized transaction with the
+	// marker re-checked inside it (F3, mirroring lib/index-sqlite-adopt.ts).
+
+	function touchLegacyJson(fileName: string, docs: Array<{ fileName: string; text: string }>): void {
+		fs.writeFileSync(path.join(tempDir, fileName), JSON.stringify(buildBm25Index(docs)));
+	}
+
+	function readMarkerValue(): string | undefined {
+		const raw = new DatabaseSync(ownBm25SqlitePath(tempDir, { configuredHostId: "cowork" }), { readOnly: true });
+		try {
+			const row = raw.prepare("SELECT value FROM meta WHERE key = ?").get("legacyImported") as
+				| { value: string }
+				| undefined;
+			return row?.value;
+		} finally {
+			raw.close();
+		}
+	}
+
+	it("concurrent first writers import exactly once — no duplicate rows, no marker overwrite (interleaving 1)", () => {
+		touchLegacyJson("index.bm25.json", LEGACY_DOCS);
+
+		// Two first writers on the same artifact (two connections): writer B's
+		// fast-path check ran before writer A committed its import.
+		const writerA = openStore("cowork");
+		const writerB = openStore("cowork");
+
+		expect(importLegacyBm25Json(writerA, tempDir, { configuredHostId: "cowork" })).toBe(true);
+		expect(writerA.documentCount).toBe(2);
+
+		// Writer B now runs its import: the committed marker blocks it — B
+		// performs no import, no duplicate rows appear, and the marker value
+		// stays A's (B never wrote it).
+		expect(importLegacyBm25Json(writerB, tempDir, { configuredHostId: "cowork" })).toBe(false);
+		expect(writerB.documentCount).toBe(2);
+		expect(readMarkerValue()).toBe("index.bm25.json");
+	});
+
+	it("the marker re-check inside the import transaction makes a racing second import a no-op (interleaving 1b)", () => {
+		const store = openStore("cowork");
+		const first = [{ fileName: "a.json", length: 3, termFrequencies: { alpha: 1, legacy: 2 } }];
+
+		expect(store.importDocumentsWithMarker(first, "legacyImported", "index.bm25.json")).toBe(true);
+		expect(store.document("a.json")?.termFrequencies).toEqual({ alpha: 1, legacy: 2 });
+
+		// A racing writer's marker is committed: a second import — even with
+		// different documents — re-checks the marker inside its own
+		// transaction and skips: no rows added, no marker value change.
+		const second = [{ fileName: "ghost.json", length: 1, termFrequencies: { ghost: 1 } }];
+		expect(store.importDocumentsWithMarker(second, "legacyImported", "other.json")).toBe(false);
+		expect(store.document("ghost.json")).toBeUndefined();
+		expect(store.documentCount).toBe(1);
+		expect(readMarkerValue()).toBe("index.bm25.json");
+	});
+
+	it("an import interrupted by write-lock contention leaves nothing committed, and the retry imports cleanly (interleaving 2)", () => {
+		touchLegacyJson("index.bm25.json", LEGACY_DOCS);
+		const store = openStore("cowork");
+
+		// A foreign writer holds the write lock: this process's import cannot
+		// open its transaction (database is locked) — the attempt aborts with
+		// no rows and no marker committed.
+		const blocker = new DatabaseSync(ownBm25SqlitePath(tempDir, { configuredHostId: "cowork" }));
+		blocker.exec("BEGIN IMMEDIATE");
+
+		expect(importLegacyBm25Json(store, tempDir, { configuredHostId: "cowork" })).toBe(false);
+		expect(store.documentCount).toBe(0);
+		expect(store.hasMetaKey("legacyImported")).toBe(false);
+
+		blocker.exec("ROLLBACK");
+		blocker.close();
+
+		// After the interruption clears, the next first write imports fully —
+		// rows and marker together, atomically.
+		expect(importLegacyBm25Json(store, tempDir, { configuredHostId: "cowork" })).toBe(true);
+		expect(store.documentCount).toBe(2);
+		expect(store.hasMetaKey("legacyImported")).toBe(true);
+		expect(readMarkerValue()).toBe("index.bm25.json");
+	});
+
+	it("a legacy JSON arriving after the marker is committed is never imported (interleaving 3)", () => {
+		// An empty import still commits the marker: empty imports are marked.
+		fs.writeFileSync(path.join(tempDir, "index.bm25.json"), JSON.stringify({ documents: {} }));
+		const store = openStore("cowork");
+		expect(importLegacyBm25Json(store, tempDir, { configuredHostId: "cowork" })).toBe(true);
+		expect(store.documentCount).toBe(0);
+		expect(store.hasMetaKey("legacyImported")).toBe(true);
+
+		// A legacy JSON with real content that arrives afterwards is not
+		// imported: the committed marker blocks every later parse.
+		touchLegacyJson("index.bm25.cowork.json", [{ fileName: "late.json", text: "late arriving content" }]);
+		expect(importLegacyBm25Json(store, tempDir, { configuredHostId: "cowork" })).toBe(false);
+		expect(store.document("late.json")).toBeUndefined();
+		expect(store.score("late").size).toBe(0);
 	});
 });

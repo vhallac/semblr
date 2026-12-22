@@ -167,15 +167,38 @@ export class Bm25Store {
 	}
 
 	/**
-	 * Insert a precomputed document (the one-time legacy JSON import path,
-	 * D-e): the term frequencies come from the parsed legacy artifact and
-	 * are inserted verbatim — no re-tokenization, so the imported content
-	 * is byte-equivalent to the legacy index.
+	 * Import precomputed documents and record the one-time import marker as
+	 * ONE serialized transaction (F3; D-015/D-024): rows and marker commit
+	 * together or not at all, and the marker is re-checked INSIDE the
+	 * transaction — a concurrent first writer that committed its import while
+	 * this caller waited on the write lock makes this call a no-op (exactly
+	 * once). An empty import (no documents) is still marked, so a legacy
+	 * artifact is parsed at most once per host. The term frequencies are
+	 * inserted verbatim (D-e): no re-tokenization, byte-equivalent to the
+	 * legacy index. Returns true when this call performed the import.
 	 */
-	insertDocument(fileName: string, length: number, termFrequencies: Readonly<Record<string, number>>): void {
+	importDocumentsWithMarker(
+		docs: ReadonlyArray<{ fileName: string; length: number; termFrequencies: Readonly<Record<string, number>> }>,
+		markerKey: string,
+		markerValue: string,
+	): boolean {
+		let imported = false;
 		this.#runInTransaction(() => {
-			this.#insertDocumentRow(fileName, length, termFrequencies);
+			// Re-check INSIDE the write transaction: a concurrent writer that
+			// committed its import while this process was blocked on the lock
+			// is now visible, and this caller skips the import (exactly once).
+			if (this.hasMetaKey(markerKey)) return;
+			for (const doc of docs) {
+				this.#insertDocumentRow(doc.fileName, doc.length, doc.termFrequencies);
+			}
+			this.#db
+				.prepare(
+					"INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+				)
+				.run(markerKey, markerValue);
+			imported = true;
 		});
+		return imported;
 	}
 
 	/**
@@ -198,17 +221,6 @@ export class Bm25Store {
 	/** True when the meta table carries `key` — the one-time markers live here. */
 	hasMetaKey(key: string): boolean {
 		return this.#db.prepare("SELECT 1 AS present FROM meta WHERE key = ?").get(key) !== undefined;
-	}
-
-	/** Record the meta key `key` (one short transaction, D-015). */
-	setMetaValue(key: string, value: string): void {
-		this.#runInTransaction(() => {
-			this.#db
-				.prepare(
-					"INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-				)
-				.run(key, value);
-		});
 	}
 
 	/** Insert-or-replace one document row with its postings (caller holds the transaction). */
@@ -414,13 +426,19 @@ export interface Bm25MigrationFs {
  * migration instead of rename, D-c covers both legacy artifact names): when
  * the store carries no import marker and a legacy JSON BM25 artifact is
  * present (`index.bm25.<hostId>.json` first, else `index.bm25.json`), its
- * documents are parsed once and inserted into the store verbatim. The marker
- * makes every later call a no-op — the JSON is never parsed again (D-e: this
- * importer path is the sole surviving legacy JSON parser; the runtime
- * reader/writer is deleted in unit-005). The JSON file itself stays on disk
- * (D-b: on-disk data files are an operator action). A lost race (the legacy
- * file vanishes between check and read) and a corrupt legacy artifact are
- * swallowed — the store proceeds. Returns true when an import ran.
+ * documents are parsed once and inserted into the store verbatim. Rows and
+ * the marker commit as ONE serialized transaction with the marker re-checked
+ * inside it (F3): concurrent first writers import exactly once, an
+ * interrupted import leaves nothing committed, and an empty import is still
+ * marked. The marker makes every later call a no-op — the JSON is never
+ * parsed again (D-e: this importer path is the sole surviving legacy JSON
+ * parser; the runtime reader/writer is deleted in unit-005). The JSON file
+ * itself stays on disk (D-b: on-disk data files are an operator action). A
+ * lost race (the legacy file vanishes between check and read, or another
+ * first writer holds the write lock) and a corrupt legacy artifact are
+ * swallowed — the store proceeds, and with no marker committed a later
+ * write retries the import. Returns true when this call performed an
+ * import.
  */
 export function importLegacyBm25Json(
 	store: Bm25Store,
@@ -428,6 +446,8 @@ export function importLegacyBm25Json(
 	opts: { configuredHostId?: string; hostname?: string; fsImpl?: Pick<typeof fs, "existsSync" | "readFileSync"> } = {},
 ): boolean {
 	const fsImpl = opts.fsImpl ?? fs;
+	// Fast path: the marker makes every call after the first import a no-op
+	// (the authoritative re-check lives inside the import transaction).
 	if (store.hasMetaKey(LEGACY_IMPORT_MARKER)) return false;
 	const { hostId } = resolveHostId({ configuredHostId: opts.configuredHostId, hostname: opts.hostname });
 	const candidates = [path.join(roundsDir, `index.bm25.${hostId}.json`), path.join(roundsDir, LEGACY_BM25_FILENAME)];
@@ -435,19 +455,22 @@ export function importLegacyBm25Json(
 		if (!fsImpl.existsSync(candidate)) continue;
 		try {
 			// loadBm25Index validates and swallows parse errors (corrupt JSON
-			// imports as empty); the insert path replaces on conflict, so a
-			// retried import after a crash is idempotent.
+			// imports as empty); the store commits rows + marker atomically,
+			// so a retried import after an interruption starts from nothing.
 			const legacy = loadBm25Index(candidate, fsImpl);
-			for (const [fileName, doc] of Object.entries(legacy.documents)) {
-				store.insertDocument(fileName, doc.length, doc.termFrequencies);
-			}
+			const docs = Object.entries(legacy.documents).map(([fileName, doc]) => ({
+				fileName,
+				length: doc.length,
+				termFrequencies: doc.termFrequencies,
+			}));
+			return store.importDocumentsWithMarker(docs, LEGACY_IMPORT_MARKER, path.basename(candidate));
 		} catch {
 			// Lost race: the legacy file was claimed/removed between the check
-			// and the read — proceed with the store (D-024 semantics).
+			// and the read, or another first writer holds the write lock —
+			// proceed with the store (D-024 semantics). No marker was
+			// committed, so a later write retries the import.
 			return false;
 		}
-		store.setMetaValue(LEGACY_IMPORT_MARKER, path.basename(candidate));
-		return true;
 	}
 	return false;
 }
