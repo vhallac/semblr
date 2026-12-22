@@ -171,20 +171,60 @@ describe("rebuild from round files (extension 5.a)", () => {
 		expect(store.document("broken.json")).toBeUndefined();
 	});
 
-	it("recovers a corrupt artifact through the flush consumer (write-opener wiring)", () => {
+	it("rebuilds historical rounds through the flush consumer when the artifact is corrupt (write-opener wiring)", () => {
+		// claim: bm25-review-round2-SC-1/PR177:R2.F1/corrupt-flush-rebuilds-historical-rounds
+		// claim text: a write/flush opener against a corrupt BM25 SQLite artifact discards it, rebuilds the historical rounds from the round files before the incremental upsert, and the new round still lands
+		// scenario: Scenario: Corrupt artifact recovers through the flush opener
+		//   Given a corrupt BM25 SQLite artifact and a historical round file
+		//   When the write/flush opener runs
+		//   Then the historical round document is present
+		//   And the stale pre-corruption document is gone
+		//   And the new round's upsert scores
 		writeRound("r1.json", { userPrompt: "flush recovery round", responseSequence: "text" });
 		const seeded = openStore("cowork");
 		seeded.upsert("x.json", "text that must not survive corruption recovery");
 		fs.writeFileSync(path.join(tempDir, "index.bm25.cowork.sqlite"), "not a sqlite file");
 
-		// The write opener's open discards the corrupt artifact (guarded, D-033)
-		// and proceeds with a fresh empty store; the next write starts from
-		// nothing and the index works again (F5: recovery through each named
-		// consumer — here the extension's flush path).
+		// The write opener's open discards the corrupt artifact (guarded, D-033),
+		// detects the empty store, and rebuilds the historical rounds BEFORE the
+		// incremental write (PR-177 R2.F1) — the flush no longer starts from zero.
 		const store = openBm25StoreWithImport(tempDir, { configuredHostId: "cowork" });
-		expect(store.documentCount).toBe(0);
+		expect(store.documentCount).toBe(1);
+		expect(store.document("r1.json")).toBeDefined();
+		expect(store.document("x.json")).toBeUndefined();
 		store.upsert("fresh.json", "fresh after corruption recovery");
 		expect(store.score("fresh").get("fresh.json")).toBeGreaterThan(0);
+	});
+
+	it("rebuilds an absent artifact through the write opener and the legacy import fills only absent filenames", () => {
+		// claim: bm25-review-round2-SC-1/PR177:R2.F1/absent-flush-rebuild-wins-import-fills-gaps
+		// claim text: on a write-path recovery with an absent artifact the round-file rebuild wins and the legacy import runs insert-if-absent, filling only filenames with no round-derived row
+		// scenario: Scenario: Absent artifact rebuild wins over the legacy import
+		//   Given an absent BM25 SQLite artifact, a historical round file, and a legacy JSON holding a stale row for that round plus a legacy-only row
+		//   When the write/flush opener runs
+		//   Then the round-derived document keeps its round text
+		//   And the stale legacy text for that filename is absent
+		//   And the legacy-only filename is imported
+		//   And the import marker is committed
+		writeRound("r1.json", { userPrompt: "absent artifact write rebuild", responseSequence: "round text wins" });
+		fs.writeFileSync(
+			path.join(tempDir, "index.bm25.json"),
+			JSON.stringify(
+				buildBm25Index([
+					{ fileName: "r1.json", text: "stale legacy text that must not replace the round" },
+					{ fileName: "legacy-only.json", text: "legacy only document" },
+				]),
+			),
+		);
+
+		const store = openBm25StoreWithImport(tempDir, { configuredHostId: "cowork" });
+		// Rebuild wins: the round-derived row keeps its round text.
+		expect(store.score("wins").has("r1.json")).toBe(true);
+		// The stale legacy row for the same filename never replaces it.
+		expect(store.score("stale").has("r1.json")).toBe(false);
+		// The legacy import fills only filenames with no round-derived row.
+		expect(store.document("legacy-only.json")).toBeDefined();
+		expect(store.hasMetaKey("legacyImported")).toBe(true);
 	});
 });
 

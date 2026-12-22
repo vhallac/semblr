@@ -443,7 +443,19 @@ export interface Bm25MigrationFs {
 export function importLegacyBm25Json(
 	store: Bm25Store,
 	roundsDir: string,
-	opts: { configuredHostId?: string; hostname?: string; fsImpl?: Pick<typeof fs, "existsSync" | "readFileSync"> } = {},
+	opts: {
+		configuredHostId?: string;
+		hostname?: string;
+		fsImpl?: Pick<typeof fs, "existsSync" | "readFileSync">;
+		/**
+		 * Recovery precedence (PR-177 R2.F1): after a round-file rebuild the
+		 * legacy import runs `absent-only` — it fills only filenames with no
+		 * round-derived row, so round-derived rows are never replaced by stale
+		 * legacy content. The default `replace` keeps the plain first-write
+		 * import semantics (legacy rows are the whole store then).
+		 */
+		mode?: "replace" | "absent-only";
+	} = {},
 ): boolean {
 	const fsImpl = opts.fsImpl ?? fs;
 	// Fast path: the marker makes every call after the first import a no-op
@@ -463,7 +475,9 @@ export function importLegacyBm25Json(
 				length: doc.length,
 				termFrequencies: doc.termFrequencies,
 			}));
-			return store.importDocumentsWithMarker(docs, LEGACY_IMPORT_MARKER, path.basename(candidate));
+			const admitted =
+				opts.mode === "absent-only" ? docs.filter((doc) => store.document(doc.fileName) === undefined) : docs;
+			return store.importDocumentsWithMarker(admitted, LEGACY_IMPORT_MARKER, path.basename(candidate));
 		} catch {
 			// Lost race: the legacy file was claimed/removed between the check
 			// and the read, or another first writer holds the write lock —
@@ -559,12 +573,30 @@ export function loadOrRebuildBm25StoreForRead(
  * later calls a no-op, so a host with no legacy JSON pays only the open.
  * Own-artifact only by construction (D-025): the argument is the rounds
  * directory, never an artifact path.
+ *
+ * Recovery state (PR-177 R2.F1): the opener explicitly handles the absent,
+ * empty, and corrupt artifact — `openBm25Store` discards a corrupt artifact
+ * under the recovery guard (D-033), and an absent or empty store is rebuilt
+ * from the round files BEFORE the incremental upsert, so the first flush
+ * after a loss never starts from zero. Precedence on that recovery path:
+ * the rebuild wins, and the legacy import runs insert-if-absent — it fills
+ * only filenames with no round-derived row, never replacing one. A healthy,
+ * non-empty artifact skips the rebuild entirely.
  */
 export function openBm25StoreWithImport(
 	roundsDir: string,
 	opts: OpenBm25StoreOptions & { fsImpl?: Pick<typeof fs, "existsSync" | "mkdirSync" | "readFileSync"> } = {},
 ): Bm25Store {
+	const fsImpl = opts.fsImpl ?? fs;
 	const store = openBm25Store(roundsDir, opts);
+	const artifactExists = fsImpl.existsSync(ownBm25SqlitePath(roundsDir, opts));
+	if (!artifactExists || store.documentCount === 0) {
+		// The opener's fsImpl seam lacks readdirSync; the rebuild reads the
+		// real rounds directory at the same path.
+		rebuildBm25StoreFromRounds(store, roundsDir, { ...opts, fsImpl: undefined });
+		importLegacyBm25Json(store, roundsDir, { ...opts, fsImpl: undefined, mode: "absent-only" });
+		return store;
+	}
 	importLegacyBm25Json(store, roundsDir, opts);
 	return store;
 }
