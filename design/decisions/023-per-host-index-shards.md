@@ -54,4 +54,3 @@ The coordination costs are unchanged: a rewrite (model migration,
 content-hash migration, prune) must run on every host, and a foreign
 artifact's rows are updated only by the host that owns it (decision 025 as
 amended).
-

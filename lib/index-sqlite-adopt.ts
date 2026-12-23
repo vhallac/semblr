@@ -401,8 +401,8 @@ export function ensureOwnIndexArtifact(
 							`INSERT INTO index_rows (file_path, label, model, vector, embedding_input_hash)
 							 VALUES (?, ?, ?, ?, ?)
 							 ON CONFLICT (file_path, label, model) DO UPDATE SET
-							 	vector = excluded.vector,
-							 	embedding_input_hash = excluded.embedding_input_hash`,
+								vector = excluded.vector,
+								embedding_input_hash = excluded.embedding_input_hash`,
 						).run(
 							row.filePath,
 							label,

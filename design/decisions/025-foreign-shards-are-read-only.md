@@ -39,4 +39,3 @@ The accepted invariants are preserved:
 - **Every rewrite reports the foreign artifacts** it found, with row counts.
 - **Outstanding foreign work is recorded in `index.backlog.json`**, which
   stays excluded from artifact discovery.
-
