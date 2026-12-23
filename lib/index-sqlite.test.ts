@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
 	discoverIndexArtifacts,
 	isSqliteArtifactFilename,
+	metadataFromRow,
 	ownSqliteArtifactPath,
 	resolveIndexArtifacts,
 } from "./index-sqlite.ts";
@@ -25,6 +26,24 @@ function touch(filename: string, content = "x"): string {
 	fs.writeFileSync(filePath, content);
 	return filePath;
 }
+
+describe("metadataFromRow", () => {
+	it("maps legacy model-less rows consistently (PR-174 R10.F1 / issue #62)", () => {
+		expect(metadataFromRow({ file_path: "empty.json:prompt", model: "" })).toEqual({
+			filePath: "empty.json:prompt",
+		});
+		expect(metadataFromRow({ file_path: "null.json:prompt", model: null })).toEqual({
+			filePath: "null.json:prompt",
+		});
+		expect(metadataFromRow({ file_path: "other.json:prompt", model: 42 })).toEqual({
+			filePath: "other.json:prompt",
+		});
+		expect(metadataFromRow({ file_path: "current.json:prompt", model: "current" })).toEqual({
+			filePath: "current.json:prompt",
+			model: "current",
+		});
+	});
+});
 
 describe("isSqliteArtifactFilename", () => {
 	it("accepts per-host SQLite artifact filenames", () => {

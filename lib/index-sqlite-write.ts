@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { load } from "sqlite-vec";
-import { ownSqliteArtifactPath } from "./index-sqlite.ts";
+import { metadataFromRow, ownSqliteArtifactPath } from "./index-sqlite.ts";
 import {
 	discardCorruptArtifactGuarded,
 	isOwnArtifactHealthy,
@@ -107,11 +107,9 @@ function splitLabel(filePath: string): string {
 
 function rowToEntry(row: Record<string, unknown>): IndexEntry {
 	const entry: IndexEntry = {
-		filePath: String(row.file_path),
+		...metadataFromRow(row),
 		vector: JSON.parse(String(row.vector)) as number[],
 	};
-	const model = row.model;
-	if (typeof model === "string" && model !== "") entry.model = model;
 	const hash = row.embedding_input_hash;
 	if (typeof hash === "string" && hash !== "") entry.embeddingInputHash = hash;
 	return entry;
@@ -270,13 +268,11 @@ function rowIndexKey(row: IndexSqliteWriteRow): string {
 }
 
 function storedRowToWriteRow(row: Record<string, unknown>): IndexSqliteWriteRow {
-	const model = row.model;
 	const hash = row.embedding_input_hash;
 	const writeRow: IndexSqliteWriteRow = {
-		filePath: String(row.file_path),
+		...metadataFromRow(row),
 		vector: JSON.parse(String(row.vector)) as number[],
 	};
-	if (typeof model === "string" && model !== "") writeRow.model = model;
 	if (typeof hash === "string" && hash !== "") writeRow.embeddingInputHash = hash;
 	return writeRow;
 }
@@ -431,11 +427,7 @@ export function readIndexSqliteLabelMetadata(
 				   AND (model = '' OR model IS NULL OR model = ?)`,
 			)
 			.all(...filePaths, embeddingModel) as Array<{ file_path: unknown; model: unknown }>;
-		return rows.map((row) => {
-			const entry: IndexEntryMetadata = { filePath: String(row.file_path) };
-			if (typeof row.model === "string" && row.model !== "") entry.model = row.model;
-			return entry;
-		});
+		return rows.map((row) => metadataFromRow(row));
 	} catch (err) {
 		if (/no such table/.test(err instanceof Error ? err.message : String(err))) return [];
 		throw err;

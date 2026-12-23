@@ -3,7 +3,7 @@ import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { load } from "sqlite-vec";
 import { dedupeIndexEntries, indexRoundFileFromPath, indexRowMergeKey } from "./index-io.ts";
-import { type IndexSqliteFs, labelSuffixSql, resolveIndexArtifacts } from "./index-sqlite.ts";
+import { type IndexSqliteFs, labelSuffixSql, metadataFromRow, resolveIndexArtifacts } from "./index-sqlite.ts";
 import { readIndexSqliteRows } from "./index-sqlite-write.ts";
 import type { IndexEntry, IndexEntryMetadata } from "./index-storage.ts";
 
@@ -299,9 +299,7 @@ export function loadIndexSqliteMergedMetadata(
 				.prepare(`SELECT file_path, model FROM "${name}".index_rows ORDER BY rowid`)
 				.all() as Array<{ file_path: unknown; model: unknown }>;
 			for (const row of rows) {
-				const entry: IndexEntryMetadata = { filePath: String(row.file_path) };
-				if (typeof row.model === "string" && row.model !== "") entry.model = row.model;
-				entries.push(entry);
+				entries.push(metadataFromRow(row));
 			}
 		}
 		return opts.dedupe === false ? entries : dedupeIndexEntries(entries);
@@ -721,11 +719,9 @@ function queryOneModel(
 
 function toScoredRow(row: RawQueryRow): ScoredQueryRow {
 	const entry: IndexEntry = {
-		filePath: String(row.file_path),
+		...metadataFromRow(row),
 		vector: JSON.parse(String(row.vector)) as number[],
 	};
-	const model = row.model;
-	if (typeof model === "string" && model !== "") entry.model = model;
 	const hash = row.embedding_input_hash;
 	if (typeof hash === "string" && hash !== "") entry.embeddingInputHash = hash;
 	return {

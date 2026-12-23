@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { resolveHostId } from "./host-id.ts";
+import type { IndexEntryMetadata } from "./index-storage.ts";
 
 /**
  * Per-host SQLite embedding-index artifacts (issue #158, Story A): the
@@ -25,6 +26,17 @@ import { resolveHostId } from "./host-id.ts";
  *   any database; foreign artifacts must never be opened read-write by any
  *   consumer.
  */
+
+/**
+ * Map the shared SQLite metadata columns to their public representation.
+ * Model-less rows (`''`, legacy NULL, and other non-string values) keep an
+ * undefined model; only a non-empty string is propagated (PR-174 R10.F1).
+ */
+export function metadataFromRow(row: { file_path?: unknown; model?: unknown }): IndexEntryMetadata {
+	const entry: IndexEntryMetadata = { filePath: String(row.file_path) };
+	if (typeof row.model === "string" && row.model !== "") entry.model = row.model;
+	return entry;
+}
 
 /**
  * The label suffix of an index row (`:prompt`, `:response`, `:round`,
