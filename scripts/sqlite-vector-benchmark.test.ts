@@ -2,8 +2,19 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { load } from "sqlite-vec";
 import { afterEach, describe, expect, it } from "vitest";
-import { createVerifiedBackup, runSqliteVectorBenchmark, SQLITE_BACKUP_FILENAME } from "./sqlite-vector-benchmark.ts";
+import { queryIndexSqliteRounds } from "../lib/index-sqlite-query.ts";
+import {
+	assertEquivalentRoundResults,
+	compareDerivativeVariants,
+	createVerifiedBackup,
+	FLOAT32_SCORE_TOLERANCE,
+	queryExactBlobRounds,
+	runSqliteVectorBenchmark,
+	SQLITE_BACKUP_FILENAME,
+	selectCachedQueries,
+} from "./sqlite-vector-benchmark.ts";
 
 const dirs: string[] = [];
 const openDatabases: DatabaseSync[] = [];
@@ -63,6 +74,93 @@ function makeWalFixture(): WalFixture {
 	openDatabases.push(guard);
 	if (!fs.existsSync(`${sourcePath}-wal`)) throw new Error("Fixture did not retain committed WAL content");
 	return { root, sourceDir, outputDir, sourcePath };
+}
+
+interface VariantRow {
+	filePath: string;
+	vector: number[];
+	model?: string;
+	label?: string;
+}
+
+function insertRawRows(db: DatabaseSync, rows: readonly VariantRow[]): void {
+	const insert = db.prepare(
+		"INSERT INTO index_rows (file_path, label, model, vector, embedding_input_hash) VALUES (?, ?, ?, ?, ?)",
+	);
+	for (const row of rows) insert.run(row.filePath, row.label ?? "", row.model ?? "", JSON.stringify(row.vector), null);
+}
+
+function writeRawArtifact(filePath: string, rows: readonly VariantRow[]): void {
+	const db = new DatabaseSync(filePath, { allowExtension: true });
+	try {
+		load(db);
+		db.exec(`CREATE TABLE index_rows (
+			file_path TEXT NOT NULL,
+			label TEXT NOT NULL DEFAULT '',
+			model TEXT NOT NULL DEFAULT '',
+			vector TEXT NOT NULL,
+			embedding_input_hash TEXT,
+			PRIMARY KEY (file_path, label, model)
+		)`);
+		insertRawRows(db, rows);
+	} finally {
+		db.close();
+	}
+}
+
+function replaceRawRows(filePath: string, rows: readonly VariantRow[]): void {
+	const db = new DatabaseSync(filePath);
+	try {
+		db.exec("DELETE FROM index_rows");
+		insertRawRows(db, rows);
+	} finally {
+		db.close();
+	}
+}
+
+/** A verified backup plus two derivative artifacts with adversarial retrieval shapes. */
+async function makeVariantFixture(): Promise<{
+	root: string;
+	jsonDir: string;
+	queries: Map<string, number[]>;
+}> {
+	const root = tmpDir();
+	const sourceDir = path.join(root, "source");
+	const backupDir = path.join(root, "backup");
+	const jsonDir = path.join(root, "json");
+	fs.mkdirSync(sourceDir, { recursive: true });
+	fs.mkdirSync(jsonDir, { recursive: true });
+	const sourcePath = path.join(sourceDir, "index.host-a.sqlite");
+	writeRawArtifact(sourcePath, [
+		{ filePath: "rounds/a.json:prompt", label: "prompt", model: "model-a", vector: [0, 1] },
+		// Same merge key as the first row, but a better vector: dedupe must keep rowid 1.
+		{ filePath: "rounds/a.json:prompt", label: "duplicate", model: "model-a", vector: [1, 0] },
+		{ filePath: "rounds/a.json:response", label: "response", model: "model-a", vector: [0.9, 0.1] },
+		{ filePath: "rounds/b.json:prompt", label: "prompt", model: "model-a", vector: [0, 1] },
+		// This row must be skipped by the two-dimensional model-a query.
+		{ filePath: "rounds/c.json:prompt", label: "prompt", model: "model-a", vector: [1, 0, 0] },
+		{ filePath: "rounds/d.json:prompt", label: "prompt", model: "model-b", vector: [1, 0, 0] },
+		// Model-less rows join model-a when it is the configured fallback.
+		{ filePath: "rounds/e.json:prompt", label: "prompt", model: "", vector: [0.8, 0.2] },
+	]);
+	const backup = await createVerifiedBackup(sourcePath, backupDir);
+	const ownPath = path.join(jsonDir, "index.host-a.sqlite");
+	const foreignPath = path.join(jsonDir, "index.host-b.sqlite");
+	fs.copyFileSync(backup.backup, ownPath);
+	fs.copyFileSync(backup.backup, foreignPath);
+	replaceRawRows(foreignPath, [
+		{ filePath: "rounds/a.json:prompt", label: "foreign", model: "model-a", vector: [0, 1] },
+		{ filePath: "rounds/f.json:prompt", label: "prompt", model: "model-a", vector: [0.5, 0.5] },
+		{ filePath: "rounds/g.json:prompt", label: "prompt", model: "model-b", vector: [0, 1, 0] },
+	]);
+	return {
+		root,
+		jsonDir,
+		queries: new Map<string, number[]>([
+			["model-a", [1, 0]],
+			["model-b", [1, 0, 0]],
+		]),
+	};
 }
 
 describe("sqlite vector benchmark backup foundation", () => {
@@ -149,6 +247,105 @@ describe("sqlite vector benchmark backup foundation", () => {
 				},
 			}),
 		).rejects.toThrow(/Source hash changed during backup/);
+	});
+
+	// claim: issue-178-SC-2/1/the-baseline-exercises-production-round-retrieval
+	// claim text: The baseline exercises production round retrieval
+	// scenario: Given a verified derivative containing multiple models, dimensions, labels, and duplicate merge keys, when the baseline returns rounds for fixed cached query vectors, then the observed path is the public production round-level query surface and model filtering, dimension guards, merge-key dedupe, best-row round grouping, and top-k outcomes are recorded.
+	it("selects deterministic cached queries and uses the public production JSON round baseline (SC-2)", async () => {
+		const fixture = await makeVariantFixture();
+		const artifactOpts = { hostname: "host-a", fallbackModel: "model-a" };
+		const first = selectCachedQueries(fixture.jsonDir, artifactOpts);
+		const second = selectCachedQueries(fixture.jsonDir, artifactOpts);
+		expect([...first.queries]).toEqual([...second.queries]);
+		expect(first.identities).toEqual(second.identities);
+		expect(first.queries.get("model-a")).toEqual([0, 1]);
+		expect(first.queries.get("model-b")).toEqual([1, 0, 0]);
+
+		const report = compareDerivativeVariants(fixture.jsonDir, path.join(fixture.root, "blob-baseline"), {
+			...artifactOpts,
+			limit: 6,
+			queries: fixture.queries,
+		});
+		const directBaseline = queryIndexSqliteRounds(fixture.jsonDir, fixture.queries, {
+			...artifactOpts,
+			limit: 6,
+		});
+		expect(report.baseline).toEqual(directBaseline);
+		expect(report.baseline.map((row) => row.roundFile)).toEqual([
+			"rounds/d.json",
+			"rounds/e.json",
+			"rounds/f.json",
+			"rounds/b.json",
+			"rounds/a.json",
+			"rounds/g.json",
+		]);
+		expect(report.baseline.find((row) => row.roundFile === "rounds/a.json")?.label).toBe(":prompt");
+		expect(report.baseline.some((row) => row.roundFile === "rounds/c.json")).toBe(false);
+		expect(report.baseline.some((row) => row.roundFile === "rounds/e.json")).toBe(true);
+	});
+
+	// claim: issue-178-SC-3/1/exact-blob-knn-preserves-baseline-outcomes
+	// claim text: Exact BLOB KNN preserves baseline outcomes
+	// scenario: Given the same verified derivative and cached queries used by the baseline, when exact BLOB KNN returns rounds with a byte-length dimension guard, then returned round IDs match the baseline, scores match within the recorded float32 tolerance, and filtering, dedupe, grouping, and top-k outcomes match the baseline.
+	it("matches exact BLOB KNN IDs, scores, grouping, scope, and top-k (SC-3)", async () => {
+		const fixture = await makeVariantFixture();
+		const artifactOpts = { hostname: "host-a", fallbackModel: "model-a" };
+		const blobDir = path.join(fixture.root, "blob-exact");
+		const report = compareDerivativeVariants(fixture.jsonDir, blobDir, {
+			...artifactOpts,
+			limit: 6,
+			queries: fixture.queries,
+		});
+		expect(report.comparison.equivalent).toBe(true);
+		expect(report.comparison.tolerance).toBe(FLOAT32_SCORE_TOLERANCE);
+		expect(report.comparison.baselineRoundIds).toEqual(report.comparison.exactBlobRoundIds);
+		for (const score of report.comparison.scores) {
+			expect(score.absoluteDelta).not.toBeNull();
+			if (score.absoluteDelta !== null) {
+				expect(score.absoluteDelta).toBeLessThanOrEqual(FLOAT32_SCORE_TOLERANCE);
+			}
+		}
+		expect(report.exactBlob.map((row) => row.roundFile)).toEqual(report.baseline.map((row) => row.roundFile));
+		for (let index = 0; index < report.baseline.length; index += 1) {
+			expect(report.exactBlob[index]?.entry).toEqual(report.baseline[index]?.entry);
+			expect(report.exactBlob[index]?.label).toBe(report.baseline[index]?.label);
+		}
+		expect(report.build.map((item) => item.rowCount)).toEqual([7, 3]);
+		for (const item of report.build) {
+			expect(item.buildTimeMs).toBeGreaterThanOrEqual(0);
+			expect(item.dbBytes).toBeGreaterThan(0);
+		}
+
+		const blob = new DatabaseSync(path.join(blobDir, "index.host-a.sqlite"), { readOnly: true });
+		try {
+			const rows = blob.prepare("SELECT vector, length(vector_blob) AS bytes FROM index_rows").all() as Array<{
+				vector: string;
+				bytes: number;
+			}>;
+			for (const row of rows) expect(Number(row.bytes)).toBe((JSON.parse(row.vector) as number[]).length * 4);
+		} finally {
+			blob.close();
+		}
+
+		const scopeOpts = { ...artifactOpts, limit: 10, scopeRoundFiles: new Set(["rounds/f.json"]) };
+		const scopeBaseline = queryIndexSqliteRounds(fixture.jsonDir, fixture.queries, scopeOpts);
+		const scopeExact = queryExactBlobRounds(blobDir, fixture.queries, scopeOpts);
+		expect(assertEquivalentRoundResults(scopeBaseline, scopeExact).baselineRoundIds).toEqual(["rounds/f.json"]);
+
+		const topOpts = { ...artifactOpts, limit: 3 };
+		const topBaseline = queryIndexSqliteRounds(fixture.jsonDir, fixture.queries, topOpts);
+		const topExact = queryExactBlobRounds(blobDir, fixture.queries, topOpts);
+		expect(assertEquivalentRoundResults(topBaseline, topExact).baselineRoundIds).toEqual([
+			"rounds/d.json",
+			"rounds/e.json",
+			"rounds/f.json",
+		]);
+
+		// A missing round is a named semantic-divergence failure, not a passing comparison.
+		expect(() => assertEquivalentRoundResults(report.baseline, report.exactBlob.slice(1))).toThrow(
+			/Variant semantic divergence/,
+		);
 	});
 
 	it("requires explicit source and output arguments", async () => {
