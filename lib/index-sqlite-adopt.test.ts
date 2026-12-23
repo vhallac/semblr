@@ -264,6 +264,33 @@ describe("SQLite artifact wins over legacy CSV (EXT-2)", () => {
 		expect(fs.existsSync(path.join(tempDir, "index.csv"))).toBe(false);
 	});
 
+	it("readOwnIndexSqlite preserves vectors and hashes for legacy and current models", () => {
+		touchCsv("index.csv", [
+			csvLine([0.1, 0.2], "legacy.json:prompt", "", "hash-legacy"),
+			csvLine([0.3], "current.json:response", "m1", "hash-current"),
+		]);
+		ensureOwnIndexArtifact(tempDir, HOST);
+
+		const rows = readOwnIndexSqlite(tempDir, HOST);
+
+		expect(rows).toHaveLength(2);
+		expect(rows).toEqual(
+			expect.arrayContaining([
+				{
+					filePath: "legacy.json:prompt",
+					vector: [0.1, 0.2],
+					embeddingInputHash: "hash-legacy",
+				},
+				{
+					filePath: "current.json:response",
+					vector: [0.3],
+					model: "m1",
+					embeddingInputHash: "hash-current",
+				},
+			]),
+		);
+	});
+
 	it("the CSV stays byte-identical until conversion commits", () => {
 		const csvPath = touchCsv("index.csv", [csvLine([0.1], "aaa111.json:prompt", "m1")]);
 		const before = fs.readFileSync(csvPath);

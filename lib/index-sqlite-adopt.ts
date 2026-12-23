@@ -4,7 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { load } from "sqlite-vec";
 import { splitVectorIndexMetadata } from "./index-io.ts";
 import { LEGACY_INDEX_FILENAME } from "./index-shards.ts";
-import { ownSqliteArtifactPath } from "./index-sqlite.ts";
+import { metadataFromRow, ownSqliteArtifactPath } from "./index-sqlite.ts";
 import type { RecoveryLockAcquire } from "./index-sqlite-recovery.ts";
 import { discardCorruptArtifactGuarded, isOwnArtifactHealthy } from "./index-sqlite-recovery.ts";
 import type { IndexEntry } from "./index-storage.ts";
@@ -476,11 +476,9 @@ export function readOwnIndexSqlite(roundsDir: string, opts: AdoptAndConvertOptio
 		>[];
 		return rows.map((row) => {
 			const entry: IndexEntry = {
-				filePath: String(row.file_path),
+				...metadataFromRow(row),
 				vector: JSON.parse(String(row.vector)) as number[],
 			};
-			const model = row.model;
-			if (typeof model === "string" && model !== "") entry.model = model;
 			const hash = row.embedding_input_hash;
 			if (typeof hash === "string" && hash !== "") entry.embeddingInputHash = hash;
 			return entry;
