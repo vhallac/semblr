@@ -5,7 +5,7 @@ import { performance } from "node:perf_hooks";
 import { backup, DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { load } from "sqlite-vec";
-import { indexRoundFileFromPath, indexRowMergeKey } from "../lib/index-io.ts";
+import { indexRoundFileFromPath, indexRowMergeKey, indexRowSuffix } from "../lib/index-io.ts";
 import { labelSuffixSql, metadataFromRow, resolveIndexArtifacts } from "../lib/index-sqlite.ts";
 import {
 	type QuerySqliteRoundsOptions,
@@ -159,7 +159,7 @@ export async function createVerifiedBackup(
 
 export const FLOAT32_SCORE_TOLERANCE = 1e-6;
 
-type ArtifactOptions = Pick<
+export type ArtifactOptions = Pick<
 	QuerySqliteRoundsOptions,
 	"configuredHostId" | "hostname" | "fsImpl" | "warn" | "fallbackModel"
 >;
@@ -171,6 +171,7 @@ export interface DerivativeIndexRow {
 	label: string;
 	model: string;
 	vector: number[];
+	embeddingInputHash?: string;
 }
 
 export interface CachedQueryIdentity {
@@ -224,13 +225,16 @@ function readDerivativeRows(roundsDir: string, opts: ArtifactOptions = {}): Deri
 		const db = new DatabaseSync(artifact.path, { readOnly: true });
 		try {
 			const artifactRows = db
-				.prepare("SELECT rowid AS row_id, file_path, label, model, vector FROM index_rows ORDER BY rowid")
+				.prepare(
+					"SELECT rowid AS row_id, file_path, label, model, vector, embedding_input_hash FROM index_rows ORDER BY rowid",
+				)
 				.all() as unknown as Array<{
 				row_id: number | bigint;
 				file_path: unknown;
 				label: unknown;
 				model: unknown;
 				vector: unknown;
+				embedding_input_hash: unknown;
 			}>;
 			for (const row of artifactRows) {
 				rows.push({
@@ -240,6 +244,9 @@ function readDerivativeRows(roundsDir: string, opts: ArtifactOptions = {}): Deri
 					label: typeof row.label === "string" ? row.label : "",
 					model: typeof row.model === "string" ? row.model : "",
 					vector: JSON.parse(String(row.vector)) as number[],
+					...(typeof row.embedding_input_hash === "string" && row.embedding_input_hash !== ""
+						? { embeddingInputHash: row.embedding_input_hash }
+						: {}),
 				});
 			}
 		} finally {
@@ -643,6 +650,709 @@ export function compareDerivativeVariants(
 	const exactBlob = queryExactBlobRounds(outputDirectory, selection.queries, queryOpts);
 	const comparison = assertEquivalentRoundResults(baseline, exactBlob, tolerance);
 	return { selection, build, baseline, exactBlob, comparison };
+}
+
+export interface DiskAnnSettings {
+	quantizer: "binary" | "int8";
+	nNeighbors: number;
+	searchListSize: number;
+}
+
+export type DiskAnnBuildOptions = ArtifactOptions & {
+	settings?: Partial<DiskAnnSettings>;
+	fallbackToInt8?: boolean;
+};
+
+export interface DiskAnnBlocker {
+	phase: "create" | "query" | "proof";
+	artifact: string;
+	partition?: string;
+	model?: string;
+	dimension?: number;
+	requestedSettings: DiskAnnSettings;
+	actualSettings?: DiskAnnSettings;
+	error: string;
+}
+
+export interface DiskAnnPartitionEvidence {
+	artifact: string;
+	partition: string;
+	table: string;
+	model: string;
+	dimension: number;
+	requestedSettings: DiskAnnSettings;
+	settings: DiskAnnSettings;
+	rowCount: number;
+}
+
+export interface DiskAnnBuildEvidence {
+	artifact: string;
+	source: string;
+	output: string;
+	buildTimeMs: number;
+	dbBytes: number;
+	rowCount: number;
+	partitions: DiskAnnPartitionEvidence[];
+}
+
+export interface DiskAnnBuildReport {
+	requestedSettings: DiskAnnSettings;
+	build: DiskAnnBuildEvidence[];
+	blockers: DiskAnnBlocker[];
+}
+
+export interface DiskAnnProofEvidence {
+	table: string;
+	schemaSql: string | null;
+	queryPlan: Array<{ detail: string }>;
+	shadow: Array<{ table: string; rowCount: number | null; error?: string }>;
+	state: Array<{ key: string; value: unknown }>;
+	stateError?: string;
+}
+
+export interface DiskAnnQueryEvidence {
+	artifact: string;
+	partition: string;
+	model: string;
+	dimension: number;
+	requestedSettings: DiskAnnSettings;
+	settings: DiskAnnSettings;
+	proof: DiskAnnProofEvidence;
+	returnedRowIds: number[];
+	mappedSourceRowIds: number[];
+}
+
+export interface DiskAnnQueryReport {
+	rounds: ScoredIndexRound[];
+	evidence: DiskAnnQueryEvidence[];
+	blockers: DiskAnnBlocker[];
+}
+
+export interface DiskAnnScoreComparison {
+	roundFile: string;
+	baselineSimilarity: number;
+	annSimilarity: number | null;
+	absoluteDelta: number | null;
+}
+
+export interface DiskAnnComparison {
+	k: number;
+	baselineRoundIds: string[];
+	annRoundIds: string[];
+	recallAtK: number;
+	rankingDivergence: number;
+	orderDivergence: boolean;
+	scores: DiskAnnScoreComparison[];
+	differences: string[];
+}
+
+export interface DiskAnnVariantOptions extends QuerySqliteRoundsOptions {
+	queries?: ReadonlyMap<string, number[]>;
+	settings?: Partial<DiskAnnSettings>;
+	fallbackToInt8?: boolean;
+}
+
+export interface DiskAnnVariantReport {
+	selection: CachedQuerySelection;
+	requestedSettings: DiskAnnSettings;
+	build: DiskAnnBuildEvidence[];
+	baseline: ScoredIndexRound[];
+	ann: ScoredIndexRound[];
+	comparison: DiskAnnComparison;
+	queryEvidence: DiskAnnQueryEvidence[];
+	blockers: DiskAnnBlocker[];
+}
+
+const DEFAULT_DISKANN_SETTINGS: DiskAnnSettings = {
+	quantizer: "binary",
+	nNeighbors: 72,
+	searchListSize: 128,
+};
+const DISKANN_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+function errorMessage(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
+
+function resolveDiskAnnSettings(settings?: Partial<DiskAnnSettings>): DiskAnnSettings {
+	return {
+		quantizer: settings?.quantizer ?? DEFAULT_DISKANN_SETTINGS.quantizer,
+		nNeighbors: settings?.nNeighbors ?? DEFAULT_DISKANN_SETTINGS.nNeighbors,
+		searchListSize: settings?.searchListSize ?? DEFAULT_DISKANN_SETTINGS.searchListSize,
+	};
+}
+
+function makeDiskAnnBlocker(
+	phase: DiskAnnBlocker["phase"],
+	artifact: string,
+	requestedSettings: DiskAnnSettings,
+	error: unknown,
+	context: Pick<DiskAnnBlocker, "partition" | "model" | "dimension" | "actualSettings"> = {},
+): DiskAnnBlocker {
+	return { phase, artifact, requestedSettings, error: errorMessage(error), ...context };
+}
+
+function assertDiskAnnSettings(settings: DiskAnnSettings): void {
+	if (settings.quantizer !== "binary" && settings.quantizer !== "int8") {
+		throw new Error(`Unsupported DiskANN quantizer: ${String(settings.quantizer)}`);
+	}
+	if (!Number.isInteger(settings.nNeighbors) || settings.nNeighbors <= 0 || settings.nNeighbors % 8 !== 0) {
+		throw new Error(`DiskANN n_neighbors must be a positive multiple of 8: ${settings.nNeighbors}`);
+	}
+	if (!Number.isInteger(settings.searchListSize) || settings.searchListSize <= 0) {
+		throw new Error(`DiskANN search_list_size must be a positive integer: ${settings.searchListSize}`);
+	}
+}
+
+/** Capture the measured query plan and all available vec0 shadow/state statistics. */
+export function captureDiskAnnProof(
+	db: DatabaseSync,
+	table: string,
+	querySql: string,
+	queryArgs: unknown[] = [],
+): DiskAnnProofEvidence {
+	if (!DISKANN_IDENTIFIER.test(table)) throw new Error(`Unsafe DiskANN table identifier: ${table}`);
+	const schema = db.prepare("SELECT sql FROM sqlite_master WHERE name = ?").get(table) as
+		| { sql?: unknown }
+		| undefined;
+	const queryPlan = db.prepare(`EXPLAIN QUERY PLAN ${querySql}`).all(...(queryArgs as [])) as unknown as Array<{
+		detail: unknown;
+	}>;
+	const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as unknown as Array<{
+		name: unknown;
+	}>;
+	const shadow: DiskAnnProofEvidence["shadow"] = [];
+	for (const row of tables) {
+		const name = String(row.name);
+		if (!name.startsWith(`${table}_`)) continue;
+		try {
+			const count = db.prepare(`SELECT COUNT(*) AS count FROM "${name}"`).get() as { count: number | bigint };
+			shadow.push({ table: name, rowCount: Number(count.count) });
+		} catch (error) {
+			shadow.push({ table: name, rowCount: null, error: errorMessage(error) });
+		}
+	}
+	let state: DiskAnnProofEvidence["state"] = [];
+	let stateError: string | undefined;
+	if (shadow.some((row) => row.table === `${table}_info`)) {
+		try {
+			state = db.prepare(`SELECT key, value FROM "${table}_info"`).all() as unknown as DiskAnnProofEvidence["state"];
+		} catch (error) {
+			stateError = errorMessage(error);
+		}
+	}
+	return {
+		table,
+		schemaSql: typeof schema?.sql === "string" ? schema.sql : null,
+		queryPlan: queryPlan.map((row) => ({ detail: String(row.detail) })),
+		shadow,
+		state,
+		...(stateError === undefined ? {} : { stateError }),
+	};
+}
+
+/** Reject exact/unindexed vec0 and any proof without plan plus DiskANN shadow/state evidence. */
+export function validateDiskAnnProof(proof: DiskAnnProofEvidence): void {
+	const schema = proof.schemaSql ?? "";
+	if (!/\bvec0\b/i.test(schema) || !/\bINDEXED\s+BY\s+diskann\s*\(/i.test(schema)) {
+		throw new Error(`ANN proof rejected: ${proof.table} is not a DiskANN-indexed vec0 table`);
+	}
+	// ann-proof mutation target: query plan plus DiskANN shadow/state statistics.
+	if (
+		proof.queryPlan.length === 0 ||
+		!proof.queryPlan.some((row) => row.detail.toUpperCase().includes("VIRTUAL TABLE")) ||
+		!proof.shadow.some((row) => row.table === `${proof.table}_diskann_nodes00`) ||
+		!proof.state.some((row) => row.key === "diskann_medoid_00")
+	) {
+		throw new Error(`ANN proof rejected: missing query-plan/statistics evidence for ${proof.table}`);
+	}
+}
+
+function diskAnnPartitionName(artifact: string, model: string, dimension: number): string {
+	return JSON.stringify([artifact, model, dimension]);
+}
+
+/** Build disposable, explicitly partitioned DiskANN cosine tables with durable source-row mappings. */
+export function buildDiskAnnVariants(
+	roundsDir: string,
+	outputDirectory: string,
+	opts: DiskAnnBuildOptions = {},
+): DiskAnnBuildReport {
+	const { source, output } = validateDerivativeOutput(roundsDir, outputDirectory);
+	const requestedSettings = resolveDiskAnnSettings(opts.settings);
+	const fallbackToInt8 = opts.fallbackToInt8 ?? true;
+	const fsImpl = opts.fsImpl ?? fs;
+	const { artifacts } = resolveIndexArtifacts(source, opts);
+	const queryable = artifacts
+		.filter((artifact) => artifact.ownership !== "legacy" && fsImpl.existsSync(artifact.path))
+		.sort((a, b) => a.name.localeCompare(b.name));
+	const rows = readDerivativeRows(source, opts);
+	fs.mkdirSync(output, { recursive: true });
+	const build: DiskAnnBuildEvidence[] = [];
+	const blockers: DiskAnnBlocker[] = [];
+
+	for (const artifact of queryable) {
+		const destination = path.join(output, artifact.name);
+		const started = performance.now();
+		let connection: DatabaseSync | undefined;
+		const partitions: DiskAnnPartitionEvidence[] = [];
+		let rowCount = 0;
+		try {
+			const db = new DatabaseSync(destination, { allowExtension: true });
+			connection = db;
+			load(db);
+			db.exec(`CREATE TABLE diskann_partitions (
+				name TEXT PRIMARY KEY,
+				artifact TEXT NOT NULL,
+				model TEXT NOT NULL,
+				dimension INTEGER NOT NULL,
+				vector_table TEXT NOT NULL,
+				requested_settings TEXT NOT NULL,
+				settings TEXT NOT NULL,
+				row_count INTEGER NOT NULL
+			);
+			CREATE TABLE diskann_map (
+				partition TEXT NOT NULL,
+				vector_id INTEGER NOT NULL,
+				source_artifact TEXT NOT NULL,
+				source_rowid INTEGER NOT NULL,
+				file_path TEXT NOT NULL,
+				label TEXT NOT NULL,
+				model TEXT NOT NULL,
+				vector TEXT NOT NULL,
+				embedding_input_hash TEXT,
+				PRIMARY KEY (partition, vector_id),
+				UNIQUE (partition, source_rowid)
+			)`);
+			const artifactRows = rows.filter((row) => row.artifact === artifact.name);
+			rowCount = artifactRows.length;
+			const groups = new Map<string, { model: string; dimension: number; rows: DerivativeIndexRow[] }>();
+			for (const row of artifactRows) {
+				const model = row.model === "" ? (opts.fallbackModel ?? "") : row.model;
+				const key = JSON.stringify([model, row.vector.length]);
+				const group = groups.get(key);
+				if (group === undefined) groups.set(key, { model, dimension: row.vector.length, rows: [row] });
+				else group.rows.push(row);
+			}
+			let partitionIndex = 0;
+			for (const group of groups.values()) {
+				const table = `ann_${partitionIndex++}`;
+				const partition = diskAnnPartitionName(artifact.name, group.model, group.dimension);
+				const actualSettings = { ...requestedSettings };
+				if (actualSettings.quantizer === "binary" && group.dimension % 8 !== 0 && fallbackToInt8) {
+					actualSettings.quantizer = "int8";
+				}
+				try {
+					assertDiskAnnSettings(actualSettings);
+					db.exec(`CREATE VIRTUAL TABLE "${table}" USING vec0(
+						id integer primary key,
+						embedding float[${group.dimension}] distance_metric=cosine
+						INDEXED BY diskann(
+							neighbor_quantizer=${actualSettings.quantizer},
+							n_neighbors=${actualSettings.nNeighbors},
+							search_list_size=${actualSettings.searchListSize}
+						)
+					)`);
+					const insertVector = db.prepare(`INSERT INTO "${table}"(id, embedding) VALUES (?, vec_f32(?))`);
+					const insertMap = db.prepare(`INSERT INTO diskann_map
+						(partition, vector_id, source_artifact, source_rowid, file_path, label, model, vector, embedding_input_hash)
+						VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+					for (const row of group.rows) {
+						const vector = JSON.stringify(row.vector);
+						insertVector.run(BigInt(row.rowId), vector);
+						insertMap.run(
+							partition,
+							BigInt(row.rowId),
+							artifact.name,
+							BigInt(row.rowId),
+							row.filePath,
+							row.label,
+							row.model,
+							vector,
+							row.embeddingInputHash ?? null,
+						);
+					}
+					db.prepare(`INSERT INTO diskann_partitions
+						(name, artifact, model, dimension, vector_table, requested_settings, settings, row_count)
+						VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(
+						partition,
+						artifact.name,
+						group.model,
+						group.dimension,
+						table,
+						JSON.stringify(requestedSettings),
+						JSON.stringify(actualSettings),
+						group.rows.length,
+					);
+					partitions.push({
+						artifact: artifact.name,
+						partition,
+						table,
+						model: group.model,
+						dimension: group.dimension,
+						requestedSettings: { ...requestedSettings },
+						settings: { ...actualSettings },
+						rowCount: group.rows.length,
+					});
+				} catch (error) {
+					try {
+						db.exec(`DROP TABLE IF EXISTS "${table}"`);
+						db.prepare("DELETE FROM diskann_map WHERE partition = ?").run(partition);
+						db.prepare("DELETE FROM diskann_partitions WHERE name = ?").run(partition);
+					} catch {
+						// Preserve the original creation error as the blocker evidence.
+					}
+					blockers.push(
+						makeDiskAnnBlocker("create", artifact.name, requestedSettings, error, {
+							partition,
+							model: group.model,
+							dimension: group.dimension,
+							actualSettings: { ...actualSettings },
+						}),
+					);
+				}
+			}
+		} catch (error) {
+			blockers.push(makeDiskAnnBlocker("create", artifact.name, requestedSettings, error));
+		} finally {
+			connection?.close();
+		}
+		if (fs.existsSync(destination)) {
+			build.push({
+				artifact: artifact.name,
+				source: artifact.path,
+				output: destination,
+				buildTimeMs: performance.now() - started,
+				dbBytes: fs.statSync(destination).size,
+				rowCount,
+				partitions,
+			});
+		}
+	}
+	return { requestedSettings, build, blockers };
+}
+
+interface StoredDiskAnnPartition {
+	name: string;
+	artifact: string;
+	model: string;
+	dimension: number;
+	vectorTable: string;
+	requestedSettings: DiskAnnSettings;
+	settings: DiskAnnSettings;
+	rowCount: number;
+}
+
+interface DiskAnnMapRow {
+	vector_id: unknown;
+	source_rowid: unknown;
+	file_path: unknown;
+	label: unknown;
+	model: unknown;
+	vector: unknown;
+	embedding_input_hash: unknown;
+}
+
+function readStoredDiskAnnPartitions(db: DatabaseSync): StoredDiskAnnPartition[] {
+	const rows = db
+		.prepare(`SELECT name, artifact, model, dimension, vector_table, requested_settings, settings, row_count
+			FROM diskann_partitions ORDER BY name`)
+		.all() as unknown as Array<Record<string, unknown>>;
+	return rows.map((row) => ({
+		name: String(row.name),
+		artifact: String(row.artifact),
+		model: String(row.model),
+		dimension: Number(row.dimension),
+		vectorTable: String(row.vector_table),
+		requestedSettings: JSON.parse(String(row.requested_settings)) as DiskAnnSettings,
+		settings: JSON.parse(String(row.settings)) as DiskAnnSettings,
+		rowCount: Number(row.row_count),
+	}));
+}
+
+function toDiskAnnCandidate(row: DiskAnnMapRow, distance: unknown, srcOrder: number): BlobRoundCandidate {
+	const filePath = String(row.file_path);
+	const entry: ScoredIndexRound["entry"] = {
+		...metadataFromRow({ file_path: filePath, model: row.model }),
+		vector: JSON.parse(String(row.vector)) as number[],
+	};
+	const hash = row.embedding_input_hash;
+	if (typeof hash === "string" && hash !== "") entry.embeddingInputHash = hash;
+	return {
+		roundFile: indexRoundFileFromPath(filePath),
+		label: indexRowSuffix(filePath),
+		similarity: 1 - Number(distance),
+		entry,
+		srcOrder,
+		srcRowId: Number(row.source_rowid),
+	};
+}
+
+function readDiskAnnMap(db: DatabaseSync, partition: string): Map<number, DiskAnnMapRow> {
+	const rows = db
+		.prepare(`SELECT vector_id, source_rowid, file_path, label, model, vector, embedding_input_hash
+			FROM diskann_map WHERE partition = ?`)
+		.all(partition) as unknown as DiskAnnMapRow[];
+	return new Map(rows.map((row) => [Number(row.vector_id), row]));
+}
+
+/** Query only DiskANN partitions; proof or query failures become blockers, never exact-KNN fallback. */
+export function queryDiskAnnRounds(
+	roundsDir: string,
+	queryVectorsByModel: ReadonlyMap<string, number[]>,
+	opts: QuerySqliteRoundsOptions,
+): DiskAnnQueryReport {
+	const report: DiskAnnQueryReport = { rounds: [], evidence: [], blockers: [] };
+	if (opts.limit <= 0 || queryVectorsByModel.size === 0) return report;
+	const fsImpl = opts.fsImpl ?? fs;
+	const { artifacts } = resolveIndexArtifacts(roundsDir, opts);
+	const queryable = artifacts
+		.filter((artifact) => artifact.ownership !== "legacy" && fsImpl.existsSync(artifact.path))
+		.sort((a, b) => a.name.localeCompare(b.name));
+	const candidatesByModel = new Map<string, BlobRoundCandidate[]>();
+	const bestByRound = new Map<string, BlobRoundCandidate>();
+
+	for (const [srcOrder, artifact] of queryable.entries()) {
+		let connection: DatabaseSync | undefined;
+		try {
+			connection = new DatabaseSync(artifact.path, { readOnly: true, allowExtension: true });
+			load(connection);
+		} catch (error) {
+			report.blockers.push(makeDiskAnnBlocker("query", artifact.name, { ...DEFAULT_DISKANN_SETTINGS }, error));
+			continue;
+		}
+		const db = connection;
+		if (db === undefined) continue;
+		try {
+			let partitions: StoredDiskAnnPartition[];
+			try {
+				partitions = readStoredDiskAnnPartitions(db);
+			} catch (error) {
+				report.blockers.push(makeDiskAnnBlocker("query", artifact.name, { ...DEFAULT_DISKANN_SETTINGS }, error));
+				continue;
+			}
+			for (const partition of partitions) {
+				for (const [model, queryVector] of queryVectorsByModel) {
+					if (partition.model !== model || partition.dimension !== queryVector.length) continue;
+					if (!DISKANN_IDENTIFIER.test(partition.vectorTable)) {
+						report.blockers.push(
+							makeDiskAnnBlocker(
+								"proof",
+								artifact.name,
+								partition.requestedSettings,
+								"Unsafe vector table identifier",
+								{
+									partition: partition.name,
+									model,
+									dimension: partition.dimension,
+									actualSettings: partition.settings,
+								},
+							),
+						);
+						continue;
+					}
+					const querySql = `SELECT id, distance FROM "${partition.vectorTable}" WHERE embedding MATCH ? AND k = ${opts.limit}`;
+					let proof: DiskAnnProofEvidence;
+					try {
+						proof = captureDiskAnnProof(db, partition.vectorTable, querySql, [JSON.stringify(queryVector)]);
+						validateDiskAnnProof(proof);
+					} catch (error) {
+						report.blockers.push(
+							makeDiskAnnBlocker("proof", artifact.name, partition.requestedSettings, error, {
+								partition: partition.name,
+								model,
+								dimension: partition.dimension,
+								actualSettings: partition.settings,
+							}),
+						);
+						continue;
+					}
+					let rows: Array<{ id: unknown; distance: unknown }>;
+					let mapped: Map<number, DiskAnnMapRow>;
+					try {
+						rows = db.prepare(querySql).all(JSON.stringify(queryVector)) as unknown as Array<{
+							id: unknown;
+							distance: unknown;
+						}>;
+						mapped = readDiskAnnMap(db, partition.name);
+					} catch (error) {
+						report.blockers.push(
+							makeDiskAnnBlocker("query", artifact.name, partition.requestedSettings, error, {
+								partition: partition.name,
+								model,
+								dimension: partition.dimension,
+								actualSettings: partition.settings,
+							}),
+						);
+						continue;
+					}
+					const returnedRowIds = rows.map((row) => Number(row.id));
+					const mappedSourceRowIds: number[] = [];
+					const candidates: BlobRoundCandidate[] = [];
+					for (const row of rows) {
+						const mapRow = mapped.get(Number(row.id));
+						if (mapRow === undefined) {
+							report.blockers.push(
+								makeDiskAnnBlocker(
+									"query",
+									artifact.name,
+									partition.requestedSettings,
+									`Unmapped DiskANN rowid: ${String(row.id)}`,
+									{
+										partition: partition.name,
+										model,
+										dimension: partition.dimension,
+										actualSettings: partition.settings,
+									},
+								),
+							);
+							continue;
+						}
+						mappedSourceRowIds.push(Number(mapRow.source_rowid));
+						candidates.push(toDiskAnnCandidate(mapRow, row.distance, srcOrder));
+					}
+					report.evidence.push({
+						artifact: artifact.name,
+						partition: partition.name,
+						model,
+						dimension: partition.dimension,
+						requestedSettings: partition.requestedSettings,
+						settings: partition.settings,
+						proof,
+						returnedRowIds,
+						mappedSourceRowIds,
+					});
+					const modelCandidates = candidatesByModel.get(model) ?? [];
+					modelCandidates.push(...candidates);
+					candidatesByModel.set(model, modelCandidates);
+				}
+			}
+		} finally {
+			db.close();
+		}
+	}
+
+	for (const candidates of candidatesByModel.values()) {
+		const deduped = new Map<string, BlobRoundCandidate>();
+		for (const candidate of candidates) {
+			if (opts.scopeRoundFiles !== undefined && !opts.scopeRoundFiles.has(candidate.roundFile)) continue;
+			const key = indexRowMergeKey(candidate.entry.filePath, candidate.entry.model);
+			const existing = deduped.get(key);
+			if (
+				existing === undefined ||
+				candidate.srcOrder < existing.srcOrder ||
+				(candidate.srcOrder === existing.srcOrder && candidate.srcRowId < existing.srcRowId)
+			) {
+				deduped.set(key, candidate);
+			}
+		}
+		const bestForModel = new Map<string, BlobRoundCandidate>();
+		for (const candidate of deduped.values()) {
+			const existing = bestForModel.get(candidate.roundFile);
+			if (
+				existing === undefined ||
+				candidate.similarity > existing.similarity ||
+				(candidate.similarity === existing.similarity &&
+					(candidate.srcOrder < existing.srcOrder ||
+						(candidate.srcOrder === existing.srcOrder && candidate.srcRowId < existing.srcRowId)))
+			) {
+				bestForModel.set(candidate.roundFile, candidate);
+			}
+		}
+		for (const candidate of bestForModel.values()) {
+			const existing = bestByRound.get(candidate.roundFile);
+			if (existing === undefined || candidate.similarity > existing.similarity)
+				bestByRound.set(candidate.roundFile, candidate);
+		}
+	}
+	const candidates = [...bestByRound.values()];
+	scoringSort(candidates);
+	report.rounds = candidates.slice(0, opts.limit).map(({ roundFile, label, similarity, entry }) => ({
+		roundFile,
+		label,
+		similarity,
+		entry,
+	}));
+	return report;
+}
+
+/** Recall and same-position ranking divergence against the production JSON baseline. */
+export function compareDiskAnnResults(
+	baseline: readonly ScoredIndexRound[],
+	ann: readonly ScoredIndexRound[],
+	k = baseline.length,
+): DiskAnnComparison {
+	const limit = Math.max(0, Math.floor(k));
+	const baselineTop = baseline.slice(0, limit);
+	const annTop = ann.slice(0, limit);
+	const baselineRoundIds = baselineTop.map((row) => row.roundFile);
+	const annRoundIds = annTop.map((row) => row.roundFile);
+	const baselineSet = new Set(baselineRoundIds);
+	const annSet = new Set(annRoundIds);
+	const hits = annRoundIds.filter((roundFile) => baselineSet.has(roundFile)).length;
+	const recallAtK = baselineRoundIds.length === 0 ? 1 : hits / baselineRoundIds.length;
+	const comparedLength = Math.max(baselineRoundIds.length, annRoundIds.length);
+	let samePosition = 0;
+	for (let index = 0; index < comparedLength; index += 1) {
+		if (baselineRoundIds[index] !== undefined && baselineRoundIds[index] === annRoundIds[index]) samePosition += 1;
+	}
+	const rankingDivergence = comparedLength === 0 ? 0 : 1 - samePosition / comparedLength;
+	const annByRound = new Map(annTop.map((row) => [row.roundFile, row]));
+	const scores = baselineTop.map((row) => {
+		const other = annByRound.get(row.roundFile);
+		return {
+			roundFile: row.roundFile,
+			baselineSimilarity: row.similarity,
+			annSimilarity: other?.similarity ?? null,
+			absoluteDelta: other === undefined ? null : Math.abs(row.similarity - other.similarity),
+		};
+	});
+	const differences: string[] = [];
+	const orderDivergence = baselineRoundIds.join("\0") !== annRoundIds.join("\0");
+	if (orderDivergence) differences.push("round ID/order divergence");
+	for (const roundFile of baselineRoundIds)
+		if (!annSet.has(roundFile)) differences.push(`missing ANN round: ${roundFile}`);
+	for (const roundFile of annRoundIds)
+		if (!baselineSet.has(roundFile)) differences.push(`unexpected ANN round: ${roundFile}`);
+	return {
+		k: limit,
+		baselineRoundIds,
+		annRoundIds,
+		recallAtK,
+		rankingDivergence,
+		orderDivergence,
+		scores,
+		differences,
+	};
+}
+
+/** Build and query a disposable DiskANN variant, retaining all proof and blocker evidence. */
+export function compareDiskAnnVariant(
+	jsonRoundsDir: string,
+	outputDirectory: string,
+	opts: DiskAnnVariantOptions,
+): DiskAnnVariantReport {
+	const { queries: suppliedQueries, settings, fallbackToInt8, ...queryOpts } = opts;
+	const buildReport = buildDiskAnnVariants(jsonRoundsDir, outputDirectory, {
+		...queryOpts,
+		settings,
+		fallbackToInt8,
+	});
+	const selection: CachedQuerySelection = suppliedQueries
+		? { queries: suppliedQueries, identities: [] }
+		: selectCachedQueries(jsonRoundsDir, queryOpts);
+	const baseline = queryIndexSqliteRounds(jsonRoundsDir, selection.queries, queryOpts);
+	const annReport = queryDiskAnnRounds(outputDirectory, selection.queries, queryOpts);
+	return {
+		selection,
+		requestedSettings: buildReport.requestedSettings,
+		build: buildReport.build,
+		baseline,
+		ann: annReport.rounds,
+		comparison: compareDiskAnnResults(baseline, annReport.rounds, queryOpts.limit),
+		queryEvidence: annReport.evidence,
+		blockers: [...buildReport.blockers, ...annReport.blockers],
+	};
 }
 
 function parseArgs(args: readonly string[]): { source: string; output: string } {

@@ -7,13 +7,17 @@ import { afterEach, describe, expect, it } from "vitest";
 import { queryIndexSqliteRounds } from "../lib/index-sqlite-query.ts";
 import {
 	assertEquivalentRoundResults,
+	captureDiskAnnProof,
 	compareDerivativeVariants,
+	compareDiskAnnResults,
+	compareDiskAnnVariant,
 	createVerifiedBackup,
 	FLOAT32_SCORE_TOLERANCE,
 	queryExactBlobRounds,
 	runSqliteVectorBenchmark,
 	SQLITE_BACKUP_FILENAME,
 	selectCachedQueries,
+	validateDiskAnnProof,
 } from "./sqlite-vector-benchmark.ts";
 
 const dirs: string[] = [];
@@ -159,6 +163,35 @@ async function makeVariantFixture(): Promise<{
 		queries: new Map<string, number[]>([
 			["model-a", [1, 0]],
 			["model-b", [1, 0, 0]],
+		]),
+	};
+}
+
+function makeDiskAnnFixture(): { root: string; jsonDir: string; queries: Map<string, number[]> } {
+	const root = tmpDir();
+	const jsonDir = path.join(root, "json");
+	fs.mkdirSync(jsonDir, { recursive: true });
+	const v8 = (first: number, second = 0): number[] => [first, second, 0, 0, 0, 0, 0, 0];
+	const v16 = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+	writeRawArtifact(path.join(jsonDir, "index.host-a.sqlite"), [
+		{ filePath: "rounds/a.json:prompt", label: "prompt", model: "model-a", vector: v8(1) },
+		{ filePath: "rounds/a.json:response", label: "response", model: "model-a", vector: v8(0.9, 0.1) },
+		{ filePath: "rounds/b.json:prompt", label: "prompt", model: "model-a", vector: v8(0, 1) },
+		{ filePath: "rounds/c.json:prompt", label: "prompt", model: "model-a", vector: v8(0.8, 0.2) },
+		{ filePath: "rounds/fallback.json:prompt", label: "prompt", model: "", vector: v8(0.7, 0.3) },
+		{ filePath: "rounds/odd.json:prompt", label: "prompt", model: "model-a", vector: [1, 0, 0] },
+		{ filePath: "rounds/b16.json:prompt", label: "prompt", model: "model-b", vector: v16 },
+	]);
+	writeRawArtifact(path.join(jsonDir, "index.host-b.sqlite"), [
+		{ filePath: "rounds/a.json:prompt", label: "foreign", model: "model-a", vector: v8(1) },
+		{ filePath: "rounds/d.json:prompt", label: "prompt", model: "model-a", vector: v8(0.6, 0.4) },
+	]);
+	return {
+		root,
+		jsonDir,
+		queries: new Map<string, number[]>([
+			["model-a", v8(1)],
+			["model-b", v16],
 		]),
 	};
 }
@@ -346,6 +379,102 @@ describe("sqlite vector benchmark backup foundation", () => {
 		expect(() => assertEquivalentRoundResults(report.baseline, report.exactBlob.slice(1))).toThrow(
 			/Variant semantic divergence/,
 		);
+	});
+
+	// claim: issue-178-SC-4/1/ann-evidence-proves-approximate-retrieval-and-measures-divergence
+	// claim text: ANN evidence proves approximate retrieval and measures divergence
+	// scenario: Given a derivative with a durable mapping to source row keys, when the ANN variant returns rounds, then query-plan or statistics evidence distinguishes ANN from a full scan and recall at k and ranking divergence against the baseline are reported.
+	it("builds mapped DiskANN partitions and reports proof, recall, and ranking divergence (SC-4)", () => {
+		const fixture = makeDiskAnnFixture();
+		const outputDir = path.join(fixture.root, "diskann");
+		const report = compareDiskAnnVariant(fixture.jsonDir, outputDir, {
+			hostname: "host-a",
+			fallbackModel: "model-a",
+			limit: 4,
+			queries: fixture.queries,
+			settings: { quantizer: "binary", nNeighbors: 8, searchListSize: 16 },
+		});
+
+		expect(report.blockers).toEqual([]);
+		expect(report.build.map((item) => item.rowCount)).toEqual([7, 2]);
+		const partitions = report.build.flatMap((item) => item.partitions);
+		expect(partitions).toHaveLength(4);
+		expect(partitions.find((item) => item.dimension === 3)?.settings.quantizer).toBe("int8");
+		for (const partition of partitions) {
+			expect(partition.requestedSettings).toEqual({ quantizer: "binary", nNeighbors: 8, searchListSize: 16 });
+			expect(partition.settings.nNeighbors).toBe(8);
+			expect(partition.settings.searchListSize).toBe(16);
+		}
+		expect(report.queryEvidence.length).toBeGreaterThan(0);
+		expect(report.ann.length).toBeGreaterThan(0);
+		for (const evidence of report.queryEvidence) {
+			expect(evidence.proof.queryPlan.length).toBeGreaterThan(0);
+			expect(evidence.proof.shadow.some((row) => row.table === `${evidence.proof.table}_diskann_nodes00`)).toBe(
+				true,
+			);
+			expect(evidence.proof.state.some((row) => row.key === "diskann_medoid_00")).toBe(true);
+			expect(evidence.mappedSourceRowIds).toHaveLength(evidence.returnedRowIds.length);
+		}
+		const firstProof = report.queryEvidence[0]?.proof;
+		if (firstProof === undefined) throw new Error("Missing DiskANN proof evidence");
+		expect(() => validateDiskAnnProof({ ...firstProof, queryPlan: [], shadow: [], state: [] })).toThrow(
+			/missing query-plan\/statistics evidence/,
+		);
+
+		const missing = compareDiskAnnResults(report.baseline, report.baseline.slice(1), 4);
+		expect(missing.recallAtK).toBeLessThan(1);
+		expect(missing.rankingDivergence).toBeGreaterThan(0);
+		expect(report.comparison.recallAtK).toBeGreaterThanOrEqual(0);
+		expect(report.comparison.recallAtK).toBeLessThanOrEqual(1);
+		expect(report.comparison.rankingDivergence).toBeGreaterThanOrEqual(0);
+		expect(report.comparison.rankingDivergence).toBeLessThanOrEqual(1);
+
+		const db = new DatabaseSync(path.join(outputDir, "index.host-a.sqlite"), { readOnly: true });
+		openDatabases.push(db);
+		const mappings = db
+			.prepare("SELECT source_rowid, file_path, model FROM diskann_map ORDER BY source_rowid")
+			.all() as Array<{ source_rowid: number; file_path: string; model: string }>;
+		expect(mappings).toHaveLength(7);
+		expect(mappings[0]).toMatchObject({ source_rowid: 1, file_path: "rounds/a.json:prompt", model: "model-a" });
+		const schema = db.prepare("SELECT sql FROM sqlite_master WHERE name = 'ann_0'").get() as { sql: string };
+		expect(schema.sql).not.toMatch(/metadata|partition key/i);
+	});
+
+	// claim: issue-178-EXT-2/1/unavailable-or-unproven-ann-is-reported-as-a-blocker
+	// claim text: Unavailable or unproven ANN is reported as a blocker
+	// scenario: Given ANN creation, querying, or proof of use fails, when the harness finishes the ANN variant, then the report records the blocker and its evidence and no exact KNN result is labeled as ANN.
+	it("records odd-dimension blockers with settings and rejects unindexed vec0 proof (EXT-2)", async () => {
+		const fixture = await makeVariantFixture();
+		const report = compareDiskAnnVariant(fixture.jsonDir, path.join(fixture.root, "diskann-blocked"), {
+			hostname: "host-a",
+			fallbackModel: "model-a",
+			limit: 6,
+			queries: fixture.queries,
+			settings: { quantizer: "binary", nNeighbors: 8, searchListSize: 16 },
+			fallbackToInt8: false,
+		});
+		expect(report.blockers.length).toBeGreaterThan(0);
+		expect(report.blockers.every((blocker) => blocker.phase === "create")).toBe(true);
+		expect(report.blockers.some((blocker) => blocker.error.includes("divisible by 8"))).toBe(true);
+		for (const blocker of report.blockers) {
+			expect(blocker.requestedSettings).toEqual({ quantizer: "binary", nNeighbors: 8, searchListSize: 16 });
+			expect(blocker.actualSettings).toEqual(blocker.requestedSettings);
+		}
+		expect(report.ann).toEqual([]);
+		expect(report.queryEvidence).toEqual([]);
+		expect(report.comparison.recallAtK).toBe(0);
+
+		const db = new DatabaseSync(":memory:", { allowExtension: true });
+		openDatabases.push(db);
+		load(db);
+		db.exec("CREATE VIRTUAL TABLE flat USING vec0(id integer primary key, emb float[8] distance_metric=cosine)");
+		const queryVector = [1, 0, 0, 0, 0, 0, 0, 0];
+		db.prepare("INSERT INTO flat(id, emb) VALUES (?, vec_f32(?))").run(1n, JSON.stringify(queryVector));
+		const proof = captureDiskAnnProof(db, "flat", "SELECT id, distance FROM flat WHERE emb MATCH ? AND k=1", [
+			JSON.stringify(queryVector),
+		]);
+		expect(proof.queryPlan.length).toBeGreaterThan(0);
+		expect(() => validateDiskAnnProof(proof)).toThrow(/not a DiskANN-indexed vec0 table/);
 	});
 
 	it("requires explicit source and output arguments", async () => {
