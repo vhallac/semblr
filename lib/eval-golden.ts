@@ -1,4 +1,3 @@
-import { type Bm25Index, scoreBm25Query } from "./bm25-index.ts";
 import { countWordsInMessageContent, shouldDropEmbedding } from "./context-messages.ts";
 import { filterCandidatesAsOf } from "./eval-metrics.ts";
 import { indexRoundFileFromPath } from "./index-io.ts";
@@ -79,16 +78,28 @@ export interface PoolQuery {
 	tool_query?: string;
 }
 
+/**
+ * Issue #177 F4: the lexical channel's BM25 seam — document count plus a
+ * raw-score query scorer. The production builder satisfies it with the SQLite
+ * store (`Bm25Store` in lib/bm25-store.ts), whose scoring is pushed down to
+ * SQL so no corpus-sized BM25 structure lives in the caller's heap; fixtures
+ * may satisfy it by wrapping an in-memory index.
+ */
+interface Bm25Scorer {
+	readonly documentCount: number;
+	score(query: string): Map<string, number>;
+}
+
 export interface PoolOptions {
 	index: readonly IndexEntry[];
 	rounds: ReadonlyMap<string, RoundData>;
 	seed: number;
 	/**
-	 * Issue #165 SC-6: production BM25 index for the lexical channel. When
+	 * Issue #165 SC-6: production BM25 scorer for the lexical channel. When
 	 * absent, the naive token-overlap scoring is the fallback, so existing
 	 * callers and fixtures keep their behavior.
 	 */
-	bm25?: Bm25Index | null;
+	bm25?: Bm25Scorer | null;
 	cosineTopN?: number;
 	keywordTopN?: number;
 	cap?: number;
@@ -315,13 +326,14 @@ export function poolCandidates(query: PoolQuery, opts: PoolOptions): string[] {
 	const keyword =
 		opts.bm25 && opts.bm25.documentCount > 0
 			? // Issue #165 SC-6: the lexical channel ranks with production BM25
-				// (scoreBm25Query) over the same strictly-earlier candidate set —
+				// (the scorer seam — in production the SQLite store's push-down
+				// score) over the same strictly-earlier candidate set —
 				// term frequency, document length and inverse document frequency all
 				// bear on the ranking, where naive overlap only counted term presence.
 				// The query text is the query round's prompt, matching the hybrid
 				// retrieval contract (eval-retrieval scores with `round.userPrompt`).
 				Array.from(
-					Array.from(scoreBm25Query(opts.bm25, query.prompt).entries())
+					Array.from(opts.bm25.score(query.prompt).entries())
 						.filter(([file]) => eligibleRounds.includes(file) && file !== query.query)
 						.sort(([fileA, scoreA], [fileB, scoreB]) => scoreB - scoreA || fileA.localeCompare(fileB))
 						.slice(0, keywordTopN)

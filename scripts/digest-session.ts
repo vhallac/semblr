@@ -15,15 +15,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import { type AtomicWriteFs, atomicWriteFileSync } from "../lib/atomic-write.ts";
-import {
-	deleteBm25Round,
-	LEGACY_BM25_FILENAME,
-	loadBm25Index,
-	ownBm25IndexPath,
-	roundTextForBm25,
-	upsertBm25Round,
-	writeBm25Index,
-} from "../lib/bm25-index.ts";
+import { roundTextForBm25 } from "../lib/bm25-index.ts";
+import { type Bm25Store, openBm25StoreWithImport } from "../lib/bm25-store.ts";
 import { type EmbeddingModelRegistry, embedText, normalize } from "../lib/embed.ts";
 import { findStaleContentMatches as findStaleContentMatchesInDir, indexRoundFileFromPath } from "../lib/index-io.ts";
 import { ensureOwnIndexArtifact } from "../lib/index-sqlite-adopt.ts";
@@ -103,8 +96,14 @@ export async function runDigestSession(options: DigestSessionOptions = {}): Prom
 	// host's own CSV shard) is converted by this first write (A-2), so the
 	// merged read below sees every historical row before the skip check runs.
 	ensureOwnIndexArtifact(index.shardRoot, { configuredHostId: config.hostId, fsImpl: options.indexFsImpl });
-	const bm25IndexPath = ownBm25IndexPath(roundsDir, config.hostId);
-	const bm25LegacyPath = path.join(roundsDir, LEGACY_BM25_FILENAME);
+	// Issue #159 (unit-003): BM25 writes go through the host's own SQLite store
+	// — lazily opened at the first round, which also triggers the one-time
+	// legacy-JSON import. The JSON writer is never called from this path.
+	let bm25Store: Bm25Store | null = null;
+	const getBm25Store = (): Bm25Store => {
+		bm25Store ??= openBm25StoreWithImport(roundsDir, { configuredHostId: config.hostId });
+		return bm25Store;
+	};
 	const modelRegistry = resolveScriptModelRegistry(config, options);
 	const embeddingConfig = scriptEmbeddingConfig(config);
 	const out = options.stdout ?? console;
@@ -113,16 +112,6 @@ export async function runDigestSession(options: DigestSessionOptions = {}): Prom
 	if (!sessionFile) {
 		err.error("Usage: npx tsx scripts/digest-session.ts <session-file>");
 		return 1;
-	}
-
-	// Issue #152 F1: hoist the BM25 load above the round loop and seed-from-legacy
-	// when the host has no own BM25 artifact yet but a legacy `index.bm25.json`
-	// exists — the flushed artifact is then a superset of the legacy content, so
-	// the adopt-on-flush rename keeps every legacy row even when this session
-	// does not contain them.
-	let bm25Index = loadBm25Index(bm25IndexPath);
-	if (!fs.existsSync(bm25IndexPath) && fs.existsSync(bm25LegacyPath)) {
-		bm25Index = loadBm25Index(bm25LegacyPath);
 	}
 
 	out.log(`📂 Session: ${sessionFile}`);
@@ -160,11 +149,11 @@ export async function runDigestSession(options: DigestSessionOptions = {}): Prom
 		// Atomic (decision-015): tmp write + rename, so a failure leaves the
 		// existing round file byte-identical.
 		atomicWriteFileSync(path.resolve(roundsDir, roundFile), JSON.stringify(round, null, 2), options.fsImpl);
-		upsertBm25Round(bm25Index, roundFile, roundTextForBm25(round));
+		const store = getBm25Store();
+		store.upsert(roundFile, roundTextForBm25(round));
 		for (const staleFile of removableStaleFiles) {
-			deleteBm25Round(bm25Index, staleFile);
+			store.delete(staleFile);
 		}
-		writeBm25Index(bm25IndexPath, bm25Index);
 		for (const staleFile of removableStaleFiles) {
 			fs.unlinkSync(path.join(roundsDir, staleFile));
 			out.log(`  ♻️  Migrated stale: ${staleFile} → ${roundFile}`);

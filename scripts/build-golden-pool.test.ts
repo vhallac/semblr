@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { buildBm25Index, roundTextForBm25 } from "../lib/bm25-index.ts";
+import { buildBm25Index, roundTextForBm25, scoreBm25Query } from "../lib/bm25-index.ts";
 import {
 	findRareLexicalAnchor,
 	type GoldenQueryCandidate,
@@ -879,7 +879,14 @@ describe("build-golden-pool script", () => {
 				return { fileName: files[name], text: roundTextForBm25(round) };
 			}),
 		);
-		const lexicalWithBm25 = poolCandidates(poolQuery, { index: indexEntries, rounds, bm25: bm25Index, seed: 1 });
+		// Issue #177 F4: poolCandidates consumes the scorer seam — wrap the
+		// fixture's in-memory index into the { documentCount, score } shape the
+		// production SQLite store satisfies directly.
+		const bm25Scorer = {
+			documentCount: bm25Index.documentCount,
+			score: (query: string) => scoreBm25Query(bm25Index, query),
+		};
+		const lexicalWithBm25 = poolCandidates(poolQuery, { index: indexEntries, rounds, bm25: bm25Scorer, seed: 1 });
 		const lexicalNaive = poolCandidates(poolQuery, { index: indexEntries, rounds, seed: 1 });
 		// BM25 ranking: the repeated-`alpha` candidate outranks the single-`alpha`
 		// candidate. Under naive overlap both score 1 (one shared term each), so

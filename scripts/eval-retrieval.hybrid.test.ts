@@ -375,7 +375,7 @@ describe("eval-retrieval hybrid tests", () => {
 			runEvalRetrieval({
 				args: ["--corpus", corpusDir, "--out", outFile, "--golden", goldenFile],
 				outFile,
-				bm25Index: null,
+				bm25Store: null,
 				stderr: { error: (message: string) => stderrLines.push(message) },
 				gitRev: "test-rev",
 				hostname: "host-h",

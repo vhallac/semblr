@@ -34,7 +34,7 @@ index-tools:
     SEMBLR_ROUNDS_DIR="{{SEMBLR_ROUNDS_DIR}}" \
         npx tsx scripts/digest-all.ts --tools-only
 
-# Rebuild the BM25 keyword index (index.bm25.<hostId>.json, per host) from
+# Rebuild the BM25 keyword index (index.bm25.<hostId>.sqlite, per host) from
 # existing round files, without re-embedding. Safe to re-run.
 rebuild-bm25:
     SEMBLR_ROUNDS_DIR="{{SEMBLR_ROUNDS_DIR}}" \

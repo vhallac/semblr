@@ -94,6 +94,10 @@ export interface IndexSqliteFs {
  */
 export function isSqliteArtifactFilename(filename: string): boolean {
 	if (!filename.startsWith("index.") || !filename.endsWith(SQLITE_ARTIFACT_EXTENSION)) return false;
+	// Issue #159: `index.bm25.<hostId>.sqlite` is the BM25 keyword store's
+	// artifact (a different schema, never vector rows) — it is never an
+	// embedding-index artifact of any host, own or foreign.
+	if (filename.startsWith("index.bm25.")) return false;
 	if (filename.endsWith(WAL_SUFFIX) || filename.endsWith(SHM_SUFFIX)) return false;
 	if (BACKUP_PATTERN.test(filename) || LOCK_PATTERN.test(filename) || TMP_PATTERN.test(filename)) return false;
 	return true;
@@ -195,9 +199,15 @@ function isLegacyShardFilename(filename: string): boolean {
 	if (isSqliteArtifactFilename(filename)) return false;
 	if (filename.endsWith(WAL_SUFFIX) || filename.endsWith(SHM_SUFFIX) || filename.endsWith(JOURNAL_SUFFIX))
 		return false;
-	// Sibling artifacts of the index (decision 024 exclusions, issue #152):
-	if (/^index-tools(?:\..+)?\.fulltext\.csv$/.test(filename)) return false;
+	// Sibling artifacts of the index (decision 024 exclusions, pattern-based
+	// per decision 026): the BM25 keyword-store artifacts — the retired legacy
+	// and per-host JSON forms (issue #159 unit-005) and the per-host SQLite
+	// form (decision 034) — are never vector-index shards, in any format.
+	// Leftover JSON files stay on disk (D-034 D-b) but are no longer
+	// discovered as legacy CSV shards (PR #177 F8).
 	if (/^index\.bm25(?:\..+)?\.json$/.test(filename)) return false;
+	if (/^index\.bm25(?:\..+)?\.sqlite$/.test(filename)) return false;
+	if (/^index-tools(?:\..+)?\.fulltext\.csv$/.test(filename)) return false;
 	if (filename === "index.backlog.json") return false;
 	if (BACKUP_PATTERN.test(filename) || LOCK_PATTERN.test(filename) || TMP_PATTERN.test(filename)) return false;
 	return true;

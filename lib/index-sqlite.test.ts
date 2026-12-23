@@ -57,6 +57,10 @@ describe("isSqliteArtifactFilename", () => {
 		expect(isSqliteArtifactFilename("index.cowork.sqlite-journal")).toBe(false);
 		expect(isSqliteArtifactFilename("index-tools.cowork.fulltext.csv")).toBe(false);
 		expect(isSqliteArtifactFilename("index.bm25.cowork.json")).toBe(false);
+		// Issue #159: the BM25 keyword store's SQLite artifact is never an
+		// embedding-index artifact — discovery must not treat it as a foreign
+		// vector shard (it carries a different schema, not index_rows).
+		expect(isSqliteArtifactFilename("index.bm25.cowork.sqlite")).toBe(false);
 		expect(isSqliteArtifactFilename("index.backlog.json")).toBe(false);
 		expect(isSqliteArtifactFilename("index.cowork.sqlite.bak.20260101")).toBe(false);
 		expect(isSqliteArtifactFilename("index.cowork.sqlite.lock")).toBe(false);
@@ -112,13 +116,36 @@ describe("discoverIndexArtifacts", () => {
 		touch("index.cowork.sqlite-journal");
 		touch("index.cowork-journal");
 		touch("index-tools.cowork.fulltext.csv");
-		touch("index.bm25.cowork.json");
 		touch("index.backlog.json");
 		touch("index.cowork.sqlite.bak.20260101");
 		touch("index.cowork.lock");
 		touch("index.cowork.sqlite.tmp.123");
 		const names = discoverIndexArtifacts(tempDir).map((artifact) => artifact.name);
 		expect(names).toEqual(["index.cowork.sqlite"]);
+	});
+
+	it("excludes BM25 keyword artifacts from shard discovery (PR #177 F8, decisions 024/026)", () => {
+		// The BM25 keyword-store artifacts — the retired legacy and per-host
+		// JSON forms (issue #159 unit-005) and the per-host SQLite form
+		// (decision 034) — are excluded from discovery by naming pattern
+		// (decision 026: pattern-based, not a one-off name; decision 024:
+		// never classified as legacy CSV shards, in any format). Leftover
+		// JSON files stay on disk (D-034 D-b); discovery must not list them
+		// as shards — the exclusion covers every host-id and format variant,
+		// not just the literal legacy name.
+		touch("index.cowork.sqlite");
+		touch("index.other.sqlite");
+		touch("index.csv");
+		touch("index.bm25.json");
+		touch("index.bm25.cowork.json");
+		touch("index.bm25.some-other-host.json");
+		touch("index.bm25.cowork.sqlite");
+		const pairs = discoverIndexArtifacts(tempDir).map((artifact) => [artifact.name, artifact.ownership]);
+		expect(pairs).toEqual([
+			["index.cowork.sqlite", "foreign"],
+			["index.csv", "legacy"],
+			["index.other.sqlite", "foreign"],
+		]);
 	});
 });
 

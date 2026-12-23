@@ -3,7 +3,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { LEGACY_BM25_FILENAME, loadBm25Index, ownBm25IndexPath } from "../lib/bm25-index.ts";
+import { LEGACY_BM25_FILENAME } from "../lib/bm25-index.ts";
+import { openBm25Store } from "../lib/bm25-store.ts";
 import { computeContentHash } from "../lib/hash.ts";
 import { ownSqliteArtifactPath } from "../lib/index-sqlite.ts";
 import {
@@ -1733,12 +1734,10 @@ describe("digest-all script", () => {
 				model: "openai/text-embedding-3-small",
 			},
 		]);
-		// Seed a valid bm25 sidecar so the run's single load actually reads it
-		// (loadBm25Index skips a missing file without a read).
-		fs.writeFileSync(
-			ownBm25IndexPath(roundsDir, os.hostname()),
-			JSON.stringify({ version: 1, documentCount: 0, averageDocumentLength: 0, documents: {} }),
-		);
+		// Issue #159 (unit-003): seed the host's own SQLite BM25 store so the
+		// run's lazy store open actually finds it (a missing store would also
+		// count, but a populated one exercises the dedup path).
+		openBm25Store(roundsDir, { hostname: os.hostname() }).upsert("seeded.json", "seeded placeholder content");
 		// Seed the tool index too, so its once-per-run load is exercised.
 		fs.writeFileSync(
 			ownToolIndexPath(roundsDir, os.hostname()),
@@ -1787,21 +1786,22 @@ describe("digest-all script", () => {
 		expect(sql.result).toBe(0);
 
 		return {
-			// The flush stages to a tmp file and renames (decision 015): count the
-			// staged write of the bm25 artifact.
-			bm25Writes: writes.filter((w) => w.startsWith(`${ownBm25IndexPath(roundsDir, os.hostname())}.tmp.`)).length,
+			// Issue #159 (unit-003): the JSON writer is never called from the
+			// sweep — count any staged tmp write of a JSON BM25 artifact (must be 0).
+			bm25Writes: writes.filter((w) => w.includes("index.bm25") && w.endsWith(".json.tmp.")).length,
 			// One full-index load = one full-row SELECT on the store (the SQLite
 			// form of the fs-level open counter).
 			indexReads: sql.indexReads,
-			bm25Reads: reads.filter((r) => r === ownBm25IndexPath(roundsDir, os.hostname())).length,
+			// Issue #159 (unit-003): no JSON BM25 artifact is read by the sweep.
+			bm25Reads: reads.filter((r) => r.includes("index.bm25") && r.endsWith(".json")).length,
 			toolIndexReads: reads.filter((r) => r === ownToolIndexPath(roundsDir, os.hostname())).length,
 		};
 	}
 
 	// claim: issue-152/scripts-route-keyword-io-to-own-artifacts/seeds-the-bm25-index-from-the-legacy-artifact-before-the-flush
-	// claim text: digest-all loads the legacy BM25 content before upserts when the own artifact is missing, so the flushed artifact keeps every legacy row
-	// scenario: a legacy-only BM25 artifact with a row for a round not processed this run — after digest-all, the own artifact still contains that row
-	it("seeds the bm25 index from the legacy artifact before the flush", async () => {
+	// claim text: digest-all's first BM25 write imports the legacy content into the host's store, so the store keeps every legacy row (issue #159 unit-003)
+	// scenario: a legacy-only BM25 artifact with a row for a round not processed this run — after digest-all, the store still contains that row and the legacy file is untouched
+	it("imports the legacy artifact into the store so its rows survive the run", async () => {
 		const root = tmpDir();
 		const sessionsDir = tmpDir(); // no session files: force the rounds-dir sweep
 		const roundsDir = path.join(root, "rounds");
@@ -1844,12 +1844,58 @@ describe("digest-all script", () => {
 			}),
 		).resolves.toBe(0);
 
-		// The legacy artifact was adopted (renamed away) and the flushed own
-		// artifact keeps every legacy row plus the new round's row.
-		expect(fs.existsSync(path.join(roundsDir, LEGACY_BM25_FILENAME))).toBe(false);
-		const ownIndex = loadBm25Index(ownBm25IndexPath(roundsDir, os.hostname()));
-		expect(Object.keys(ownIndex.documents)).toContain(legacyRoundFile);
-		expect(Object.keys(ownIndex.documents)).toContain(roundFile);
+		// Issue #159 (unit-003): the legacy JSON is imported once into the host's
+		// SQLite store and left on disk (D-b); the store keeps every legacy row
+		// plus the new round's row.
+		expect(fs.existsSync(path.join(roundsDir, LEGACY_BM25_FILENAME))).toBe(true);
+		const store = openBm25Store(roundsDir, { hostname: os.hostname() });
+		expect(store.document(legacyRoundFile)).toBeDefined();
+		expect(store.document(roundFile)).toBeDefined();
+	});
+
+	// Falsifier coverage (issue-159 unit-003, input: foreign-round-digest): a
+	// foreign host's BM25 artifact is never written by this host's digest run —
+	// the store is own-artifact by construction (D-025), so digesting rounds
+	// only ever touches `index.bm25.<ownHostId>.sqlite`.
+	it("never writes a foreign host's BM25 artifact while digesting", async () => {
+		const root = tmpDir();
+		const sessionsDir = tmpDir();
+		const roundsDir = path.join(root, "rounds");
+		fs.mkdirSync(roundsDir, { recursive: true });
+		// A foreign host's BM25 store with sentinel content.
+		const foreignStore = openBm25Store(roundsDir, { hostname: "host-b" });
+		foreignStore.upsert("foreign-round.json", "foreign host content stays untouched");
+		const foreignArtifact = path.join(roundsDir, "index.bm25.host-b.sqlite");
+		const foreignBytes = fs.readFileSync(foreignArtifact);
+
+		const userPrompt = "Own-host digest round with a distinct prompt body.";
+		const responseSequence = "Own-host digest round with a distinct response body.";
+		const sessionDir = path.join(sessionsDir, "--session");
+		fs.mkdirSync(sessionDir, { recursive: true });
+		writeSession(path.join(sessionDir, "session.jsonl"), [{ userPrompt, responseSequence }]);
+
+		await expect(
+			runDigestAll({
+				sessionsDir,
+				roundsDir,
+				hostname: "host-a",
+				apiKey: "key",
+				fetchImpl: embeddingFetch([
+					[1, 0],
+					[0, 1],
+					[1, 1],
+				]),
+				stdout: logger().out,
+				stderr: logger().err,
+			}),
+		).resolves.toBe(0);
+
+		// The foreign artifact is byte-identical (D-025) and the own store
+		// carries the digested round.
+		expect(fs.readFileSync(foreignArtifact)).toEqual(foreignBytes);
+		const ownStore = openBm25Store(roundsDir, { hostname: "host-a" });
+		const roundFile = `${computeContentHash(userPrompt, responseSequence, [])}.json`;
+		expect(ownStore.document(roundFile)).toBeDefined();
 	});
 
 	it("loads whole-store structures once per run, not once per round", async () => {
@@ -1858,12 +1904,12 @@ describe("digest-all script", () => {
 
 		// O(1) evidence: doubling the round count must not change any whole-store count.
 		expect(large).toEqual(small);
-		// The bm25 index is written exactly once for the whole batch (flushBm25 seam)
-		// and loaded exactly once. The tool index is loaded once at start; appends
-		// take the lock and append directly (no read-modify-write), so no further
-		// reads — both O(1) in N.
-		expect(small.bm25Writes).toBe(1);
-		expect(small.bm25Reads).toBe(1);
+		// Issue #159 (unit-003): the JSON BM25 writer is never called and no JSON
+		// artifact is read — the store commits per-round transactions instead of
+		// one batched flush. The tool index is loaded once at start; appends
+		// take the lock and append directly (no read-modify-write) — O(1) in N.
+		expect(small.bm25Writes).toBe(0);
+		expect(small.bm25Reads).toBe(0);
 		expect(small.toolIndexReads).toBe(1);
 	});
 
@@ -1972,14 +2018,15 @@ describe("digest-all script", () => {
 		// initial in-memory load (issue #139) and one for the final rewrite's
 		// baseline re-read that merges rows appended during the sweep (decision
 		// 005). The trailing summary count comes from the in-memory rows, so it
-		// costs no extra full-index read. The single whole-index write is the one
-		// wholesale rewrite.
+		// costs no extra full-index read. The two writes are the one-time legacy
+		// import marker (R2.F2: a no-source first write commits the marker —
+		// once per host, flat in N) plus the one wholesale rewrite.
 		expect(small.indexReads).toBe(2);
 		expect(medium.indexReads).toBe(2);
 		expect(large.indexReads).toBe(2);
-		expect(small.indexWrites).toBe(1);
-		expect(medium.indexWrites).toBe(1);
-		expect(large.indexWrites).toBe(1);
+		expect(small.indexWrites).toBe(2);
+		expect(medium.indexWrites).toBe(2);
+		expect(large.indexWrites).toBe(2);
 
 		// Every mismatched round is still re-embedded (3 vectors per round) — the
 		// I/O got cheaper, not the work.

@@ -34,7 +34,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import { atomicWriteFileSync } from "../lib/atomic-write.ts";
-import { buildBm25Index, ownBm25IndexPath, roundTextForBm25, writeBm25Index } from "../lib/bm25-index.ts";
+import { openBm25Store, ownBm25SqlitePath, rebuildBm25StoreFromRounds } from "../lib/bm25-store.ts";
 import { describeForeignIndexArtifacts } from "../lib/foreign-backlog.ts";
 // Shared duplicate key lives in lib/hash.ts so the backfill existence check
 // uses the exact same canonicalization as this prune script.
@@ -127,9 +127,10 @@ export async function pruneRecoveryDuplicates(options: PruneOptions = {}): Promi
 
 	const config = resolveScriptConfig(options);
 	const roundsDir = options.roundsDir ?? config.roundsDir;
-	// Issue #152: the keyword artifacts are the host's own
-	// (`index.bm25.<hostId>.json`, `index-tools.<hostId>.fulltext.csv`); the BM25
-	// rewrite adopts a legacy `index.bm25.json` by rename (decision 024).
+	// Issue #152/#159: the keyword artifacts are the host's own — the BM25
+	// store (`index.bm25.<hostId>.sqlite`, issue #159) and the tools fulltext
+	// index (`index-tools.<hostId>.fulltext.csv`). The legacy JSON BM25
+	// surface is retired (unit-005); leftover JSON files stay untouched (D-b).
 	const hostId = options.hostname ?? config.hostId;
 	// Issue #158 (unit-009): the index is the host's own SQLite artifact
 	// (index.<hostId>.sqlite). This host cleans its own artifact only — a
@@ -230,16 +231,11 @@ export async function pruneRecoveryDuplicates(options: PruneOptions = {}): Promi
 		}
 	}
 
-	const bm25Path = ownBm25IndexPath(roundsDir, hostId);
-	const documents = fs
-		.readdirSync(roundsDir)
-		.filter((f) => f.endsWith(".json") && !f.startsWith("index"))
-		.map((f) => ({
-			fileName: f,
-			text: roundTextForBm25(JSON.parse(fs.readFileSync(path.join(roundsDir, f), "utf-8"))),
-		}));
-	writeBm25Index(bm25Path, buildBm25Index(documents), fs);
-	out(`BM25 index rebuilt: ${documents.length} rounds at ${bm25Path}`);
+	// Issue #159 (unit-005): the BM25 rebuild goes through the SQLite store —
+	// round files are truth (D-010); the legacy JSON artifact surface is retired.
+	const bm25Store = openBm25Store(roundsDir, { configuredHostId: hostId, fsImpl: fs });
+	const rebuilt = rebuildBm25StoreFromRounds(bm25Store, roundsDir, { fsImpl: fs });
+	out(`BM25 index rebuilt: ${rebuilt} rounds at ${ownBm25SqlitePath(roundsDir, { configuredHostId: hostId })}`);
 	out(`Pruned ${allPrunes.size} duplicate round files.`);
 	reportForeignArtifacts(index.shardRoot, "prune-recovery-duplicates", path.basename(index.ownArtifactPath), hostId, {
 		log: out,
