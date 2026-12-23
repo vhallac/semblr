@@ -113,11 +113,13 @@ the shard model (023/024/025 as amended); the artifact format is new:
     `queryIndexSqliteRounds` surface. The startup pending scan selects only
     `file_path` and `model` across the sorted read-only artifact set, without
     reading or parsing vector payloads; fresh metadata is reused for status
-    counts. Production paths do not materialize the merged store. Full-row
-    reads are not exclusively offline: the inline own-shard label guard reads
-    full rows only from the host's own artifact, and only when inline pending
-    embedding actually runs; offline script consumers may also materialize
-    full merged rows.
+    counts. Production paths do not materialize the merged store. The inline
+    own-shard label guard selects only `file_path` and `model` for the pending
+    rounds' exact `:prompt`, `:response`, and `:summary` candidates and
+    current/legacy models; it fetches neither unrelated rows nor vector
+    payloads. Offline script consumers may still materialize full merged rows,
+    but those full-row paths are deferred individually under the R9 scope
+    amendment.
 - One writer per artifact plus concurrent readers, serialized by SQLite;
   the short-lock merge model (D-005) survives as API-boundary semantics,
   not as a lockfile.
@@ -127,3 +129,13 @@ the shard model (023/024/025 as amended); the artifact format is new:
 - Cost of the move: the general CSV reader is gone (A-2), so an unconverted
   legacy corpus is invisible to reads until its first write converts it
   (024 amendment).
+
+## Amendment (PR #174 R9)
+
+The published scope amendment is [issue #158 comment 7971932235](https://github.com/vhallac/semblr/issues/158#issuecomment-7971932235)
+and [PR #174 comment 7971933889](https://github.com/vhallac/semblr/pull/174#issuecomment-7971933889).
+R9.F1 temporarily accepts the merged pending scan's metadata heap; offline,
+eval, import, and maintenance full-row paths are deferred for individual later
+treatment, while legacy adoption and BM25 remain out of scope. R9.F2 makes the
+inline own-artifact label guard metadata-only, removing the resolved inline
+full-row exception described above.

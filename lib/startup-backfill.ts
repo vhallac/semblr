@@ -45,10 +45,7 @@ export interface StartupBackfillDeps {
 	appendToIndex: (filePath: string, vector: number[], model: string, embeddingInputHash?: string) => void;
 	/** Own-shard metadata loader (R2.F2): invoked only when the inline embed pass runs,
 	 * with the pending files and current model so the SQLite lookup is scoped. */
-	loadOwnShardEntries: (
-		pendingFiles: readonly string[],
-		embeddingModel: string,
-	) => IndexEntryMetadata[];
+	loadOwnShardEntries: (pendingFiles: readonly string[], embeddingModel: string) => IndexEntryMetadata[];
 	ui: { setStatus(source: string, message: string): void };
 	getSessionFile: () => string | undefined;
 	getApiKey: () => Promise<string | null>;
@@ -331,8 +328,7 @@ export async function runStartupBackfill(deps: StartupBackfillDeps): Promise<Sta
 					roundsDir,
 					// R2.F2 (PR !160 review): the own shard is read lazily — only when
 					// the inline pass runs (nothing-pending and defer startups skip it).
-					loadOwnShardEntries: () =>
-						deps.loadOwnShardEntries(embedPlan.pendingFiles, config.embeddingModel),
+					loadOwnShardEntries: () => deps.loadOwnShardEntries(embedPlan.pendingFiles, config.embeddingModel),
 					fs,
 					appendToIndex: deps.appendToIndex,
 					embeddingModel: config.embeddingModel,

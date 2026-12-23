@@ -7,11 +7,7 @@ import { loadOrRebuildBm25Index, ownBm25IndexPath } from "./bm25-index.ts";
 import { createRoundFilePath } from "./hash.ts";
 import { ownSqliteArtifactPath } from "./index-sqlite.ts";
 import { loadIndexSqliteMerged } from "./index-sqlite-query.ts";
-import {
-	appendIndexRowToSqlite,
-	readIndexSqliteLabelMetadata,
-	readIndexSqliteRows,
-} from "./index-sqlite-write.ts";
+import { appendIndexRowToSqlite, readIndexSqliteLabelMetadata, readIndexSqliteRows } from "./index-sqlite-write.ts";
 import { countUniqueIndexedRounds, type IndexEntryMetadata } from "./index-storage.ts";
 import { createRecoveryIndexDeps } from "./recovery-index-deps.ts";
 import { loadScanCutoff, saveScanCutoff } from "./scan-register.ts";
