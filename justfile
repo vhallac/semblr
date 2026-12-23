@@ -74,6 +74,12 @@ query query *args:
 snapshot *args:
     npx tsx scripts/snapshot.ts {{args}}
 
+# Run the offline SQLite vector benchmark only after a separate explicit
+# idle/no-active-writer go with an explicit source artifact and fresh output directory.
+# Usage: just benchmark-sqlite-vectors <source-artifact> <fresh-output-directory> [top-k] [warmups] [repetitions]
+benchmark-sqlite-vectors source output top_k="20" warmups="3" repetitions="15":
+    npx tsx scripts/sqlite-vector-benchmark.ts --source "{{source}}" --output "{{output}}" --benchmark --top-k "{{top_k}}" --warmups "{{warmups}}" --repetitions "{{repetitions}}"
+
 # Evaluate retrieval against a snapshot corpus using weak labels
 # Usage: just eval /path/to/unpacked-snapshot
 #        just eval /path/to/unpacked-snapshot /tmp/eval.json

@@ -157,3 +157,56 @@ Current committed baseline was computed against snapshot `corpus-2026-06-12`
 ```sh
 just eval ~/.pi/agent/semblr/snapshots/corpus-2026-06-12 docs/eval/baseline-weak.json
 ```
+
+## SQLite vector storage benchmark (issue #178)
+
+### Authorization and prebenchmark gate
+
+The `benchmark-sqlite-vectors` recipe and this documentation prepare the offline spike; they do not authorize a real-corpus run. Unit-006 requires a separate explicit operator go for an idle/no-active-writer window, including the explicit source artifact and fresh output directory. Plan approval, a clean worktree, or a successful fixture test is not that authorization. Do not run against a live rounds directory or a foreign artifact, and do not write to the source.
+
+The source must be an existing SQLite artifact and the output must be a new, non-overlapping directory; existing destinations and source/destination overlap are refused. The harness opens the source read-only, hashes the DB, WAL, SHM, and journal before opening and after the final close, creates one consistent copy through SQLite's backup API, and checks `integrity_check` plus row and distinct-round counts. Every variant is derived from that verified backup. Any source/sidecar hash change, unsafe write target, or missing integrity/count evidence aborts the run or marks it inconclusive; it must not be presented as a valid benchmark.
+
+### Invocation and proposed defaults
+
+```sh
+# After the separate idle/no-active-writer go only:
+just benchmark-sqlite-vectors <source-artifact> <fresh-output-directory> 20 3 15
+
+# Equivalent direct CLI options:
+npx tsx scripts/sqlite-vector-benchmark.ts \
+  --source <source-artifact> --output <fresh-output-directory> --benchmark \
+  --top-k 20 --warmups 3 --repetitions 15
+```
+
+`--source` and `--output` are required for a benchmark. `--top-k` must be a positive integer (driver default 20), `--warmups` a non-negative integer (default 3), and `--repetitions` a positive integer (default 15). The recipe exposes the same values positionally as `top-k`, `warmups`, and `repetitions`.
+
+The proposed unit-006 measurement matrix is:
+
+- 16 deterministic cached queries, frozen into one manifest and shared by every variant, top-k, warm-up, and measured run;
+- three warm-ups plus 15 measured runs per query/variant, using fresh child processes and alternating variant order;
+- DiskANN cosine distance with binary quantization, R/`n_neighbors=72`, and L/`search_list_size=128`, with an explicitly recorded int8 fallback when binary quantization cannot represent an odd dimension.
+
+The 16-query value is a proposed target, not a guarantee that an arbitrary artifact yields 16 queries. The harness freezes the representative manifest it derives; inspect the report's `run.queryCount` and manifest hash before treating a run as the approved matrix. A different count is a deviation to reconcile, not something to silently accept. DiskANN requested and actual settings are recorded per partition. Creation, query, or proof failures are blockers with evidence; exact KNN must never be relabelled as ANN.
+
+Every measured variant uses the same verified backup, queries, and top-k. Warm-ups are excluded from measured aggregates. The report records wall-time p50/p95/p99, user+system CPU ms per query and per run, peak RSS, build time, DB size, correctness, recall@k, ranking divergence, run counts, and variant order. Embedding API and network time are excluded (`embeddingApiCalls=0` and `networkCalls=0`).
+
+### Raw local reports versus sanitized reports
+
+The harness atomically writes four files under the selected output directory:
+
+- `sqlite-vector-benchmark.local.json` and `sqlite-vector-benchmark.local.md`: raw reports with source/output paths, round identities, query vectors, raw samples, and raw ANN/blocker evidence. Keep these local and ignored; `.gitignore` excludes `docs/eval/*.local.json` and `docs/eval/*.local.md`. Never publish them.
+- `sqlite-vector-benchmark.json` and `sqlite-vector-benchmark.md`: sanitized aggregate reports suitable for maintainer review. They omit private paths, round IDs, vectors, raw samples, and raw ANN/blocker evidence while retaining hashes, counts, metrics, blocker summaries, and recommendation evidence.
+
+Validate a report before using it:
+
+```sh
+npx tsx scripts/sqlite-vector-benchmark.ts --check-report <report.json>
+```
+
+Use [the sanitized Markdown template](sqlite-vector-benchmark.md) for the deferred `docs/eval/sqlite-vector-benchmark.md` result. Fill it only from a validated, authorized run; do not paste raw reports or private corpus details into it.
+
+### ANN blockers and recommendation criteria
+
+An ANN result is valid only with DiskANN schema/query-plan and shadow/state proof evidence. If creation, querying, or proof fails, record the blocker and requested/actual settings, exclude the affected variant from a valid ANN claim, and use `follow-up-spike` when evidence is incomplete. Never substitute exact BLOB KNN for ANN.
+
+The report validator accepts only one of `keep-current`, `adopt-BLOB-KNN`, `pursue-ANN`, or `follow-up-spike`, with measured evidence and limitations. Incomplete measurements, correctness, or ANN proof produce `follow-up-spike`. `pursue-ANN` requires complete evidence, DiskANN recall@k of at least 0.9, and a lower DiskANN p50 wall time than exact BLOB KNN. `adopt-BLOB-KNN` requires exact-BLOB parity/equivalence and a p50 no slower than the JSON baseline. Otherwise the result is `keep-current`. These are measurement recommendations, not production migration approvals.

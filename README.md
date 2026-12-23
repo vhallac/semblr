@@ -580,6 +580,19 @@ just eval <unpacked-snapshot-dir> /tmp/eval.json
 
 The committed `docs/eval/baseline-weak.json` was built from a maintainer-private corpus. Users should compare against their own `docs/eval/baseline-weak.local.json` instead. Golden reports record a `corpus_hash` identifying the corpus they measured and per-mode descriptive standard errors with a small-N noise floor; see `docs/eval/README.md` and design decisions 027–029. A second, expanded golden tier samples complete conversation chains into a slim corpus behind separate `*-expanded` recipes with git-ignored local artifacts — the frozen commands and committed baselines stay unchanged.
 
+### SQLite vector storage benchmark (offline spike)
+
+The standalone harness compares the production JSON round lookup, exact float32 BLOB KNN, and proven DiskANN retrieval on derivatives of one verified SQLite backup. It does not change production storage or authorize a migration.
+
+A real-corpus run requires a separate explicit operator go for an idle/no-active-writer window and explicit source/output paths. After that go, the recipe is:
+
+```sh
+just benchmark-sqlite-vectors <source-artifact> <fresh-output-directory> 20 3 15
+npx tsx scripts/sqlite-vector-benchmark.ts --check-report <fresh-output-directory>/sqlite-vector-benchmark.local.json
+```
+
+The recipe defaults to top-k=20, three warm-ups, and 15 measured repetitions per query/variant; all three values can be overridden positionally. The proposed unit-006 matrix is 16 deterministic cached queries, with the actual count and manifest hash recorded in the report. DiskANN uses cosine, binary quantization, R=72, and L=128 by default, with recorded int8 fallback for unsupported odd dimensions. Read the [operator recipe and safety gate](docs/eval/README.md#sqlite-vector-storage-benchmark-issue-178) and [sanitized report template](docs/eval/sqlite-vector-benchmark.md) before running. Raw `.local.json`/`.local.md` reports contain private corpus details and stay local; only validated sanitized aggregates are candidates for documentation or publication.
+
 ## VISION.md
 
 For the full vision, design principles, architecture docs, and roadmap (with implemented items checked off), see [VISION.md](VISION.md).
