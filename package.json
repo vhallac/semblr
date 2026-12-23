@@ -27,7 +27,7 @@
     ]
   },
   "dependencies": {
-    "sqlite-vec": "^0.1.9"
+    "sqlite-vec": "^0.1.10-alpha.4"
   },
   "peerDependencies": {
     "@sinclair/typebox": "*"
