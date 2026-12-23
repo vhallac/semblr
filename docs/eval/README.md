@@ -20,13 +20,15 @@ Both `just eval` and `just build-baseline-weak` pass `--sessions <corpus>/sessio
 The snapshot layout is:
 
 ```text
-<snapshot>/rounds/index.csv
-<snapshot>/rounds/index-tools.fulltext.csv
+<snapshot>/rounds/index.<hostId>.sqlite
+<snapshot>/rounds/index-tools.<hostId>.fulltext.csv
 <snapshot>/chain-read-stats.json
 <snapshot>/sessions/
 ```
 
-`index-tools.fulltext.csv` is required only when golden labels contain tool-mode queries.
+The vector index is the per-host SQLite artifact set (`index.<hostId>.sqlite`); a legacy `index.csv` is adopted into the artifact on first write and renamed to `index.csv.converted`, so snapshots of a converted corpus carry the SQLite artifact, not the CSV.
+
+`index-tools.<hostId>.fulltext.csv` is required only when golden labels contain tool-mode queries.
 
 `just build-baseline-weak` writes `docs/eval/baseline-weak.local.json` by default, which is ignored by git.
 Pass an explicit output path if you want to store the report elsewhere.

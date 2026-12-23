@@ -8,7 +8,6 @@ import {
 	collectSearchRoundScores,
 	computeContextBudget,
 	computeRecencyBudget,
-	filterSearchIndexByRounds,
 	getIndexEmbeddingModels,
 	normalizeSearchInteractionsParams,
 	prepareMultiModelQueryVectors,
@@ -29,24 +28,17 @@ describe("multi-model query preparation", () => {
 		expect(getIndexEmbeddingModels(index, "current-model")).toEqual(["model-a", "model-b", "current-model"]);
 	});
 
-	it("scopes before embedding and normalizes one query vector per effective model", async () => {
+	it("normalizes one query vector per discovered model (PR-174 F2: models arrive pre-discovered)", async () => {
 		const calls: Array<{ query: string; model: string }> = [];
 		const result = await prepareMultiModelQueryVectors(
-			index,
-			["rounds/abc.json", "rounds/legacy.json"],
+			["model-a", "current-model"],
 			"find this",
-			"current-model",
 			async (query, model) => {
 				calls.push({ query, model });
 				return model === "model-a" ? [3, 4] : [0, 2];
 			},
 		);
 
-		expect(result.scopedIndex.map((entry) => entry.filePath)).toEqual([
-			"rounds/abc.json:prompt",
-			"rounds/abc.json:response",
-			"rounds/legacy.json:prompt",
-		]);
 		expect(calls).toEqual([
 			{ query: "find this", model: "model-a" },
 			{ query: "find this", model: "current-model" },
@@ -61,10 +53,8 @@ describe("multi-model query preparation", () => {
 
 	it("surfaces every rejection reason when all model embeddings fail", async () => {
 		const result = await prepareMultiModelQueryVectors(
-			index,
-			null,
+			["model-a", "model-b", "current-model"],
 			"find this",
-			"current-model",
 			async (_query, model) => {
 				throw new Error(`embedding service down for ${model}`);
 			},
@@ -77,17 +67,14 @@ describe("multi-model query preparation", () => {
 
 	it("keeps successful query vectors when an individual model embedding fails", async () => {
 		const result = await prepareMultiModelQueryVectors(
-			index,
-			null,
+			["model-a", "model-b", "current-model"],
 			"find this",
-			"current-model",
 			async (_query, model) => {
 				if (model === "model-b") throw new Error("model unavailable");
 				return [1, 0];
 			},
 		);
 
-		expect(result.scopedIndex).toEqual(index);
 		expect(result.queryVectorsByModel).toEqual(
 			new Map([
 				["model-a", [1, 0]],
@@ -152,39 +139,6 @@ describe("normalizeSearchInteractionsParams", () => {
 		[1.5, 1],
 	])("clamps alpha %s to %s", (alpha, expected) => {
 		expect(normalizeSearchInteractionsParams({ alpha }).alpha).toBe(expected);
-	});
-});
-
-describe("filterSearchIndexByRounds", () => {
-	const index: IndexEntry[] = [
-		{ filePath: "rounds/abc.json:prompt", vector: [0.1] },
-		{ filePath: "rounds/abc.json:response", vector: [0.2] },
-		{ filePath: "rounds/def.json:round", vector: [0.3] },
-		{ filePath: "rounds/ghi.json:prompt", vector: [0.4] },
-	];
-
-	it("returns full index when scopeRounds is null", () => {
-		expect(filterSearchIndexByRounds(index, null)).toEqual(index);
-	});
-
-	it("returns full index when scopeRounds is empty", () => {
-		expect(filterSearchIndexByRounds(index, [])).toEqual(index);
-	});
-
-	it("filters to only matching rounds", () => {
-		const result = filterSearchIndexByRounds(index, ["rounds/abc.json"]);
-		expect(result).toHaveLength(2);
-		expect(result.every((e) => e.filePath.startsWith("rounds/abc.json"))).toBe(true);
-	});
-
-	it("handles multiple scope rounds", () => {
-		const result = filterSearchIndexByRounds(index, ["rounds/abc.json", "rounds/def.json"]);
-		expect(result).toHaveLength(3);
-	});
-
-	it("returns empty when scope rounds don't match", () => {
-		const result = filterSearchIndexByRounds(index, ["rounds/zzz.json"]);
-		expect(result).toHaveLength(0);
 	});
 });
 
@@ -387,10 +341,8 @@ describe("collectMultiModelSearchRoundScores", () => {
 			{ filePath: "rounds/legacy.json:prompt", vector: [0, 1] },
 		];
 		const prepared = await prepareMultiModelQueryVectors(
-			localIndex,
-			null,
+			["model-a", "model-b", "current-model"],
 			"find this",
-			"current-model",
 			async (_query, model) => {
 				if (model === "model-b") throw new Error("model unavailable");
 				return [1, 0];
@@ -398,7 +350,7 @@ describe("collectMultiModelSearchRoundScores", () => {
 		);
 
 		const results = collectMultiModelSearchRoundScores(
-			prepared.scopedIndex,
+			localIndex,
 			prepared.queryVectorsByModel,
 			"current-model",
 			readRound,

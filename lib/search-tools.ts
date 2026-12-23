@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { atomicWriteFileSync } from "./atomic-write.ts";
-import { appendLineWithLock, type IndexStorageFs, type LockedAppendDeps } from "./index-storage.ts";
+import { type AcquireIndexLockDeps, acquireIndexLock, type IndexStorageFs } from "./index-storage.ts";
 import type { ToolCallDetail } from "./round-data.ts";
 
 /** Legacy tool-index artifact name, adopted by rename on first write (decision 024). */
@@ -128,6 +128,44 @@ export function loadToolIndexedRoundFiles(
 	fsImpl: Pick<typeof fs, "existsSync" | "readFileSync"> = fs,
 ): Set<string> {
 	return new Set(loadToolIndex(indexPath, fsImpl).map((row) => row.hash));
+}
+
+/**
+ * Deps of the locked tool-index append (moved from lib/index-storage.ts in the
+ * unit-010 CSV teardown — the tool-call index is a CSV-era artifact that the
+ * SQLite migration does not touch, so it keeps the lockfile protocol).
+ */
+export interface LockedAppendDeps extends AcquireIndexLockDeps {
+	processId?: number;
+}
+
+/**
+ * Append `line` to `targetPath` under the index-writer lockfile so concurrent
+ * writers (multiple pi sessions) serialize. Appending is used instead of a
+ * read-modify-write rewrite: the index can exceed Node's max string length,
+ * and rewriting the whole file on every append would be O(index size).
+ * Falls back to an unsynchronized single-line append if the lock can't be
+ * acquired after all retries.
+ */
+export function appendLineWithLock(targetPath: string, dir: string, line: string, deps: LockedAppendDeps = {}): void {
+	const fsImpl = deps.fsImpl ?? fs;
+	fsImpl.mkdirSync(dir, { recursive: true });
+
+	const lock = acquireIndexLock(targetPath, deps);
+	if (lock === null) {
+		// Lock exhausted: fall back to an unsynchronized append of this single
+		// line. Wholesale rewrites (migration) must fail fast instead.
+		try {
+			fsImpl.appendFileSync(targetPath, line);
+		} catch {}
+		return;
+	}
+
+	try {
+		fsImpl.appendFileSync(targetPath, line);
+	} finally {
+		lock.release();
+	}
 }
 
 export interface AppendToolIndexDeps extends LockedAppendDeps {

@@ -1,7 +1,9 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { indexEntryFilename, readIndexLines } from "./index-io.ts";
-import { discoverIndexShards, FOREIGN_BACKLOG_FILENAME } from "./index-shards.ts";
+import { indexRoundFileFromPath } from "./index-io.ts";
+import { FOREIGN_BACKLOG_FILENAME } from "./index-shards.ts";
+import type { IndexSqliteFs } from "./index-sqlite.ts";
+import { loadForeignIndexSqlite } from "./index-sqlite-query.ts";
 import { acquireIndexLock } from "./index-storage.ts";
 
 /**
@@ -105,32 +107,43 @@ export function writeForeignBacklog(
 	}
 }
 
+/** Options of {@link describeForeignIndexArtifacts}. */
+export interface DescribeForeignSqliteOptions {
+	/** Host id for own-artifact resolution (SEMBLR_HOST_ID, else hostname). */
+	configuredHostId?: string;
+	/** Hostname override for own-artifact resolution. */
+	hostname?: string;
+	/** fs surface for artifact discovery/existence; defaults to `node:fs`. */
+	fsImpl?: IndexSqliteFs;
+}
+
 /**
- * Describe the foreign shards of a shard root: their row counts and the round
- * files they reference. `excludedPaths` holds the paths that are not foreign
- * (the host's own shard, and the legacy `index.csv` the host can still claim).
+ * Describe the foreign SQLite artifacts of a shard root (issue #158,
+ * unit-018): their row counts and the round files they reference — the
+ * backlog payload of a SQLite-store rewrite. Own and legacy artifacts are
+ * excluded (the own artifact was just rewritten; legacy CSV shards are not
+ * foreign SQLite work). Corrupt foreign artifacts are skipped by
+ * {@link loadForeignIndexSqlite}'s warning path.
  */
-export function describeForeignShards(
+export function describeForeignIndexArtifacts(
 	shardRoot: string,
-	excludedPaths: readonly string[],
-	fsImpl: ForeignBacklogFs = fs,
+	opts: DescribeForeignSqliteOptions = {},
 ): ForeignShardDescription[] {
-	const excluded = new Set(excludedPaths);
-	return discoverIndexShards(shardRoot, fsImpl)
-		.filter((shardPath) => !excluded.has(shardPath))
-		.map((shardPath) => {
-			const lines = readIndexLines(shardPath, fsImpl);
-			const roundFiles = new Set<string>();
-			for (const line of lines) {
-				const entryFile = indexEntryFilename(line);
-				if (entryFile !== null) roundFiles.add(path.basename(entryFile));
-			}
-			return {
-				shard: path.basename(shardPath),
-				rows: lines.length,
-				roundFiles: [...roundFiles].sort(),
-			};
-		});
+	return loadForeignIndexSqlite(shardRoot, {
+		configuredHostId: opts.configuredHostId,
+		hostname: opts.hostname,
+		fsImpl: opts.fsImpl,
+	}).map((artifact) => {
+		const roundFiles = new Set<string>();
+		for (const entry of artifact.entries) {
+			roundFiles.add(path.basename(indexRoundFileFromPath(entry.filePath)));
+		}
+		return {
+			shard: artifact.name,
+			rows: artifact.entries.length,
+			roundFiles: [...roundFiles].sort(),
+		};
+	});
 }
 
 function withBacklogLock<T>(shardRoot: string, fsImpl: ForeignBacklogFs, run: () => T): T {

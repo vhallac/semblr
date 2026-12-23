@@ -2,8 +2,10 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { appendIndexRowToShards, embeddingClientDeps, loadMergedIndex, scoreInjectionRounds } from "../src/semblr.ts";
-import { loadShardVectorIndex } from "./index-io.ts";
+import { embeddingClientDeps, loadMergedIndex, scoreInjectionRounds } from "../src/semblr.ts";
+import { readOwnIndexSqlite } from "./index-sqlite-adopt.ts";
+import { loadIndexSqliteMerged } from "./index-sqlite-query.ts";
+import { appendIndexRowToSqlite } from "./index-sqlite-write.ts";
 import type { IndexEntry } from "./index-storage.ts";
 import { collectSearchRoundScores } from "./search-interactions.ts";
 import { buildCurrentModelRowPredicate } from "./session-backfill.ts";
@@ -51,35 +53,27 @@ describe("live append write surface (#149)", () => {
 		fs.rmSync(tempDir, { recursive: true, force: true });
 	});
 
-	// The extension's appendToIndex routes through this seam: a live embed of a
-	// round must land as a row in the host's own shard (index.<hostname>) and
-	// nowhere else, with the legacy index.csv adopted on first write. Locked
-	// with the shared index-writer protocol (decision 005) using the real fs.
-	it("lands a live row in the host's own shard only (real fs, with lock)", () => {
-		appendIndexRowToShards(
+	// The extension's appendToIndex routes through this seam (issue #158
+	// unit-009): a live embed of a round must land as a row in the host's own
+	// SQLite artifact (index.<hostname>.sqlite) and nowhere else. The append is
+	// one upsert transaction (D-006); a foreign artifact is never opened for
+	// write (D-025).
+	it("lands a live row in the host's own artifact only (real fs)", () => {
+		appendIndexRowToSqlite(
 			tempDir,
-			"rounds/abc.json:prompt",
-			[0.1, 0.2, 0.3],
+			{ filePath: "rounds/abc.json:prompt", vector: [0.1, 0.2, 0.3], model: "test-model" },
 			{ hostname: os.hostname() },
-			"test-model",
 		);
-		appendIndexRowToShards(
+		appendIndexRowToSqlite(
 			tempDir,
-			"rounds/abc.json:response",
-			[0.4, 0.5, 0.6],
+			{ filePath: "rounds/abc.json:response", vector: [0.4, 0.5, 0.6], model: "test-model" },
 			{ hostname: os.hostname() },
-			"test-model",
 		);
 
-		const files = fs.readdirSync(tempDir);
-		expect(files).toEqual([`index.${os.hostname()}`]);
-		const lines = fs
-			.readFileSync(path.join(tempDir, `index.${os.hostname()}`), "utf-8")
-			.trim()
-			.split("\n");
-		expect(lines).toHaveLength(2);
-		expect(lines[0]).toContain("rounds/abc.json:prompt");
-		expect(lines[1]).toContain("rounds/abc.json:response");
+		const files = fs.readdirSync(tempDir).filter((name) => !name.endsWith("-wal") && !name.endsWith("-shm"));
+		expect(files).toEqual([`index.${os.hostname()}.sqlite`]);
+		const rows = readOwnIndexSqlite(tempDir, { hostname: os.hostname() });
+		expect(rows.map((row) => row.filePath).sort()).toEqual(["rounds/abc.json:prompt", "rounds/abc.json:response"]);
 	});
 });
 
@@ -94,17 +88,15 @@ describe("merged index read surface (#149)", () => {
 		fs.rmSync(tempDir, { recursive: true, force: true });
 	});
 
-	// The extension's loadIndex routes through this seam: startup status, TUI
-	// counts, and search must see rows from every host's shard (merged view),
-	// and a missing rounds dir / empty shard set yields an empty index without
-	// error (issue #149 extension 1.b).
-	it("returns rows from all shards over the merged view", () => {
-		appendIndexRowToShards(tempDir, "rounds/a.json:prompt", [0.1], {}, "test-model");
-		// Simulate a foreign host's shard written outside this host's appends.
-		fs.writeFileSync(
-			path.join(tempDir, "index.host-b"),
-			`${Buffer.from(JSON.stringify([0.2])).toString("base64url")},rounds/b.json:prompt\n`,
-		);
+	// The extension's loadIndex routes through this seam (issue #158 unit-009:
+	// the SQLite artifact store): startup status, TUI counts, and search must
+	// see rows from every host's artifact (merged view), and a missing rounds
+	// dir / empty artifact set yields an empty index without error
+	// (issue #149 extension 1.b).
+	it("returns rows from all artifacts over the merged view", () => {
+		appendIndexRowToSqlite(tempDir, { filePath: "rounds/a.json:prompt", vector: [0.1], model: "test-model" }, {});
+		// Simulate a foreign host's artifact written outside this host's appends.
+		appendIndexRowToSqlite(tempDir, { filePath: "rounds/b.json:prompt", vector: [0.2] }, { hostname: "host-b" });
 
 		const index = loadMergedIndex(tempDir);
 		expect(index.map((entry) => entry.filePath).sort()).toEqual(["rounds/a.json:prompt", "rounds/b.json:prompt"]);
@@ -114,7 +106,7 @@ describe("merged index read surface (#149)", () => {
 		expect(loadMergedIndex(path.join(tempDir, "missing"))).toEqual([]);
 	});
 
-	it("returns an empty index without error for an empty shard set", () => {
+	it("returns an empty index without error for an empty artifact set", () => {
 		expect(loadMergedIndex(tempDir)).toEqual([]);
 	});
 });
@@ -130,18 +122,19 @@ describe("startup pending predicate spans shards (D-010, #149)", () => {
 		fs.rmSync(tempDir, { recursive: true, force: true });
 	});
 
-	// The startup embedding predicate is built over the merged shard view (the
-	// same composition semblr.ts wires: loadShardVectorIndex →
+	// The startup embedding predicate is built over the merged artifact view
+	// (the same composition semblr.ts wires: loadIndexSqliteMerged →
 	// buildCurrentModelRowPredicate). A round a foreign host already embedded
-	// with the current model — its rows live only in the foreign shard — must
-	// count as covered, so it is not re-embedded locally on every startup.
-	it("counts a foreign-shard row as covered by the current-model predicate", () => {
-		fs.writeFileSync(
-			path.join(tempDir, "index.host-b"),
-			`${Buffer.from(JSON.stringify([0.2])).toString("base64url")},rounds/foreign.json:prompt,test-model\n`,
+	// with the current model — its rows live only in the foreign artifact —
+	// must count as covered, so it is not re-embedded locally on every startup.
+	it("counts a foreign-artifact row as covered by the current-model predicate", () => {
+		appendIndexRowToSqlite(
+			tempDir,
+			{ filePath: "rounds/foreign.json:prompt", vector: [0.2], model: "test-model" },
+			{ hostname: "host-b" },
 		);
 
-		const indexEntries = loadShardVectorIndex(tempDir);
+		const indexEntries = loadIndexSqliteMerged(tempDir, { hostname: os.hostname() });
 		const hasCurrentModelRows = buildCurrentModelRowPredicate(indexEntries, "test-model");
 		expect(hasCurrentModelRows("foreign.json")).toBe(true);
 	});
@@ -377,5 +370,179 @@ describe("injection per-model query vectors (#153)", () => {
 		expect(scored.map((result) => result.fileName)).toEqual(["rounds/a.json"]);
 		expect(viaHelper.map((result) => result.fileName)).toEqual(["rounds/a.json"]);
 		expect(scored[0]?.bestScore).toBeCloseTo(0.8, 10);
+	});
+});
+
+describe("orphan-row preservation over the SQL store (#158 unit-015, D-007)", () => {
+	let tempDir = "";
+
+	beforeEach(() => {
+		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "semblr-orphan-sql-"));
+	});
+
+	afterEach(() => {
+		fs.rmSync(tempDir, { recursive: true, force: true });
+	});
+
+	// claim: sqlite-embedding-index-BR-1/issue-158-BR-1/orphan-rows-survive-host-local-compaction
+	// claim text: Orphan rows — index rows whose round files are missing (not yet synced) — are preserved in the index when host-local compaction runs; the SQL store never prunes them.
+	// scenario: Scenario: Orphan rows survive host-local compaction — Given rows whose round files are missing (not yet synced), When host-local compaction runs, Then the orphan rows are preserved in the index
+	it("preserves rows whose round files are missing across a compaction-shaped re-append", () => {
+		// The store holds rows for a synced round (whose files exist) and an
+		// orphan round (whose files are missing — not yet synced). Host-local
+		// compaction re-appends the synced round's rows and deletes its round
+		// file; the orphan rows must survive: the SQL store's writes are
+		// upserts keyed on (file_path, label, model) — nothing deletes rows
+		// whose round file is absent (D-007; the accepted forfeit path is the
+		// discarded-artifact case, unit-008's R1.F1, not this one).
+		const orphanPath = "rounds/orphan.json:prompt";
+		const syncedPath = "rounds/synced.json:prompt";
+		appendIndexRowToSqlite(
+			tempDir,
+			{ filePath: orphanPath, vector: [0.1, 0.2, 0.3], model: "m" },
+			{ hostname: "test-host" },
+		);
+		appendIndexRowToSqlite(
+			tempDir,
+			{ filePath: syncedPath, vector: [0.4, 0.5, 0.6], model: "m" },
+			{ hostname: "test-host" },
+		);
+
+		// Host-local compaction: the synced round's files are deleted, its row
+		// is re-appended with a fresh vector; nothing touches the orphan row.
+		fs.rmSync(path.join(tempDir, "rounds"), { recursive: true, force: true });
+		fs.mkdirSync(path.join(tempDir, "rounds"), { recursive: true });
+		fs.writeFileSync(path.join(tempDir, "rounds", "synced.json"), '{"userPrompt":"s"}');
+		appendIndexRowToSqlite(
+			tempDir,
+			{ filePath: syncedPath, vector: [0.9, 0.9, 0.9], model: "m" },
+			{ hostname: "test-host" },
+		);
+
+		const rows = readOwnIndexSqlite(tempDir, { hostname: "test-host" });
+		const byPath = new Map(rows.map((row) => [row.filePath, row.vector]));
+		// The orphan row survives the compaction with its original vector.
+		expect(byPath.get(orphanPath)).toEqual([0.1, 0.2, 0.3]);
+		// The re-appended row replaced its predecessor (D-006 idempotency).
+		expect(byPath.get(syncedPath)).toEqual([0.9, 0.9, 0.9]);
+		expect(rows).toHaveLength(2);
+	});
+});
+
+describe("round-level injection retrieval (#158 unit-015)", () => {
+	let tempDir = "";
+
+	beforeEach(() => {
+		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "semblr-injection-retrieval-"));
+	});
+
+	afterEach(() => {
+		fs.rmSync(tempDir, { recursive: true, force: true });
+	});
+
+	// The injection path retrieves through the SQLite round-level surface:
+	// the store returns at most `roundsLimit` DISTINCT ROUNDS (best row per
+	// round), and a round carrying many rows cannot eat the budget — the
+	// multi-row round is retrieved as ONE entry, not several.
+	it("retrieves a round-budget of distinct rounds through the SQL surface", async () => {
+		fs.mkdirSync(path.join(tempDir, "rounds"), { recursive: true });
+		fs.writeFileSync(
+			path.join(tempDir, "rounds", "a.json"),
+			JSON.stringify({ userPrompt: "a", responseSequence: "r" }),
+		);
+		for (let i = 0; i < 6; i++) {
+			fs.writeFileSync(
+				path.join(tempDir, "rounds", `b${i}.json`),
+				JSON.stringify({ userPrompt: `b${i}`, responseSequence: "r" }),
+			);
+		}
+		const hostname = os.hostname();
+		appendIndexRowToSqlite(
+			tempDir,
+			{ filePath: "rounds/a.json:prompt", vector: [1, 0, 0], model: "m" },
+			{ hostname },
+		);
+		for (let i = 0; i < 6; i++) {
+			appendIndexRowToSqlite(
+				tempDir,
+				{ filePath: `rounds/b${i}.json:prompt`, vector: [0, 1, i * 0.01], model: "m" },
+				{ hostname },
+			);
+		}
+
+		const scored = await scoreInjectionRounds(createRound(), {
+			userPrompt: "which rounds does the injection retrieve",
+			envPreamble: "",
+			index: [],
+			configuredModel: "m",
+			embedQuery: async () => [1, 0, 0],
+			readRound: (filePath) => {
+				try {
+					return JSON.parse(fs.readFileSync(path.join(tempDir, filePath), "utf-8"));
+				} catch {
+					return null;
+				}
+			},
+			retrieval: { roundsLimit: 3, roundsDir: tempDir },
+		});
+
+		// The budget is 3 DISTINCT ROUNDS — never more, however many rows the
+		// store holds; the top-scoring round (a.json) is among them.
+		expect(scored.length).toBeLessThanOrEqual(3);
+		expect(scored.map((r) => r.fileName)).toContain("rounds/a.json");
+		expect(new Set(scored.map((r) => r.fileName)).size).toBe(scored.length);
+	});
+
+	// PR-174 F2: the production injection caller passes no materialized index
+	// at all — the model set arrives from the store's SELECT DISTINCT model
+	// aggregate (indexModels), and retrieval stays on the SQL surface. A
+	// foreign model present only in the store is embedded and scored in its
+	// own vector space from the aggregate-discovered model set.
+	it("scores a foreign model's rows from the indexModels aggregate alone (PR-174 F2)", async () => {
+		fs.mkdirSync(path.join(tempDir, "rounds"), { recursive: true });
+		for (const name of ["own.json", "foreign.json"]) {
+			fs.writeFileSync(
+				path.join(tempDir, "rounds", name),
+				JSON.stringify({ userPrompt: name, responseSequence: "r" }),
+			);
+		}
+		const hostname = os.hostname();
+		appendIndexRowToSqlite(
+			tempDir,
+			{ filePath: "rounds/own.json:prompt", vector: [1, 0, 0], model: "m" },
+			{ hostname },
+		);
+		appendIndexRowToSqlite(
+			tempDir,
+			{ filePath: "rounds/foreign.json:prompt", vector: [0, 1, 0], model: "model-b" },
+			{ hostname },
+		);
+
+		const embedCalls: string[] = [];
+		const scored = await scoreInjectionRounds(createRound(), {
+			userPrompt: "which model's space scores which round",
+			envPreamble: "",
+			indexModels: ["m", "model-b"],
+			configuredModel: "m",
+			embedQuery: async (_input, model) => {
+				embedCalls.push(model);
+				return model === "model-b" ? [0, 1, 0] : [1, 0, 0];
+			},
+			readRound: (filePath) => {
+				try {
+					return JSON.parse(fs.readFileSync(path.join(tempDir, filePath), "utf-8"));
+				} catch {
+					return null;
+				}
+			},
+			retrieval: { roundsLimit: 3, roundsDir: tempDir },
+		});
+
+		expect([...embedCalls].sort()).toEqual(["m", "model-b"]);
+		const byFile = new Map(scored.map((r) => [r.fileName, r.semanticScore]));
+		// own.json scores 1.0 in model m's space; foreign.json scores 1.0 in
+		// model-b's space — each row scored against its own model's query vector.
+		expect(byFile.get("rounds/own.json")).toBeCloseTo(1.0, 5);
+		expect(byFile.get("rounds/foreign.json")).toBeCloseTo(1.0, 5);
 	});
 });

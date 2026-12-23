@@ -1,16 +1,19 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { DatabaseSync } from "node:sqlite";
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadOrRebuildBm25Index, ownBm25IndexPath } from "./bm25-index.ts";
 import { createRoundFilePath } from "./hash.ts";
-import { loadShardVectorIndex } from "./index-io.ts";
-import { ownShardPath } from "./index-shards.ts";
-import { appendIndexRowToShards } from "./index-storage.ts";
+import { ownSqliteArtifactPath } from "./index-sqlite.ts";
+import { loadIndexSqliteMerged } from "./index-sqlite-query.ts";
+import { appendIndexRowToSqlite, readIndexSqliteLabelMetadata, readIndexSqliteRows } from "./index-sqlite-write.ts";
+import { countUniqueIndexedRounds, type IndexEntryMetadata } from "./index-storage.ts";
 import { createRecoveryIndexDeps } from "./recovery-index-deps.ts";
+import { loadScanCutoff, saveScanCutoff } from "./scan-register.ts";
 import { loadToolIndex, ownToolIndexPath } from "./search-tools.ts";
 import { backfillMissingRounds, type IndexRecoveredRoundsDeps } from "./session-backfill.ts";
-import { runStartupBackfill } from "./startup-backfill.ts";
+import { runStartupBackfill, type StartupBackfillOutcome } from "./startup-backfill.ts";
 
 // R1.F1 (PR !160 review): the session_start handler's startup backfill block
 // (previous-session recovery + issue #136 pending scan + inline embed or
@@ -45,13 +48,20 @@ const HOST_ID = "r2f2-test";
 
 interface StartupProbe {
 	ownShardReads: number;
+	ownShardMetadata: IndexEntryMetadata[];
 	statuses: string[];
 	embedTexts: string[];
 	appendedLabels: string[];
 }
 
 function newProbe(): StartupProbe {
-	return { ownShardReads: 0, statuses: [], embedTexts: [], appendedLabels: [] };
+	return {
+		ownShardReads: 0,
+		ownShardMetadata: [],
+		statuses: [],
+		embedTexts: [],
+		appendedLabels: [],
+	};
 }
 
 beforeAll(async () => {
@@ -159,8 +169,8 @@ describe("runStartupBackfill own-shard read cost (R2.F2, issue #136)", () => {
 		probe: StartupProbe,
 		sessionDir: string,
 		opts: { recoveryIndexDeps?: IndexRecoveredRoundsDeps } = {},
-	): Promise<void> {
-		await runStartupBackfill({
+	): Promise<StartupBackfillOutcome> {
+		return runStartupBackfill({
 			reason: "startup",
 			fs,
 			roundsDir,
@@ -171,11 +181,17 @@ describe("runStartupBackfill own-shard read cost (R2.F2, issue #136)", () => {
 			recoveryIndexDeps: opts.recoveryIndexDeps ?? ({} as IndexRecoveredRoundsDeps), // unused: recoveredFiles is empty on these paths
 			appendToIndex: (filePath, vector, model, embeddingInputHash) => {
 				probe.appendedLabels.push(filePath);
-				appendIndexRowToShards(roundsDir, filePath, vector, { hostname: HOST_ID }, model, embeddingInputHash);
+				appendIndexRowToSqlite(roundsDir, { filePath, vector, model, embeddingInputHash }, { hostname: HOST_ID });
 			},
-			loadOwnShardEntries: () => {
+			loadOwnShardEntries: (pendingFiles, embeddingModel) => {
 				probe.ownShardReads++;
-				return loadShardVectorIndex(roundsDir, { shards: [ownShardPath(roundsDir, HOST_ID)] });
+				const entries = readIndexSqliteLabelMetadata(
+					ownSqliteArtifactPath(roundsDir, { hostname: HOST_ID }),
+					pendingFiles,
+					embeddingModel,
+				);
+				probe.ownShardMetadata = entries;
+				return entries;
 			},
 			ui: { setStatus: (_source: string, message: string) => probe.statuses.push(message) },
 			// Like the handler: the current session file need not exist on disk;
@@ -245,13 +261,15 @@ describe("runStartupBackfill own-shard read cost (R2.F2, issue #136)", () => {
 		// Coverage needs both a current-model :prompt and :response row.
 		const recovered = run1.recoveredFiles[0];
 		if (!recovered) throw new Error("expected one recovered round");
-		appendIndexRowToShards(roundsDir, `${recovered}:prompt`, [1, 2], { hostname: HOST_ID }, "text-embedding-3-small");
-		appendIndexRowToShards(
+		appendIndexRowToSqlite(
 			roundsDir,
-			`${recovered}:response`,
-			[3, 4],
+			{ filePath: `${recovered}:prompt`, vector: [1, 2], model: "text-embedding-3-small" },
 			{ hostname: HOST_ID },
-			"text-embedding-3-small",
+		);
+		appendIndexRowToSqlite(
+			roundsDir,
+			{ filePath: `${recovered}:response`, vector: [3, 4], model: "text-embedding-3-small" },
+			{ hostname: HOST_ID },
 		);
 		const old = new Date(Date.now() - 6 * 60 * 1000);
 		fs.utimesSync(sessionFile, old, old);
@@ -276,9 +294,9 @@ describe("runStartupBackfill own-shard read cost (R2.F2, issue #136)", () => {
 		expect(probe.ownShardReads).toBe(1);
 		// R3.F1 (PR !160 review): the production wiring's observable effect —
 		// the stranded round gains current-model `:prompt` and `:response` rows
-		// (real appends into the host's own shard), its promptEmbedding marker
+		// (real appends into the host's own artifact), its promptEmbedding marker
 		// lands on disk, and the status reports the embedded count.
-		const rows = loadShardVectorIndex(roundsDir);
+		const rows = loadIndexSqliteMerged(roundsDir, { configuredHostId: HOST_ID });
 		const currentLabels = new Set(
 			rows.filter((entry) => entry.model === "text-embedding-3-small").map((entry) => entry.filePath),
 		);
@@ -287,6 +305,49 @@ describe("runStartupBackfill own-shard read cost (R2.F2, issue #136)", () => {
 		const marker = JSON.parse(fs.readFileSync(path.join(roundsDir, recovered), "utf-8")).promptEmbedding;
 		expect(Array.isArray(marker)).toBe(true);
 		expect(probe.statuses).toContainEqual("\u{1f9e0} backfill: embedded 1 recovered round(s)");
+	});
+
+	// claim: pr-174-r9-inline-SC-1/PR174:R9.F2/test_inline_label_guard_skips_unrelated_rows
+	// claim text: the inline own-artifact label guard fetches only metadata for pending rounds'
+	//   possible labels and current/legacy models, without reading or parsing unrelated rows or vectors.
+	// scenario: Scenario: Unrelated own-artifact rows and vectors are not fetched
+	//   Given an own SQLite artifact contains unrelated indexed rounds with vector payloads
+	//   And one round is pending for inline embedding below the defer threshold
+	//   When startup checks existing labels before embedding the pending round
+	//   Then only metadata for labels the pending work can emit and applicable models is fetched
+	//   And no unrelated row or vector payload is read or JSON-parsed
+	it("test_inline_label_guard_skips_unrelated_rows", async () => {
+		const { sessionDir, recovered } = await seedStaleSession(
+			"sessions-inline-label-guard",
+			"u1",
+			"unrelated rows answer",
+		);
+		for (const row of [
+			{ filePath: "unrelated.json:round", model: "text-embedding-3-small" },
+			{ filePath: "unrelated.json:prompt", model: "text-embedding-2" },
+			{ filePath: `${recovered}:prompt`, model: "text-embedding-2" },
+		]) {
+			appendIndexRowToSqlite(roundsDir, { ...row, vector: [1, 2] }, { hostname: HOST_ID });
+		}
+		const artifact = ownSqliteArtifactPath(roundsDir, { hostname: HOST_ID });
+		const db = new DatabaseSync(artifact);
+		try {
+			db.prepare("UPDATE index_rows SET vector = ?").run("not-json");
+		} finally {
+			db.close();
+		}
+		const parseSpy = vi.spyOn(JSON, "parse");
+		const probe = newProbe();
+		try {
+			await runStartup(probe, sessionDir);
+			expect(probe.ownShardReads).toBe(1);
+			expect(probe.ownShardMetadata).toEqual([]);
+			expect(probe.appendedLabels.sort()).toEqual([`${recovered}:prompt`, `${recovered}:response`].sort());
+			expect(parseSpy.mock.calls.some(([value]) => value === "not-json")).toBe(false);
+			expect(probe.statuses.some((message) => message.includes("backfill failed"))).toBe(false);
+		} finally {
+			parseSpy.mockRestore();
+		}
 	});
 
 	it("label guard appends only the missing label's row (R3.F1)", async () => {
@@ -300,8 +361,16 @@ describe("runStartupBackfill own-shard read cost (R2.F2, issue #136)", () => {
 		// embedding call count is exactly the long-prompt triple (prompt input,
 		// response, combined).
 		const { recovered } = await seedStaleSession("sessions-label-guard", "u1", "stranded answer");
-		appendIndexRowToShards(roundsDir, `${recovered}:prompt`, [1, 2], { hostname: HOST_ID }, "text-embedding-3-small");
-		appendIndexRowToShards(roundsDir, `${recovered}:response`, [3, 4], { hostname: HOST_ID }, "text-embedding-2");
+		appendIndexRowToSqlite(
+			roundsDir,
+			{ filePath: `${recovered}:prompt`, vector: [1, 2], model: "text-embedding-3-small" },
+			{ hostname: HOST_ID },
+		);
+		appendIndexRowToSqlite(
+			roundsDir,
+			{ filePath: `${recovered}:response`, vector: [3, 4], model: "text-embedding-2" },
+			{ hostname: HOST_ID },
+		);
 		const probe = newProbe();
 		await runStartup(probe, path.join(agentDir, "sessions-label-guard"));
 		expect(probe.appendedLabels).toEqual([`${recovered}:response`]);
@@ -319,8 +388,16 @@ describe("runStartupBackfill own-shard read cost (R2.F2, issue #136)", () => {
 		const { recovered } = await seedStaleSession("sessions-stale-rows", "u1", "stale rows answer");
 		// Stale-model rows + a surviving marker: the crash left the marker from
 		// the old model's embed, the rows are old-model.
-		appendIndexRowToShards(roundsDir, `${recovered}:prompt`, [1, 2], { hostname: HOST_ID }, "text-embedding-2");
-		appendIndexRowToShards(roundsDir, `${recovered}:response`, [3, 4], { hostname: HOST_ID }, "text-embedding-2");
+		appendIndexRowToSqlite(
+			roundsDir,
+			{ filePath: `${recovered}:prompt`, vector: [1, 2], model: "text-embedding-2" },
+			{ hostname: HOST_ID },
+		);
+		appendIndexRowToSqlite(
+			roundsDir,
+			{ filePath: `${recovered}:response`, vector: [3, 4], model: "text-embedding-2" },
+			{ hostname: HOST_ID },
+		);
 		const roundPath = path.join(roundsDir, recovered);
 		const round = JSON.parse(fs.readFileSync(roundPath, "utf-8"));
 		round.promptEmbedding = [9, 9];
@@ -331,7 +408,7 @@ describe("runStartupBackfill own-shard read cost (R2.F2, issue #136)", () => {
 		// suppress them), the marker rewritten, and the status reports the pass.
 		expect(probe.appendedLabels.sort()).toEqual([`${recovered}:prompt`, `${recovered}:response`].sort());
 		expect(probe.statuses).toContainEqual("\u{1f9e0} backfill: embedded 1 recovered round(s)");
-		const rows = loadShardVectorIndex(roundsDir);
+		const rows = loadIndexSqliteMerged(roundsDir, { configuredHostId: HOST_ID });
 		const currentLabels = new Set(
 			rows.filter((entry) => entry.model === "text-embedding-3-small").map((entry) => entry.filePath),
 		);
@@ -435,7 +512,7 @@ describe("runStartupBackfill own-shard read cost (R2.F2, issue #136)", () => {
 		expect(probe.statuses).toContainEqual("\u{1f9e0} backfill: embedded 2 recovered round(s)");
 		// The recovered and the stranded round converge: current-model :prompt/
 		// :response rows and a promptEmbedding marker on disk for every file.
-		const rows = loadShardVectorIndex(roundsDir);
+		const rows = loadIndexSqliteMerged(roundsDir, { configuredHostId: HOST_ID });
 		const currentLabels = new Set(
 			rows.filter((entry) => entry.model === "text-embedding-3-small").map((entry) => entry.filePath),
 		);
@@ -447,5 +524,105 @@ describe("runStartupBackfill own-shard read cost (R2.F2, issue #136)", () => {
 		}
 		// No backfill failure was swallowed.
 		expect(probe.statuses.some((m) => m.includes("backfill failed"))).toBe(false);
+	});
+
+	// Issue #158 (unit-008 consumer wiring): the startup backfill consults the
+	// recovery path before scanning. A corrupt own artifact is discarded (the
+	// store is treated as empty), the scan register is cleared so the session
+	// scan runs full, and the pending scan over the empty store re-embeds the
+	// round files on disk — the register drives the re-embedding (D-010).
+	it("discards a corrupt own artifact, clears the scan register, and rebuilds forward", async () => {
+		// A closed previous session whose round is NOT yet filed. With a scan
+		// cutoff beyond the session's mtime the dir scan would skip it — unless
+		// recovery discarded the corrupt artifact and cleared the register.
+		const sessionDir = path.join(agentDir, "sessions-recovery-wiring");
+		fs.mkdirSync(sessionDir, { recursive: true });
+		const sessionFile = writeSessionFile(sessionDir, [userMsg(LONG_PROMPT, "u1"), assistantMsg("recovered answer")]);
+		const old = new Date(Date.now() - 6 * 60 * 1000);
+		fs.utimesSync(sessionFile, old, old);
+		const stateDir = path.join(agentDir, "state");
+		// A cutoff in the future would prune the whole session dir from the scan.
+		const futureCutoff = Date.now() + 60 * 60 * 1000;
+		saveScanCutoff(stateDir, sessionDir, futureCutoff);
+		// Corrupt own artifact: garbage bytes (unit-008's corrupt predicate).
+		const ownArtifact = ownSqliteArtifactPath(roundsDir, { hostname: HOST_ID });
+		fs.writeFileSync(ownArtifact, "this is not a sqlite database\u0000");
+		const probe = newProbe();
+		// Real recovery deps: the recoveredFiles>0 branch indexes the recovered
+		// round (bm25 upsert + flush) like production.
+		const bm25IndexPath = ownBm25IndexPath(roundsDir, HOST_ID);
+		const toolIndexPath = ownToolIndexPath(roundsDir, HOST_ID);
+		let cachedBm25: ReturnType<typeof loadOrRebuildBm25Index> | null = null;
+		await runStartup(probe, sessionDir, {
+			recoveryIndexDeps: createRecoveryIndexDeps({
+				roundsDir,
+				bm25IndexPath,
+				toolIndexPath,
+				loadBm25Index: () => (cachedBm25 ??= loadOrRebuildBm25Index(bm25IndexPath, roundsDir)),
+			}),
+		});
+		// The discard was surfaced, the session scan ran full (the old session's
+		// round was recovered), and the empty store made it pending inline.
+		expect(probe.statuses.some((m) => m.includes("Discarding corrupt embedding-index artifact"))).toBe(true);
+		expect(probe.statuses).toContainEqual("\u{1f9e0} backfill: recovered 1 round(s) from previous session");
+		expect(probe.statuses).toContainEqual("\u{1f9e0} backfill: embedded 1 recovered round(s)");
+		// The register no longer prunes the session dir: the run re-saved a
+		// cutoff from the examined (old) session, not the future one.
+		const cutoff = loadScanCutoff(stateDir, sessionDir);
+		expect(cutoff).not.toBeNull();
+		expect(cutoff as number).toBeLessThan(futureCutoff);
+		// The artifact was rebuilt as a valid SQLite store carrying the rows.
+		const rows = readIndexSqliteRows(ownArtifact);
+		expect(rows.some((row) => row.filePath.endsWith(":prompt"))).toBe(true);
+		expect(rows.some((row) => row.filePath.endsWith(":response"))).toBe(true);
+	});
+
+	// claim: pr174-r8-SC-1/issue-158-SC-1/test_startup_pending_scan_preserves_coverage_without_reading_embedding_payloads
+	// claim text: startup evaluates pending rounds and reuses the fresh result for
+	//   the indexed count from filePath/model metadata without reading or parsing
+	//   embedding vector payloads; classification matches the full-row reference.
+	// scenario: Scenario: Startup preserves coverage without reading embedding payloads
+	it("test_startup_pending_scan_preserves_coverage_without_reading_embedding_payloads", async () => {
+		const { sessionDir, recovered } = await seedStaleSession("sessions-metadata-scan", "u1", "metadata scan answer");
+		appendIndexRowToSqlite(
+			roundsDir,
+			{ filePath: `${recovered}:prompt`, vector: [1, 2], model: "text-embedding-3-small" },
+			{ hostname: HOST_ID },
+		);
+		appendIndexRowToSqlite(
+			roundsDir,
+			{ filePath: `${recovered}:response`, vector: [3, 4], model: "text-embedding-3-small" },
+			{ hostname: HOST_ID },
+		);
+		const artifact = ownSqliteArtifactPath(roundsDir, { hostname: HOST_ID });
+		const db = new DatabaseSync(artifact);
+		try {
+			db.prepare("UPDATE index_rows SET vector = ? WHERE file_path = ?").run("not-json", `${recovered}:prompt`);
+		} finally {
+			db.close();
+		}
+		// The full-row reference cannot parse this payload; metadata classification must not need it.
+		expect(() => readIndexSqliteRows(artifact)).toThrow();
+
+		const parseSpy = vi.spyOn(JSON, "parse");
+		const probe = newProbe();
+		try {
+			const outcome = await runStartup(probe, sessionDir);
+			expect(outcome.indexEntries).toEqual(
+				expect.arrayContaining([
+					{ filePath: `${recovered}:prompt`, model: "text-embedding-3-small" },
+					{ filePath: `${recovered}:response`, model: "text-embedding-3-small" },
+				]),
+			);
+			expect(outcome.indexEntries?.every((entry) => !("vector" in entry))).toBe(true);
+			expect(countUniqueIndexedRounds(outcome.indexEntries ?? [])).toBe(1);
+			expect(parseSpy.mock.calls.some(([value]) => value === "not-json")).toBe(false);
+			expect(probe.ownShardReads).toBe(0);
+			expect(probe.embedTexts).toEqual([]);
+			expect(probe.statuses.some((message) => message.includes("backfill failed"))).toBe(false);
+			expect(probe.statuses.some((message) => message.includes("pending embedding backfill"))).toBe(false);
+		} finally {
+			parseSpy.mockRestore();
+		}
 	});
 });

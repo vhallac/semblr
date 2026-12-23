@@ -1,5 +1,5 @@
 /**
- * digest-all.ts — Bulk-embed all pi session JSONL files into the semblr index.
+ * digest-all.ts — Bulk-embed all pi session JSONL files into the semblr SQLite index.
  *
  * Iterates every session in ~/.pi/agent/sessions/, skips already-indexed rounds,
  * and embeds through the configured Semblr provider/model.
@@ -7,8 +7,9 @@
  * Usage:
  *   npx tsx scripts/digest-all.ts
  *
- * Re-runnable: appends new rows and rewrites rows whose explicit model differs
- * from the current configured embedding model.
+ * Re-runnable: reads the merged SQLite artifact set and rewrites stale rows in the
+ * host's own artifact when the explicit model differs from the current configured
+ * embedding model.
  */
 
 import * as fs from "node:fs";
@@ -31,24 +32,22 @@ import {
 	forcingReproducibleSuffixes,
 	ownShardHasStaleForcingRow,
 } from "../lib/embed-round.ts";
-import { describeForeignShards, recordForeignBacklog } from "../lib/foreign-backlog.ts";
+import { describeForeignIndexArtifacts, recordForeignBacklog } from "../lib/foreign-backlog.ts";
 import {
 	buildStaleContentMatchMap,
-	flushOwnShardVectorIndex,
 	indexRoundFileFromPath,
 	indexRowSuffix,
-	loadShardVectorIndex,
-	loadVectorIndex,
 	type VectorIndexEntry,
 } from "../lib/index-io.ts";
-import { adoptOwnShard, discoverIndexShards } from "../lib/index-shards.ts";
+import { ensureOwnIndexArtifact, readOwnIndexSqlite } from "../lib/index-sqlite-adopt.ts";
+import { loadForeignIndexSqlite } from "../lib/index-sqlite-query.ts";
+import { rewriteOwnIndexSqlite } from "../lib/index-sqlite-write.ts";
 import { type ParsedPiRound, parsePiSessionJsonl } from "../lib/pi-session.ts";
 import { deriveRoundFile, embeddingMaxTokensToResponseBytes } from "../lib/round-capture.ts";
 import { buildCheckpointSummaryText, type CheckpointSummary, type RoundData } from "../lib/round-data.ts";
 import {
 	resolveScriptApiKey,
 	resolveScriptConfig,
-	resolveScriptIndexPath,
 	resolveScriptModelRegistry,
 	type ScriptConfigOptions,
 	scriptEmbeddingConfig,
@@ -71,8 +70,9 @@ function defaultSessionsDir(agentDir: string): string {
 	return path.resolve(agentDir, "sessions");
 }
 
-// Keep bulk digest single-worker: stale-hash migrations rewrite index.csv and delete
-// duplicate files, so concurrent duplicate-content rounds can race and leave stale refs.
+// Keep bulk digest single-worker: stale-hash migrations rewrite the own SQLite
+// artifact and delete duplicate files, so concurrent duplicate-content rounds can
+// race and leave stale refs.
 const CONCURRENCY = 1;
 
 // ─────────────────────────────────────────────
@@ -240,7 +240,6 @@ function findOrphanIndexEntries(existingEntries: VectorIndexEntry[], entries: Ve
 export interface DigestAllOptions extends ScriptConfigOptions {
 	sessionsDir?: string;
 	roundsDir?: string;
-	indexPath?: string;
 	apiKey?: string;
 	fetchImpl?: typeof fetch;
 	modelRegistry?: EmbeddingModelRegistry;
@@ -261,14 +260,10 @@ export async function runDigestAll(options: DigestAllOptions = {}): Promise<numb
 	const config = resolveScriptConfig(options);
 	const sessionsDir = options.sessionsDir ?? defaultSessionsDir(config.agentDir);
 	const roundsDir = options.roundsDir ?? config.roundsDir;
-	const indexPath = resolveScriptIndexPath(config, roundsDir, options.indexPath);
-	// Issue #149: the vector index is a set of per-host shards
-	// (`index.<hostname>`), not one shared `index.csv`. The shard root is the
-	// directory that holds the index artifact — the rounds dir in every
-	// default configuration, and the directory of an explicit `--index-path`
-	// (issue 4.a). The sweep reads the merged view of every shard but writes
-	// only its own shard.
-	const shardRoot = path.dirname(indexPath);
+	const shardRoot = path.resolve(roundsDir);
+	// Issue #149: the vector index is a set of per-host SQLite artifacts
+	// (`index.<hostId>.sqlite`). The artifact root is the resolved rounds dir. The
+	// sweep reads the merged view of every artifact but writes only its own artifact.
 	// Issue #149 (OI-6): the own shard is named after the resolved host id.
 	const hostId = options.hostname ?? config.hostId;
 	// Issue #152: the keyword artifacts are the host's own
@@ -311,40 +306,36 @@ export async function runDigestAll(options: DigestAllOptions = {}): Promise<numb
 
 	// Ensure rounds dir
 	f.mkdirSync(roundsDir, { recursive: true });
-	// Issue #149: ensure the shard root exists (it is the rounds dir in every
-	// default configuration, and the directory of an explicit `--index-path`).
+	// Issue #149/#158: ensure the index root exists (the resolved rounds dir).
 	f.mkdirSync(shardRoot, { recursive: true });
 
-	// Issue #149: claim the legacy headerless `index.csv` before loading (Q1
-	// option b — atomic same-directory rename, decision 015). The sweep is a
-	// writer, and the own shard's rows must be known before the merge phase so
-	// a wholesale rewrite never drops the legacy rows. When the host already
-	// has a shard of its own, the legacy file is left in place and stays part
-	// of the read shard set.
-	const { shardPath: ownShard } = adoptOwnShard(shardRoot, { fsImpl: f, hostname: hostId });
+	// Issue #158 (unit-018): ensure the host's own SQLite artifact before
+	// loading — a legacy CSV (the legacy `index.csv` or the host's own CSV
+	// shard) is converted here on this first write (A-2), so the sweep's
+	// baseline never drops the legacy rows and the merged read sees them.
+	// When the host already has its artifact, this is a no-op.
+	const { ownPath: ownArtifact } = ensureOwnIndexArtifact(shardRoot, { configuredHostId: hostId, fsImpl: f });
 
-	// Issue #139/#149: parse the index exactly once per run and derive every
+	// Issue #139/#149: load the merged SQLite artifact set once per run and derive every
 	// index-level structure from that single pass — the dedup set, the
 	// model-mismatch set, and the F2 sweep-heal response-vector map. processRound
 	// used to re-read and re-parse the index twice per round (O(n²)); the
 	// in-memory sets it now consumes are seeded from this one load.
 	// Legacy two-column rows have no model and are treated as current per #62.
 	//
-	// Issue #149: the load spans the whole shard set (D-006 sweep clause — a
-	// foreign host may have embedded a round this host is about to re-embed),
-	// but the rows are split by shard: only the own shard's rows are ever
-	// rewritten, and a foreign shard is never written by this host (D-005).
-	// The own shard is read strictly (a corrupt own row must not be dropped by
-	// a rewrite); foreign shards are read tolerantly (a corrupt foreign row is
-	// skipped with a warning, never fatal).
-	const shardPaths = discoverIndexShards(shardRoot, f);
-	const foreignShards = shardPaths.filter((shardPath) => shardPath !== ownShard);
-	const ownEntries = loadVectorIndex(ownShard, f);
-	// Keep an immutable baseline of the own shard before the sweep's embedding
-	// work. The final locked flush compares its fresh read with this snapshot
-	// to identify rows appended concurrently and preserve them.
+	// Issue #158 (unit-018): the load spans the SQLite artifact set — the own
+	// artifact is read strictly (recovery owns a missing table), foreign
+	// artifacts are read tolerantly (a corrupt foreign artifact is skipped with
+	// a warning, never fatal) — but the rows are split by artifact: only the own
+	// artifact is ever rewritten, and a foreign artifact is never written by
+	// this host (D-005).
+	const ownEntries = readOwnIndexSqlite(shardRoot, { configuredHostId: hostId, fsImpl: f });
+	// Keep an immutable baseline of the own rows before the sweep's embedding
+	// work. The final rewrite re-reads under its write transaction and preserves
+	// rows absent from this snapshot to keep concurrent appends.
 	const ownEntriesBaseline = ownEntries.map((entry) => ({ ...entry }));
-	const foreignEntries = loadShardVectorIndex(shardRoot, { fsImpl: f, shards: foreignShards });
+	const foreignArtifacts = loadForeignIndexSqlite(shardRoot, { configuredHostId: hostId, fsImpl: f });
+	const foreignEntries = foreignArtifacts.flatMap((artifact) => artifact.entries);
 	const indexEntries = [...ownEntries, ...foreignEntries];
 	const existingRounds = new Set<string>();
 	const modelMismatchedRounds = new Set<string>();
@@ -495,7 +486,7 @@ export async function runDigestAll(options: DigestAllOptions = {}): Promise<numb
 	// flushed exactly once after the batch (mirroring indexRecoveredRounds'
 	// flushBm25 seam, lib/session-backfill.ts). The tool-index and vector-index
 	// sets are seeded once and updated in memory as rows are appended/replaced,
-	// so processRound never re-parses index.csv or the tool index per round.
+	// so processRound never re-parses the SQLite artifacts or the tool index per round.
 	let bm25Index = loadBm25Index(bm25IndexPath, f);
 	// Issue #152 F2: seed-from-legacy — when the host has no own BM25 artifact
 	// yet but a legacy `index.bm25.json` exists, load the legacy content into
@@ -696,7 +687,7 @@ export async function runDigestAll(options: DigestAllOptions = {}): Promise<numb
 		// Skip embedding if already indexed under the correct hash and current model.
 		// Issue #139: indexedRounds/modelMismatched are kept current in memory (seeded
 		// from the one index load, updated on migration above and on row writes below),
-		// so this no longer re-parses index.csv per round.
+		// so this no longer re-parses the SQLite artifacts per round.
 		const needsModelReindex = modelMismatched.has(roundFile);
 		if (indexedRounds.has(roundFile) && !needsModelReindex) {
 			completed++;
@@ -859,32 +850,35 @@ export async function runDigestAll(options: DigestAllOptions = {}): Promise<numb
 	// non-writing (PR #138) and round files are the source of truth.
 	writeBm25Index(bm25IndexPath, bm25Index, f);
 
-	// Issue #142: flush the buffered vector-index rows once for the whole batch
-	// (tmp+rename, decision 015) — one full index write per run, mirroring the
-	// writeBm25Index seam. A crash before this point self-heals: round files are
-	// durable and the next run re-derives the rows. Skipped when the batch
-	// mutated nothing (no-op run) so the on-disk bytes are left untouched.
-	//
-	// Issue #149: the wholesale rewrite is scoped to the host's own shard
-	// (`index.<hostname>`) — a foreign shard is never rewritten by this host
-	// (D-005), and its bytes stay exactly as they were.
+	// Issue #158 (unit-018): flush the buffered rows once for the whole batch —
+	// one wholesale rewrite of the own SQLite artifact per run, mirroring the
+	// writeBm25Index seam. The rewrite re-reads under its write transaction and
+	// preserves rows the baseline does not hold, so an append that landed while
+	// the sweep worked is never dropped; SQLite's journal replaces the lockfile.
+	// A crash before this point self-heals: round files are durable and the
+	// next run re-derives the rows. Skipped when the batch mutated nothing
+	// (no-op run) so the on-disk bytes are left untouched. A foreign artifact
+	// is never rewritten by this host (D-005) and its bytes stay exactly as they
+	// were.
 	if (indexDirty) {
-		flushOwnShardVectorIndex(shardRoot, ownEntries, {
-			hostname: hostId,
-			fsImpl: f,
+		rewriteOwnIndexSqlite(shardRoot, ownEntries, {
+			configuredHostId: hostId,
 			baselineEntries: ownEntriesBaseline,
 		});
 	}
 
-	// Issue #149 (OI-8): the sweep rewrote the host's own shard; the foreign
-	// shards are still outstanding. The one-line notice is transient, so the
-	// outstanding foreign shards are recorded in the backlog state file. The
-	// record replaces the entries of this script — including the entry the
-	// other host recorded for this host's shard, which the sweep just
-	// resolved.
+	// Issue #149 (OI-8) / #158: the sweep rewrote the host's own artifact; the
+	// foreign artifacts are still outstanding. The record replaces the entries
+	// of this script — including the entry the other host recorded for this
+	// host's artifact, which the sweep just resolved.
 	if (indexDirty) {
 		try {
-			recordForeignBacklog(shardRoot, "digest-all", describeForeignShards(shardRoot, [ownShard], f), f);
+			recordForeignBacklog(
+				shardRoot,
+				"digest-all",
+				describeForeignIndexArtifacts(shardRoot, { configuredHostId: hostId, fsImpl: f }),
+				f,
+			);
 		} catch {
 			// The backlog is advisory state — a failed record must never
 			// break the sweep it describes.
@@ -894,7 +888,9 @@ export async function runDigestAll(options: DigestAllOptions = {}): Promise<numb
 	const finalCount = ownEntries.length + foreignEntries.length;
 
 	out.log(`\n✅ Done in ${elapsed}s. ${completed} rounds embedded, ${errors} errors.`);
-	out.log(`   Index: ${finalCount} vectors across ${shardPaths.length} shard(s) (own shard: ${ownShard})`);
+	out.log(
+		`   Index: ${finalCount} vectors across ${foreignArtifacts.length + 1} artifact(s) (own artifact: ${path.basename(ownArtifact)})`,
+	);
 	out.log(
 		`   Rounds: ${f.readdirSync(roundsDir).filter((rf) => rf.endsWith(".json") && !rf.startsWith("index")).length} files`,
 	);

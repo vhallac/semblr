@@ -13,7 +13,6 @@ export interface SemblrConfig {
 	embeddingMaxTokens: number;
 	embeddingApiUrl?: string;
 	roundsDir: string;
-	indexPath: string;
 	/**
 	 * Stable id of this host — the shard name component (`index.<hostId>`).
 	 * Resolved from `SEMBLR_HOST_ID`, then `os.hostname()`; nothing is persisted.
@@ -83,7 +82,7 @@ export interface SemblrConfigDeps {
 	warn?: (message: string) => void;
 }
 
-type ConfigKey = keyof Omit<SemblrConfig, "agentDir" | "indexPath">;
+type ConfigKey = keyof Omit<SemblrConfig, "agentDir">;
 type SettingValue = string | number | boolean | null | SettingRecord | SettingValue[];
 type SettingRecord = { [key: string]: SettingValue | undefined };
 
@@ -284,7 +283,6 @@ export function loadSemblrConfig(deps: SemblrConfigDeps = {}): SemblrConfig {
 		),
 		embeddingApiUrl: resolveString("embeddingApiUrl", undefined, env, mergedSettings, {}),
 		roundsDir,
-		indexPath: path.join(roundsDir, "index.csv"),
 		groupThreshold: resolveNumber("groupThreshold", DEFAULTS.groupThreshold, env, mergedSettings, {}, warn),
 		minSimilarity: resolveNumber("minSimilarity", DEFAULTS.minSimilarity, env, mergedSettings, {}, warn),
 		embedTimeoutMs: resolveNumber("embedTimeoutMs", DEFAULTS.embedTimeoutMs, env, mergedSettings, {}, warn),

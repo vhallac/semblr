@@ -20,13 +20,16 @@ import { pathToFileURL } from "node:url";
 import { atomicWriteFileSync } from "../lib/atomic-write.ts";
 import { type ClaudeRound, claudeRoundFileName, parseClaudeCodeJsonl } from "../lib/claude-code.ts";
 import { type EmbeddingModelRegistry, embedText, normalize } from "../lib/embed.ts";
-import { loadIndexedRoundFilesSharded } from "../lib/index-io.ts";
+import { indexRoundFileFromPath } from "../lib/index-io.ts";
+import { ensureOwnIndexArtifact } from "../lib/index-sqlite-adopt.ts";
+import { loadIndexSqliteMerged } from "../lib/index-sqlite-query.ts";
 import {
 	resolveScriptApiKey,
 	resolveScriptConfig,
 	resolveScriptIndexContext,
 	resolveScriptModelRegistry,
 	type ScriptConfigOptions,
+	type ScriptIndexFs,
 	scriptEmbeddingConfig,
 } from "../lib/script-config.ts";
 
@@ -63,7 +66,6 @@ export function walkJsonlFiles(dir: string, deps: { fsImpl?: typeof fs } = {}): 
 export interface ImportClaudeCodeOptions extends ScriptConfigOptions {
 	projectsDir?: string;
 	roundsDir?: string;
-	indexPath?: string;
 	dryRun?: boolean;
 	includeSidechains?: boolean;
 	limit?: number | null;
@@ -74,6 +76,8 @@ export interface ImportClaudeCodeOptions extends ScriptConfigOptions {
 	stdout?: Pick<typeof console, "log">;
 	stderr?: Pick<typeof console, "error">;
 	fsImpl?: typeof fs;
+	/** fs seam for the shard reads/writes and the shard lock (tests). */
+	indexFsImpl?: ScriptIndexFs;
 }
 
 export async function runImportClaudeCode(options: ImportClaudeCodeOptions = {}): Promise<number> {
@@ -82,7 +86,7 @@ export async function runImportClaudeCode(options: ImportClaudeCodeOptions = {})
 	const roundsDir = options.roundsDir ?? config.roundsDir;
 	// Issue #149: the index is a set of per-host shards — the merged view
 	// decides what is already indexed, writes land in the host's own shard.
-	const index = resolveScriptIndexContext(config, roundsDir, options.indexPath);
+	const index = resolveScriptIndexContext(config, roundsDir);
 	const modelRegistry = resolveScriptModelRegistry(config, options);
 	const embeddingConfig = scriptEmbeddingConfig(config);
 	const dryRun = options.dryRun ?? false;
@@ -120,7 +124,14 @@ export async function runImportClaudeCode(options: ImportClaudeCodeOptions = {})
 		}
 	}
 
-	const indexed = loadIndexedRoundFilesSharded(index.shardRoot);
+	// Issue #158 (unit-018): the skip guard reads the SQLite merged view — the
+	// script's own appends (now SQLite rows via the appendRow seam) must be
+	// visible to it, or a re-import re-embeds everything.
+	const indexed = new Set(
+		loadIndexSqliteMerged(index.shardRoot, { configuredHostId: config.hostId }).map((entry) =>
+			path.basename(indexRoundFileFromPath(entry.filePath)),
+		),
+	);
 	const seen = new Set<string>();
 	let duplicates = 0;
 	let alreadyIndexed = 0;
@@ -145,6 +156,14 @@ export async function runImportClaudeCode(options: ImportClaudeCodeOptions = {})
 	);
 
 	if (dryRun || newRounds.length === 0) return 0;
+
+	// PR-174 R2.F1: the script's first write must not create a bare artifact.
+	// Mirrors scripts/digest-session.ts — ensureOwnIndexArtifact runs before the
+	// first appendRow, so the own artifact carries its import_marker (and any
+	// legacy CSV is adopted). Without it, every later ensureOwnIndexArtifact
+	// call hits the healthy-artifact early return and the legacy corpus is
+	// stranded forever.
+	ensureOwnIndexArtifact(index.shardRoot, { configuredHostId: config.hostId, fsImpl: options.indexFsImpl });
 
 	f.mkdirSync(roundsDir, { recursive: true });
 	let completed = 0;
@@ -187,13 +206,13 @@ export async function runImportClaudeCode(options: ImportClaudeCodeOptions = {})
 	const started = Date.now();
 	await Promise.all(workers);
 	const elapsed = ((Date.now() - started) / 1000).toFixed(1);
-	const vectors = index.readMergedLines().length;
+	const vectors = index.readMergedEntries().length;
 	const roundFiles = f.existsSync(roundsDir)
 		? f.readdirSync(roundsDir).filter((rf) => rf.endsWith(".json")).length
 		: 0;
 
 	out.log(`\n✅ Done in ${elapsed}s. ${completed} Claude Code rounds imported, ${errors} errors.`);
-	out.log(`   Index: ${vectors} vectors at ${index.ownShardPath}`);
+	out.log(`   Index: ${vectors} vectors at ${index.ownArtifactPath}`);
 	out.log(`   Rounds: ${roundFiles} files at ${roundsDir}`);
 	return 0;
 }

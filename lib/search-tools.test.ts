@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ToolCallDetail } from "./round-data.ts";
 import {
+	appendLineWithLock,
 	appendToolIndexRows,
 	buildSearchableText,
 	buildToolIndexRows,
@@ -35,6 +36,25 @@ afterEach(() => {
 describe("toolIndexPathForRoundsDir", () => {
 	it("builds a sibling path to index.csv", () => {
 		expect(toolIndexPathForRoundsDir("/foo/rounds")).toBe("/foo/rounds/index-tools.fulltext.csv");
+	});
+});
+
+// Moved from index-storage.test.ts with the unit-010 CSV teardown: the
+// locked append lives with the tool index (its sole surviving caller).
+describe("appendLineWithLock", () => {
+	it("appends without reading or rewriting the existing file", () => {
+		const appended: string[] = [];
+		appendLineWithLock("/rounds/index.csv", "/rounds", "new,line\n", {
+			fsImpl: {
+				mkdirSync: () => {},
+				appendFileSync: (_p: unknown, data: string) => appended.push(data),
+				openSync: () => 1 as unknown as number,
+				closeSync: () => {},
+				unlinkSync: () => {},
+				statSync: () => ({ mtimeMs: Date.now() }),
+			} as unknown as NonNullable<Parameters<typeof appendLineWithLock>[3]>["fsImpl"],
+		});
+		expect(appended).toEqual(["new,line\n"]);
 	});
 });
 

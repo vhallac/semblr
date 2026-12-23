@@ -4,7 +4,8 @@ import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import { type Bm25Index, buildBm25Index, refreshBm25Stats, roundTextForBm25 } from "../lib/bm25-index.ts";
 import { indexRoundFileFromPath } from "../lib/index-io.ts";
-import { discoverIndexShards } from "../lib/index-shards.ts";
+import { loadIndexSqliteMerged } from "../lib/index-sqlite-query.ts";
+import { appendIndexRowsToSqlite } from "../lib/index-sqlite-write.ts";
 import type { RoundData, ToolCallDetail } from "../lib/round-data.ts";
 import { buildToolIndexRows, encodeToolIndexRow } from "../lib/search-tools.ts";
 
@@ -455,40 +456,28 @@ export function exportSampledSnapshot(
 		fsImpl.copyFileSync(path.join(roundsDir, fileName), path.join(snapshotRoundsDir, fileName));
 	}
 
-	// 2. Vector rows: filter the MERGED shard set down to the selected rounds
-	//    (dedupe first — decision 023; a foreign shard row of a selected round
-	//    is a legal retrieval row of the snapshot, and source shards are never
-	//    rewritten — decision 025).
-	const shards = discoverIndexShards(roundsDir, fsImpl);
-	const filteredVectorRows: string[] = [];
-	for (const shardPath of shards) {
-		if (!fsImpl.existsSync(shardPath)) continue;
-		// Read as Buffer to avoid Node's ~512MB string limit on readFileSync
-		// with encoding. Process line by line: each line is small.
-		const buf = fsImpl.readFileSync(shardPath);
-		let start = 0;
-		const NL = "\n".charCodeAt(0);
-		while (start < buf.length) {
-			const end = buf.indexOf(NL, start);
-			const line = (end === -1 ? buf.subarray(start) : buf.subarray(start, end)).toString("utf-8");
-			if (line.trim().length > 0) {
-				const firstComma = line.indexOf(",");
-				if (firstComma !== -1) {
-					const roundFile = path.basename(indexRoundFileFromPath(line.slice(firstComma + 1).split(",")[0] ?? ""));
-					if (selectedFiles.has(roundFile)) {
-						filteredVectorRows.push(line);
-					}
-				}
-			}
-			if (end === -1) break;
-			start = end + 1;
-		}
-	}
-	const vectorRowCount = filteredVectorRows.length;
-	fsImpl.writeFileSync(
-		path.join(snapshotRoundsDir, `index.${opts.hostId ?? "snapshot"}`),
-		filteredVectorRows.length > 0 ? `${filteredVectorRows.join("\n")}\n` : "",
+	// 2. Vector rows: read the MERGED SQLite artifact set down to the selected
+	//    rounds (loadIndexSqliteMerged applies the read-time dedupe — decision
+	//    023; a foreign artifact row of a selected round is a legal retrieval
+	//    row of the snapshot, and source artifacts are never rewritten —
+	//    decision 025). Issue #158 unit-017: legacy CSV shards are not read
+	//    (A-2: the first write adopts and converts them).
+	const filteredEntries = loadIndexSqliteMerged(roundsDir).filter((entry) =>
+		selectedFiles.has(path.basename(indexRoundFileFromPath(entry.filePath))),
 	);
+	// Issue #158 unit-017: the snapshot corpus index is written as a SQLite
+	// artifact of the snapshot host id — not a raw CSV line copy.
+	appendIndexRowsToSqlite(
+		snapshotRoundsDir,
+		filteredEntries.map((entry) => ({
+			filePath: entry.filePath,
+			vector: entry.vector,
+			model: entry.model,
+			embeddingInputHash: entry.embeddingInputHash,
+		})),
+		{ hostname: opts.hostId ?? "snapshot" },
+	);
+	const vectorRowCount = filteredEntries.length;
 
 	// 3. BM25 documents: rebuild from the selected round files only.
 	const bm25Documents = [...selectedFiles].sort().map((fileName) => {

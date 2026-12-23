@@ -1,14 +1,15 @@
 /**
- * erase-short-embeddings.ts — Remove embeddings for short-prompt rounds from index.csv
+ * erase-short-embeddings.ts — Remove embeddings for short-prompt rounds from the own SQLite index
  *
  * Short prompts (< RELEVANCE_LIST_MIN_WORDS words, default 20) produce noisy embeddings
  * that waste API credits, pollute the vector index, and cause false-positive search matches.
  *
  * This script:
- *   1. Reads all :prompt rows from index.csv
- *   2. For each, loads the round JSON and checks userPrompt word count
- *   3. If word count < 20, deletes BOTH :prompt and :response rows from index.csv
- *   4. Deletes promptEmbedding field from the round JSON file
+ *   1. Ensures the own `index.<hostId>.sqlite` artifact, adopting a legacy CSV on first write
+ *   2. Reads all :prompt rows from that artifact
+ *   3. For each, loads the round JSON and checks userPrompt word count
+ *   4. If word count < 20, deletes BOTH :prompt and :response rows from the own SQLite artifact
+ *   5. Deletes promptEmbedding from round JSON files not referenced by a foreign artifact
  *
  * Usage:
  *   npx tsx scripts/erase-short-embeddings.ts          # perform removal
@@ -22,8 +23,12 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
+import { describeForeignIndexArtifacts } from "../lib/foreign-backlog.ts";
+import { ensureOwnIndexArtifact } from "../lib/index-sqlite-adopt.ts";
+import { type IndexSqliteWriteRow, readIndexSqliteRows, rewriteOwnIndexSqlite } from "../lib/index-sqlite-write.ts";
+import type { IndexEntry } from "../lib/index-storage.ts";
 import {
-	reportForeignShards,
+	reportForeignArtifacts,
 	resolveScriptConfig,
 	resolveScriptIndexContext,
 	type ScriptConfigOptions,
@@ -43,25 +48,24 @@ function countWords(text: string): number {
 	return text.split(/\s+/).filter((w) => w.length > 0).length;
 }
 
-interface IndexEntry {
-	vectorB64: string;
-	suffix: string; // :prompt, :response, or :round
+interface RowLabel {
+	suffix: string; // :prompt, :response, :round, or :summary
 	roundFile: string; // e.g. "abc123.json"
 }
 
-function parseLine(line: string): IndexEntry | null {
-	const commaIdx = line.indexOf(",");
-	if (commaIdx === -1) return null;
-	const vectorB64 = line.slice(0, commaIdx);
-	const filePath = line.slice(commaIdx + 1);
-
-	// filePath is "abc123.json:prompt" or "abc123.json:response" or "abc123.json:round"
+// Issue #158 (unit-009): rows are structured — the stored file path carries
+// the label (`<round>.json:<suffix>`); there is no line codec anymore.
+function rowLabel(filePath: string): RowLabel | null {
 	const colonIdx = filePath.lastIndexOf(":");
 	if (colonIdx === -1) return null;
-	const roundFile = filePath.slice(0, colonIdx);
-	const suffix = filePath.slice(colonIdx);
+	return { suffix: filePath.slice(colonIdx), roundFile: path.basename(filePath.slice(0, colonIdx)) };
+}
 
-	return { vectorB64, suffix, roundFile };
+function toWriteRow(entry: IndexEntry): IndexSqliteWriteRow {
+	const row: IndexSqliteWriteRow = { filePath: entry.filePath, vector: entry.vector };
+	if (entry.model !== undefined) row.model = entry.model;
+	if (entry.embeddingInputHash !== undefined) row.embeddingInputHash = entry.embeddingInputHash;
+	return row;
 }
 
 // ─────────────────────────────────────────────
@@ -71,7 +75,6 @@ function parseLine(line: string): IndexEntry | null {
 export interface EraseShortEmbeddingsOptions extends ScriptConfigOptions {
 	args?: string[];
 	roundsDir?: string;
-	indexPath?: string;
 	minWords?: number;
 	now?: () => number;
 	/** Hostname override for tests; defaults to os.hostname(). */
@@ -86,12 +89,13 @@ export function runEraseShortEmbeddings(options: EraseShortEmbeddingsOptions = {
 	const verbose = args.includes("--verbose");
 	const config = resolveScriptConfig(options);
 	const roundsDir = options.roundsDir ?? config.roundsDir;
-	// Issue #149: the index is a set of per-host shards. The rewrite touches
-	// this host's own shard only (D-005) — a foreign shard stays byte-identical.
-	const index = resolveScriptIndexContext(config, roundsDir, options.indexPath, {
+	// Issue #158 (unit-009): the index is the host's own SQLite artifact
+	// (index.<hostId>.sqlite). The rewrite touches the own artifact only —
+	// a foreign artifact is never rewritten (D-025) and stays byte-identical.
+	const index = resolveScriptIndexContext(config, roundsDir, {
 		hostname: options.hostname,
-		script: "erase-short-embeddings",
 	});
+	const hostId = options.hostname ?? config.hostId;
 	const minWords = options.minWords ?? MIN_WORDS;
 	const out = options.stdout ?? console;
 
@@ -100,29 +104,37 @@ export function runEraseShortEmbeddings(options: EraseShortEmbeddingsOptions = {
 		return 1;
 	}
 
-	const indexLines = index.readRewriteRows();
+	// Issue #158 (unit-009): the detection read is the own SQLite artifact.
+	// Import-on-first-write (A-2): a legacy index.csv is converted into the
+	// artifact here, so the read sees every row; the artifact is created even
+	// on a no-op run (the digest-all convention).
+	ensureOwnIndexArtifact(roundsDir, { configuredHostId: hostId });
+	const indexLines = readIndexSqliteRows(index.ownArtifactPath);
 	if (indexLines.length === 0) {
 		console.log("No index entries found. Nothing to do.");
-		reportForeignShards(index, out);
+		reportForeignArtifacts(
+			index.shardRoot,
+			"erase-short-embeddings",
+			path.basename(index.ownArtifactPath),
+			hostId,
+			out,
+		);
 		return 0;
 	}
 
-	out.log(`Found ${indexLines.length} index entries (${index.ownShardPath})`);
+	out.log(`Found ${indexLines.length} index entries (${index.ownArtifactPath})`);
 
 	// Backup
 	if (doBackup && !dryRun) {
-		// Claim the legacy `index.csv` first so the backup covers the rows the
-		// rewrite publishes (the legacy rows become part of the own shard).
-		index.adopt();
-		if (fs.existsSync(index.ownShardPath)) {
-			const backupPath = `${index.ownShardPath}.bak-${options.now?.() ?? Date.now()}`;
-			fs.copyFileSync(index.ownShardPath, backupPath);
+		if (fs.existsSync(index.ownArtifactPath)) {
+			const backupPath = `${index.ownArtifactPath}.bak-${options.now?.() ?? Date.now()}`;
+			fs.copyFileSync(index.ownArtifactPath, backupPath);
 			out.log(`Backup created: ${backupPath}`);
 		}
 	}
 
 	// Parse all entries
-	const entries = indexLines.map(parseLine).filter((e): e is IndexEntry => e !== null);
+	const entries = indexLines.map((entry) => rowLabel(entry.filePath)).filter((e): e is RowLabel => e !== null);
 	out.log(`Parsed ${entries.length} valid index entries`);
 
 	// Find which round files have short prompts
@@ -163,38 +175,39 @@ export function runEraseShortEmbeddings(options: EraseShortEmbeddingsOptions = {
 
 	out.log(`\nFound ${shortRoundFiles.size} short-prompt round files to clean`);
 
-	// Filter out entries for short-prompt rounds (both :prompt and :response)
-	const retained = indexLines.filter((line) => {
-		const entry = parseLine(line);
-		if (!entry) return true; // keep unparseable lines
-		return !shortRoundFiles.has(entry.roundFile);
+	// Filter out rows for short-prompt rounds (both :prompt and :response)
+	const retained = indexLines.filter((entry) => {
+		const label = rowLabel(entry.filePath);
+		if (!label) return true; // keep unlabeled rows
+		return !shortRoundFiles.has(label.roundFile);
 	});
 
 	const removed = indexLines.length - retained.length;
 	out.log(`Would remove ${removed} index entries (${retained.length} retained)`);
 
 	if (!dryRun) {
-		// Rewrite the final lock-protected read so rows appended after the
-		// detection read are preserved; a foreign shard is never rewritten.
-		index.rewriteOwnRows((freshRows) =>
-			freshRows.filter((line) => {
-				const entry = parseLine(line);
-				return !entry || !shortRoundFiles.has(entry.roundFile);
-			}),
-		);
-		out.log(`✓ Updated ${path.basename(index.ownShardPath)} (${removed} entries removed)`);
+		// Wholesale rewrite with the baseline semantics (unit-018): rows
+		// appended after the detection snapshot are re-read under the write
+		// transaction and kept; a foreign artifact is never rewritten (D-025).
+		rewriteOwnIndexSqlite(roundsDir, retained.map(toWriteRow), {
+			configuredHostId: hostId,
+			baselineEntries: indexLines.map(toWriteRow),
+		});
+		out.log(`✓ Updated ${path.basename(index.ownArtifactPath)} (${removed} entries removed)`);
 
 		// Delete promptEmbedding field from round JSON files
 		let cleanedFiles = 0;
-		// Round files a foreign shard still references — the round file is
-		// shared, so this host leaves those untouched (issue #149, D-005).
-		const foreignReferenced = index.foreignReferencedFiles();
+		// Round files a foreign artifact still references — the round file is
+		// shared, so this host leaves those untouched (issue #158, D-025).
+		const foreignReferenced = new Set(
+			describeForeignIndexArtifacts(index.shardRoot, { configuredHostId: hostId }).flatMap((a) => a.roundFiles),
+		);
 		for (const roundPath of shortRoundPaths) {
 			// A foreign shard may still hold rows for this round: the round file
 			// is shared, so this host leaves it untouched and reports it instead.
 			const roundFile = path.basename(roundPath);
 			if (foreignReferenced.has(roundFile)) {
-				out.log(`  ⚠️  Round file kept (referenced by another host's shard): ${roundFile}`);
+				out.log(`  ⚠️  Round file kept (referenced by another host's artifact): ${roundFile}`);
 				continue;
 			}
 			try {
@@ -215,7 +228,7 @@ export function runEraseShortEmbeddings(options: EraseShortEmbeddingsOptions = {
 		out.log(`~ Dry run: would clean promptEmbedding from ${shortRoundPaths.size} round files`);
 	}
 
-	reportForeignShards(index, out);
+	reportForeignArtifacts(index.shardRoot, "erase-short-embeddings", path.basename(index.ownArtifactPath), hostId, out);
 
 	return 0;
 }

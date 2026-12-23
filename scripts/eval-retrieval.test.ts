@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { computeCorpusHash } from "../lib/eval-metrics.ts";
 import { createRoundFilePath } from "../lib/hash.ts";
+import { appendIndexRowsToSqlite } from "../lib/index-sqlite-write.ts";
 import type { RoundData } from "../lib/round-data.ts";
 import { buildToolIndexRows, encodeToolIndexRow, ownToolIndexPath } from "../lib/search-tools.ts";
 import { createDefaultStatsState } from "../lib/stats.ts";
@@ -33,8 +34,23 @@ function writeRound(roundsDir: string, round: RoundData): string {
 	return roundFile;
 }
 
-function encodeEntry(vector: number[], filePath: string): string {
-	return `${Buffer.from(JSON.stringify(vector)).toString("base64url")},${filePath}`;
+/** One vector-index row of a fixture store (issue #158 unit-016: SQLite artifacts). */
+interface IndexRow {
+	vector: number[];
+	filePath: string;
+	model?: string;
+}
+
+function row(vector: number[], filePath: string, model?: string): IndexRow {
+	return model === undefined ? { vector, filePath } : { vector, filePath, model };
+}
+
+/** Deterministic fixture hostname for the corpus's own SQLite artifact. */
+const TEST_HOST = "host-e";
+
+/** Write the fixture's vector rows into the host's own SQLite artifact. */
+function writeIndexRows(roundsDir: string, rows: readonly IndexRow[], hostname: string = TEST_HOST): void {
+	appendIndexRowsToSqlite(roundsDir, rows, { hostname });
 }
 
 function writeSessionWithExpansion(
@@ -167,24 +183,17 @@ describe("eval-retrieval script", () => {
 		writeRound(roundsDir, missingTimestamp);
 		const futureFile = writeRound(roundsDir, future);
 
-		fs.writeFileSync(
-			path.join(roundsDir, "index.csv"),
-			`${[
-				encodeEntry([0.99, 0.1, 0, 0], `${olderAFile}:prompt`),
-				encodeEntry([0.8, 0.2, 0, 0], `${olderBFile}:prompt`),
-				encodeEntry(
-					[0.2, 0.98, 0, 0],
-					`${createRoundFilePath(noLabels.userPrompt, noLabels.responseSequence)}:prompt`,
-				),
-				encodeEntry([1, 0, 0, 0], `${queryFile}:prompt`),
-				encodeEntry(
-					[0, 0, 1, 0],
-					`${createRoundFilePath(missingTimestamp.userPrompt, missingTimestamp.responseSequence)}:prompt`,
-				),
-				encodeEntry([1, 0, 0, 0], `${futureFile}:prompt`),
-			].join("\n")}
-`,
-		);
+		writeIndexRows(roundsDir, [
+			row([0.99, 0.1, 0, 0], `${olderAFile}:prompt`),
+			row([0.8, 0.2, 0, 0], `${olderBFile}:prompt`),
+			row([0.2, 0.98, 0, 0], `${createRoundFilePath(noLabels.userPrompt, noLabels.responseSequence)}:prompt`),
+			row([1, 0, 0, 0], `${queryFile}:prompt`),
+			row(
+				[0, 0, 1, 0],
+				`${createRoundFilePath(missingTimestamp.userPrompt, missingTimestamp.responseSequence)}:prompt`,
+			),
+			row([1, 0, 0, 0], `${futureFile}:prompt`),
+		]);
 
 		const stats = createDefaultStatsState("2026-06-12T03:01:09.000Z", 3);
 		stats.positionScores[0].presentedCount = 4;
@@ -207,6 +216,7 @@ describe("eval-retrieval script", () => {
 				outFile,
 				args: ["--corpus", corpusDir, "--sessions", sessionsDir, "--out", outFile],
 				gitRev: "test-rev",
+				hostname: TEST_HOST,
 			}),
 		).resolves.toBe(0);
 
@@ -216,7 +226,7 @@ describe("eval-retrieval script", () => {
 			config_hash: expect.any(String),
 			corpus: "snapshot-a",
 			corpus_hash: expect.any(String),
-			shards: ["index.csv"],
+			shards: ["index.host-e.sqlite"],
 			counts: {
 				total_rounds: 8,
 				replayed: 5,
@@ -255,6 +265,7 @@ describe("eval-retrieval script", () => {
 				outFile,
 				args: ["--corpus", corpusDir, "--sessions", sessionsDir, "--out", outFile],
 				gitRev: "test-rev",
+				hostname: TEST_HOST,
 			}),
 		).resolves.toBe(0);
 		const second = JSON.parse(fs.readFileSync(outFile, "utf-8"));
@@ -267,6 +278,7 @@ describe("eval-retrieval script", () => {
 				outFile: secondOutFile,
 				args: ["--corpus", corpusDir, "--sessions", sessionsDir, "--out", secondOutFile],
 				gitRev: "test-rev",
+				hostname: TEST_HOST,
 			}),
 		).resolves.toBe(0);
 		const third = JSON.parse(fs.readFileSync(secondOutFile, "utf-8"));
@@ -314,15 +326,11 @@ describe("eval-retrieval script", () => {
 		const primaryFile = writeRound(roundsDir, primaryRound);
 		const relevantFile = writeRound(roundsDir, relevantRound);
 		const queryFile = writeRound(roundsDir, queryRound);
-		fs.writeFileSync(
-			path.join(roundsDir, "index.csv"),
-			`${[
-				encodeEntry([0.6, 0.8, 0, 0], `${primaryFile}:prompt`),
-				encodeEntry([0.9, 0.9, 0, 0], `${relevantFile}:prompt`),
-				encodeEntry([1, 1, 0, 0], `${queryFile}:prompt`),
-			].join("\n")}
-`,
-		);
+		writeIndexRows(roundsDir, [
+			row([0.6, 0.8, 0, 0], `${primaryFile}:prompt`),
+			row([0.9, 0.9, 0, 0], `${relevantFile}:prompt`),
+			row([1, 1, 0, 0], `${queryFile}:prompt`),
+		]);
 		fs.writeFileSync(
 			path.join(corpusDir, "chain-read-stats.json"),
 			JSON.stringify(createDefaultStatsState("2026-06-12T03:01:09.000Z"), null, 2),
@@ -438,16 +446,13 @@ describe("eval-retrieval script", () => {
 		const similarityQueryFile = writeRound(roundsDir, similarityQuery);
 		const toolQueryFile = writeRound(roundsDir, toolQuery);
 		const futureToolTargetFile = writeRound(roundsDir, futureToolTarget);
-		fs.writeFileSync(
-			path.join(roundsDir, "index.csv"),
-			`${[
-				encodeEntry([1, 0], `${similarityTargetFile}:prompt`),
-				encodeEntry([0, 1], `${toolTargetFile}:prompt`),
-				encodeEntry([1, 0], `${similarityQueryFile}:prompt`),
-				encodeEntry([1, 0], `${toolQueryFile}:prompt`),
-				encodeEntry([0, 1], `${futureToolTargetFile}:prompt`),
-			].join("\n")}\n`,
-		);
+		writeIndexRows(roundsDir, [
+			row([1, 0], `${similarityTargetFile}:prompt`),
+			row([0, 1], `${toolTargetFile}:prompt`),
+			row([1, 0], `${similarityQueryFile}:prompt`),
+			row([1, 0], `${toolQueryFile}:prompt`),
+			row([0, 1], `${futureToolTargetFile}:prompt`),
+		]);
 		fs.writeFileSync(
 			ownToolIndexPath(roundsDir, "host-e"),
 			[`${toolTargetFile},0,bash,bash ssh prod-db-2`, `${futureToolTargetFile},0,bash,bash ssh prod-db-2`].join(
@@ -569,10 +574,10 @@ describe("eval-retrieval script", () => {
 
 		const sharedFile = writeRound(roundsDir, shared);
 		const queryFiles = queryRounds.map((round) => writeRound(roundsDir, round));
-		const encodeRow = (vector: number[], filePath: string) =>
-			`${Buffer.from(JSON.stringify(vector)).toString("base64url")},${filePath}:prompt,test-model`;
-		const rows = [encodeRow([1, 0], sharedFile), ...queryFiles.map((file) => encodeRow([1, 0], file))];
-		fs.writeFileSync(path.join(roundsDir, "index.snapshot"), `${rows.join("\n")}\n`);
+		writeIndexRows(roundsDir, [
+			row([1, 0], sharedFile, "test-model"),
+			...queryFiles.map((file) => row([1, 0], file, "test-model")),
+		]);
 		fs.writeFileSync(
 			path.join(corpusDir, "chain-read-stats.json"),
 			JSON.stringify(createDefaultStatsState("2026-06-12T03:01:09.000Z"), null, 2),
@@ -655,10 +660,7 @@ describe("eval-retrieval script", () => {
 
 		const olderFile = writeRound(roundsDir, older);
 		const queryFile = writeRound(roundsDir, onlyQuery);
-		fs.writeFileSync(
-			path.join(roundsDir, "index.csv"),
-			`${[encodeEntry([1, 0], `${olderFile}:prompt`), encodeEntry([1, 0], `${queryFile}:prompt`)].join("\n")}\n`,
-		);
+		writeIndexRows(roundsDir, [row([1, 0], `${olderFile}:prompt`), row([1, 0], `${queryFile}:prompt`)]);
 		fs.writeFileSync(
 			path.join(corpusDir, "chain-read-stats.json"),
 			JSON.stringify(createDefaultStatsState("2026-06-12T03:01:09.000Z"), null, 2),
@@ -697,6 +699,7 @@ describe("eval-retrieval script", () => {
 				args: ["--corpus", corpusDir, "--out", outFile, "--golden", goldenFile],
 				outFile,
 				gitRev: "test-rev",
+				hostname: TEST_HOST,
 				stderr: stderrImpl,
 			}),
 		).resolves.toBe(0);
@@ -752,13 +755,10 @@ describe("eval-retrieval script", () => {
 
 		const sharedFile = writeRound(roundsDir, shared);
 		const queryFiles = queryRounds.map((round) => writeRound(roundsDir, round));
-		fs.writeFileSync(
-			path.join(roundsDir, "index.snapshot"),
-			`${[
-				encodeEntry([1, 0], `${sharedFile}:prompt`),
-				...queryFiles.map((file) => encodeEntry([1, 0], `${file}:prompt`)),
-			].join("\n")}\n`,
-		);
+		writeIndexRows(roundsDir, [
+			row([1, 0], `${sharedFile}:prompt`),
+			...queryFiles.map((file) => row([1, 0], `${file}:prompt`)),
+		]);
 		fs.writeFileSync(
 			path.join(corpusDir, "chain-read-stats.json"),
 			JSON.stringify(createDefaultStatsState("2026-06-12T03:01:09.000Z"), null, 2),
@@ -788,6 +788,7 @@ describe("eval-retrieval script", () => {
 				args: ["--corpus", corpusDir, "--out", outFile, "--golden", goldenFile],
 				outFile,
 				gitRev: "test-rev",
+				hostname: TEST_HOST,
 			}),
 		).resolves.toBe(0);
 
@@ -829,7 +830,6 @@ describe("eval-retrieval script", () => {
 		const goldenFile = path.join(root, "golden.json");
 		const stderr: string[] = [];
 		fs.mkdirSync(roundsDir, { recursive: true });
-		fs.writeFileSync(path.join(roundsDir, "index.csv"), "");
 		fs.writeFileSync(
 			goldenFile,
 			JSON.stringify({
@@ -891,10 +891,7 @@ describe("eval-retrieval script", () => {
 		} satisfies RoundData;
 		const toolTargetFile = writeRound(roundsDir, toolTarget);
 		const toolQueryFile = writeRound(roundsDir, toolQuery);
-		fs.writeFileSync(
-			path.join(roundsDir, "index.csv"),
-			`${[encodeEntry([0, 1], `${toolTargetFile}:prompt`), encodeEntry([1, 0], `${toolQueryFile}:prompt`)].join("\n")}\n`,
-		);
+		writeIndexRows(roundsDir, [row([0, 1], `${toolTargetFile}:prompt`), row([1, 0], `${toolQueryFile}:prompt`)]);
 		// Legacy artifact only — no index-tools.<hostId>.fulltext.csv anywhere.
 		fs.writeFileSync(
 			path.join(roundsDir, "index-tools.fulltext.csv"),
@@ -977,14 +974,11 @@ describe("eval-retrieval script", () => {
 		const olderFile = writeRound(roundsDir, olderRound);
 		const similarityFile = writeRound(roundsDir, similarityQuery);
 		const malformedFile = writeRound(roundsDir, malformedToolQuery);
-		fs.writeFileSync(
-			path.join(roundsDir, "index.csv"),
-			`${[
-				encodeEntry([0, 1], `${olderFile}:prompt`),
-				encodeEntry([0, 1], `${similarityFile}:prompt`),
-				encodeEntry([1, 0], `${malformedFile}:prompt`),
-			].join("\n")}\n`,
-		);
+		writeIndexRows(roundsDir, [
+			row([0, 1], `${olderFile}:prompt`),
+			row([0, 1], `${similarityFile}:prompt`),
+			row([1, 0], `${malformedFile}:prompt`),
+		]);
 		// The CLI tool-index gate needs the artifact to exist; its content is never read
 		// because the malformed entry is skipped before ranking.
 		fs.writeFileSync(ownToolIndexPath(roundsDir, "host-e"), "");
@@ -1088,10 +1082,7 @@ describe("eval-retrieval script", () => {
 			],
 		});
 
-		fs.writeFileSync(
-			path.join(roundsDir, "index.csv"),
-			`${[encodeEntry([1, 0, 0, 0], `${olderFile}:prompt`), encodeEntry([1, 0, 0, 0], `${queryFile}:prompt`)].join("\n")}\n`,
-		);
+		writeIndexRows(roundsDir, [row([1, 0, 0, 0], `${olderFile}:prompt`), row([1, 0, 0, 0], `${queryFile}:prompt`)]);
 		fs.writeFileSync(
 			path.join(corpusDir, "chain-read-stats.json"),
 			JSON.stringify(createDefaultStatsState("2026-06-12T03:01:09.000Z"), null, 2),
@@ -1104,7 +1095,12 @@ describe("eval-retrieval script", () => {
 		);
 
 		await expect(
-			runEvalRetrieval({ args: ["--corpus", corpusDir, "--out", outFile], outFile, gitRev: "test-rev" }),
+			runEvalRetrieval({
+				args: ["--corpus", corpusDir, "--out", outFile],
+				outFile,
+				gitRev: "test-rev",
+				hostname: TEST_HOST,
+			}),
 		).resolves.toBe(0);
 		const result = JSON.parse(fs.readFileSync(outFile, "utf-8"));
 		expect(result.per_query).toEqual([
@@ -1169,10 +1165,10 @@ describe("eval-retrieval script", () => {
 		} satisfies RoundData;
 		const queryFile = writeRound(roundsDir, query);
 
-		// The query's row lives in one shard, the target round's row in another:
-		// the target is retrievable only through the merged shard view.
-		fs.writeFileSync(path.join(roundsDir, "index.host-a"), `${encodeEntry([1, 0, 0, 0], `${queryFile}:prompt`)}\n`);
-		fs.writeFileSync(path.join(roundsDir, "index.host-b"), `${encodeEntry([1, 0, 0, 0], `${olderFile}:prompt`)}\n`);
+		// The query's row lives in one artifact, the target round's row in another:
+		// the target is retrievable only through the merged artifact view.
+		writeIndexRows(roundsDir, [row([1, 0, 0, 0], `${queryFile}:prompt`)], "host-a");
+		writeIndexRows(roundsDir, [row([1, 0, 0, 0], `${olderFile}:prompt`)], "host-b");
 		fs.writeFileSync(
 			path.join(corpusDir, "chain-read-stats.json"),
 			JSON.stringify(createDefaultStatsState("2026-06-12T03:01:09.000Z"), null, 2),
@@ -1191,11 +1187,12 @@ describe("eval-retrieval script", () => {
 				outFile,
 				args: ["--corpus", corpusDir, "--sessions", sessionsDir, "--out", outFile],
 				gitRev: "test-rev",
+				hostname: TEST_HOST,
 			}),
 		).resolves.toBe(0);
 
 		const result = JSON.parse(fs.readFileSync(outFile, "utf-8"));
-		expect(result.shards).toEqual(["index.host-a", "index.host-b"]);
+		expect(result.shards).toEqual(["index.host-a.sqlite", "index.host-b.sqlite"]);
 		expect(result.hit_at_5).toBe(1);
 		expect(result.per_query).toEqual([
 			{
@@ -1242,8 +1239,8 @@ describe("eval-retrieval script", () => {
 		const goldenFile = path.join(root, "docs", "eval", "golden-labels.json");
 		fs.mkdirSync(roundsDir, { recursive: true });
 		// No sessions directory: a slim sampled snapshot carries only selected
-		// round files. The snapshot shard is named `index.snapshot` like the
-		// unit-002 export.
+		// round files. The snapshot artifact is named `index.snapshot.sqlite`
+		// like the unit-002 export.
 
 		const makeRound = (words: string, turnIndex: number, userTimestamp: number, embedding: number[]): RoundData =>
 			({
@@ -1321,20 +1318,15 @@ describe("eval-retrieval script", () => {
 		const textQueryFile = writeRound(roundsDir, textQueryRound);
 		const hybridQueryFile = writeRound(roundsDir, hybridQueryRound);
 
-		const encodeRow = (vector: number[], filePath: string) =>
-			`${Buffer.from(JSON.stringify(vector)).toString("base64url")},${filePath}:prompt,test-model`;
-		fs.writeFileSync(
-			path.join(roundsDir, "index.snapshot"),
-			`${[
-				encodeRow([1, 0], olderFile),
-				encodeRow([0, 1], toolTargetFile),
-				encodeRow([1, 0], futureFile),
-				encodeRow([0, 1], toolQueryFile),
-				encodeRow([1, 0], simQueryFile),
-				encodeRow([0.5, 0.5], textQueryFile),
-				encodeRow([1, 0], hybridQueryFile),
-			].join("\n")}\n`,
-		);
+		writeIndexRows(roundsDir, [
+			row([1, 0], olderFile, "test-model"),
+			row([0, 1], toolTargetFile, "test-model"),
+			row([1, 0], futureFile, "test-model"),
+			row([0, 1], toolQueryFile, "test-model"),
+			row([1, 0], simQueryFile, "test-model"),
+			row([0.5, 0.5], textQueryFile, "test-model"),
+			row([1, 0], hybridQueryFile, "test-model"),
+		]);
 		// Tool-fulltext artifact: tool mode needs a declared tool_query AND a row
 		// whose searchable text contains its keywords (host-e own-artifact routing).
 		fs.writeFileSync(
@@ -1452,12 +1444,7 @@ describe("eval-retrieval script", () => {
 		const olderFile = writeRound(roundsDir, olderRound);
 		const queryFile = writeRound(roundsDir, queryRound);
 
-		const encodeRow = (vector: number[], filePath: string) =>
-			`${Buffer.from(JSON.stringify(vector)).toString("base64url")},${filePath}:prompt,test-model`;
-		fs.writeFileSync(
-			path.join(roundsDir, "index.snapshot"),
-			`${[encodeRow([1, 0], olderFile), encodeRow([0, 1], queryFile)].join("\n")}\n`,
-		);
+		writeIndexRows(roundsDir, [row([1, 0], olderFile, "test-model"), row([0, 1], queryFile, "test-model")]);
 		// The corpus carries a tool index artifact: the #167 skip of a missing
 		// tool_query must not be confused with the tool-artifact existence gate.
 		fs.writeFileSync(
@@ -1512,5 +1499,235 @@ describe("eval-retrieval script", () => {
 			},
 		]);
 		expect(stderr.join("\n")).toContain("Missing tool_query");
+	});
+
+	// claim: sqlite-embedding-index-SC-4/4/golden-eval-equivalence-with-the-csv-index
+	// claim text: golden retrieval eval over the SQLite store selects the same rounds per label as the recorded CSV-era baseline run for the identical fixture corpus
+	// scenario: a multi-artifact SQLite store (own-era + foreign rows, one duplicated row across artifacts), golden labels over two queries; the per-query selected round lists must equal the CSV-era reference recorded from the same fixture
+	it("selects the same rounds per label as the CSV-era baseline over the SQLite store (SC-4)", async () => {
+		// Recorded CSV-era reference: produced by the pre-migration eval
+		// (branch commit 19afb0c, scripts/eval-retrieval.ts reading the CSV shard
+		// set) over the identical fixture corpus — same round files, stats, and
+		// golden labels, with the vector rows in two legacy CSV shards
+		// (`index.host-a`, `index.host-b`). The fixture's round file names are
+		// content hashes; the guard below fails loudly if the fixture ever drifts
+		// away from the recorded reference.
+		const REFERENCE = {
+			files: {
+				olderA: "085cca749d2e72a608daeaf7b0ce044f.json",
+				olderB: "df06ec6388989d4b3ac6694b1ce6bd90.json",
+				olderC: "3f4afb257d00d4702f409c538e0871d4.json",
+				future: "a108bb1467e8434c75d8059c19d67c13.json",
+				query1: "40ae677af2d460798c8486bb07fdf1b6.json",
+				query2: "e7cfba00812d7bfafe1fc7e8d57c3616.json",
+			},
+			corpus_hash: "c7dc9518c02b13bdb515516387f7aeb82907240b2ff4c4d52a8bd23d33378250",
+			metrics: { hit_at_5: 1, recall_at_5: 1, mrr: 2 / 3 },
+			per_query: [
+				{
+					query: "40ae677af2d460798c8486bb07fdf1b6.json",
+					top5: [
+						{ file: "085cca749d2e72a608daeaf7b0ce044f.json", score: 1 },
+						{ file: "df06ec6388989d4b3ac6694b1ce6bd90.json", score: 0.8 },
+						{ file: "3f4afb257d00d4702f409c538e0871d4.json", score: 0.6 },
+					],
+					first_hit_rank: 1,
+				},
+				{
+					query: "e7cfba00812d7bfafe1fc7e8d57c3616.json",
+					top5: [
+						{ file: "085cca749d2e72a608daeaf7b0ce044f.json", score: 0.8 },
+						{ file: "40ae677af2d460798c8486bb07fdf1b6.json", score: 0.8 },
+						{ file: "df06ec6388989d4b3ac6694b1ce6bd90.json", score: 0.6800000000000002 },
+						{ file: "3f4afb257d00d4702f409c538e0871d4.json", score: 0.64 },
+					],
+					first_hit_rank: 3,
+				},
+			],
+		} as const;
+
+		const root = tmpDir();
+		const corpusDir = path.join(root, "snapshot-sc4");
+		const roundsDir = path.join(corpusDir, "rounds");
+		const outFile = path.join(root, "out", "eval.json");
+		fs.mkdirSync(roundsDir, { recursive: true });
+
+		const prompts = {
+			olderA:
+				"alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon",
+			olderB:
+				"one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty",
+			olderC:
+				"red orange yellow green blue indigo violet black white gray silver gold bronze cyan magenta teal navy maroon olive lime",
+			future:
+				"future round text has enough words to qualify and must still be excluded by the strict as of timestamp filter here",
+			query1:
+				"first query prompt has enough words to replay retrieval against earlier rounds and produce a stable deterministic ranking for the equivalence fixture",
+			query2:
+				"second query prompt has enough words to replay retrieval against earlier rounds and produce a stable deterministic ranking for the equivalence fixture",
+		} as const;
+
+		const rounds: Array<{ key: string; data: RoundData }> = [
+			{
+				key: "olderA",
+				data: {
+					userPrompt: prompts.olderA,
+					responseSequence: "older A response",
+					turnIndex: 0,
+					userTimestamp: 10,
+					promptEmbedding: [1, 0, 0, 0],
+				},
+			},
+			{
+				key: "olderB",
+				data: {
+					userPrompt: prompts.olderB,
+					responseSequence: "older B response",
+					turnIndex: 1,
+					userTimestamp: 20,
+					promptEmbedding: [0.8, 0.2, 0, 0],
+				},
+			},
+			{
+				key: "olderC",
+				data: {
+					userPrompt: prompts.olderC,
+					responseSequence: "older C response",
+					turnIndex: 2,
+					userTimestamp: 15,
+					promptEmbedding: [0.6, 0.8, 0, 0],
+				},
+			},
+			{
+				key: "future",
+				data: {
+					userPrompt: prompts.future,
+					responseSequence: "future response",
+					turnIndex: 3,
+					userTimestamp: 90,
+					promptEmbedding: [1, 0, 0, 0],
+				},
+			},
+			{
+				key: "query1",
+				data: {
+					userPrompt: prompts.query1,
+					responseSequence: "query one response",
+					turnIndex: 4,
+					userTimestamp: 40,
+					promptEmbedding: [1, 0, 0, 0],
+				},
+			},
+			{
+				key: "query2",
+				data: {
+					userPrompt: prompts.query2,
+					responseSequence: "query two response",
+					turnIndex: 5,
+					userTimestamp: 50,
+					promptEmbedding: [0.8, 0.2, 0, 0],
+				},
+			},
+		];
+
+		const files: Record<string, string> = {};
+		for (const { key, data } of rounds) {
+			files[key] = writeRound(roundsDir, data);
+		}
+		// Fixture-identity guard: the computed round files must be the recorded ones.
+		expect(files).toEqual(REFERENCE.files);
+
+		// The same rows the CSV-era twin carried, now in two SQLite artifacts:
+		// host-a holds the base rows, host-b the foreign-only round plus a
+		// duplicated host-a row (the read-time dedupe collapses it).
+		appendIndexRowsToSqlite(
+			roundsDir,
+			[
+				{ vector: [1, 0, 0, 0], filePath: `${files.olderA}:prompt` },
+				{ vector: [0.8, 0.2, 0, 0], filePath: `${files.olderB}:prompt` },
+				{ vector: [0.8, 0.2, 0, 0], filePath: `${files.olderB}:response` },
+				{ vector: [1, 0, 0, 0], filePath: `${files.query1}:prompt` },
+				{ vector: [0.8, 0.2, 0, 0], filePath: `${files.query2}:prompt` },
+			],
+			{ hostname: "host-a" },
+		);
+		appendIndexRowsToSqlite(
+			roundsDir,
+			[
+				{ vector: [1, 0, 0, 0], filePath: `${files.olderA}:prompt` }, // duplicate of the host-a row (OI-4)
+				{ vector: [0.6, 0.8, 0, 0], filePath: `${files.olderC}:prompt` }, // foreign-only row
+				{ vector: [1, 0, 0, 0], filePath: `${files.future}:prompt` },
+			],
+			{ hostname: "host-b" },
+		);
+
+		fs.writeFileSync(
+			path.join(corpusDir, "chain-read-stats.json"),
+			JSON.stringify(createDefaultStatsState("2026-06-12T03:01:09.000Z"), null, 2),
+		);
+
+		const goldenFile = path.join(root, "docs", "eval", "golden-labels.json");
+		fs.mkdirSync(path.dirname(goldenFile), { recursive: true });
+		fs.writeFileSync(
+			goldenFile,
+			JSON.stringify({
+				kind: "golden-labels",
+				version: 1,
+				source_pool: "/tmp/golden-pool.local.json",
+				queries: [
+					{
+						query: files.query1,
+						prompt: prompts.query1,
+						difficulty: "hard",
+						primary: files.olderA,
+						labels: [files.olderA, files.olderC],
+					},
+					{
+						query: files.query2,
+						prompt: prompts.query2,
+						difficulty: "hard",
+						primary: files.olderB,
+						labels: [files.olderB],
+					},
+				],
+			}),
+		);
+
+		await expect(
+			runEvalRetrieval({
+				corpusDir,
+				outFile,
+				args: ["--corpus", corpusDir, "--out", outFile, "--golden", goldenFile],
+				gitRev: "sc4-equivalence",
+				hostname: "host-e",
+			}),
+		).resolves.toBe(0);
+
+		const result = JSON.parse(fs.readFileSync(outFile, "utf-8"));
+		// Corpus identity is unchanged by the storage migration.
+		expect(result.corpus_hash).toBe(REFERENCE.corpus_hash);
+		expect(result.shards).toEqual(["index.host-a.sqlite", "index.host-b.sqlite"]);
+		expect(result.hit_at_5).toBe(REFERENCE.metrics.hit_at_5);
+		expect(result.recall_at_5).toBe(REFERENCE.metrics.recall_at_5);
+		expect(result.mrr).toBe(REFERENCE.metrics.mrr);
+		// The selected rounds per label: identical to the CSV-era baseline run
+		// (labels and mode are fixture-derived; the selected lists are the claim).
+		expect(
+			result.by_mode.similarity.per_query.map(
+				({
+					query,
+					top5,
+					first_hit_rank,
+				}: {
+					query: string;
+					top5: Array<{ file: string; score: number }>;
+					first_hit_rank: number;
+				}) => ({
+					query,
+					top5,
+					first_hit_rank,
+				}),
+			),
+		).toEqual(REFERENCE.per_query);
 	});
 });

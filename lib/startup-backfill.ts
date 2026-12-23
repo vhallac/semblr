@@ -1,10 +1,12 @@
 import type * as fs from "node:fs";
 import * as path from "node:path";
 import { FORCING_INDEX_SUFFIXES, forcingReproducibleSuffixes } from "./embed-round.ts";
-import { loadShardVectorIndex, type VectorIndexEntry } from "./index-io.ts";
+import { loadIndexSqliteMergedMetadata } from "./index-sqlite-query.ts";
+import { recoverOwnIndexSqlite } from "./index-sqlite-recovery.ts";
+import type { IndexEntryMetadata } from "./index-storage.ts";
 import type { PromptNoiseOptions } from "./round-capture.ts";
 import { readRoundJson } from "./round-io.ts";
-import { saveScanCutoff } from "./scan-register.ts";
+import { clearScanCutoff, saveScanCutoff } from "./scan-register.ts";
 import type { SemblrConfig } from "./semblr-config.ts";
 import type { IndexRecoveredRoundsDeps } from "./session-backfill.ts";
 import {
@@ -41,9 +43,9 @@ export interface StartupBackfillDeps {
 	recoveryIndexDeps: IndexRecoveredRoundsDeps;
 	/** Live agent_end append surface — recovery rows land in the host's own shard. */
 	appendToIndex: (filePath: string, vector: number[], model: string, embeddingInputHash?: string) => void;
-	/** Own-shard loader (R2.F2): invoked only when the inline embed pass runs,
-	 * so nothing-pending and defer startups never read the own shard. */
-	loadOwnShardEntries: () => VectorIndexEntry[];
+	/** Own-shard metadata loader (R2.F2): invoked only when the inline embed pass runs,
+	 * with the pending files and current model so the SQLite lookup is scoped. */
+	loadOwnShardEntries: (pendingFiles: readonly string[], embeddingModel: string) => IndexEntryMetadata[];
 	ui: { setStatus(source: string, message: string): void };
 	getSessionFile: () => string | undefined;
 	getApiKey: () => Promise<string | null>;
@@ -64,10 +66,10 @@ export interface StartupInlineEmbedDeps {
 	/** The scanned pending file list (embedPlan.pendingFiles). */
 	pendingFiles: string[];
 	roundsDir: string;
-	/** The host's own-shard rows, backing the per-run label guard snapshot.
-	 * R2.F2: injected and called only after the API-key gate passes, so a
-	 * non-embedding startup never reads the own shard. */
-	loadOwnShardEntries: () => VectorIndexEntry[];
+	/** Metadata-only own-shard rows backing the per-run label guard snapshot.
+	 * R2.F2: injected and called only after the API-key gate passes for inline
+	 * pending embedding, so non-embedding startups never read the own shard. */
+	loadOwnShardEntries: () => IndexEntryMetadata[];
 	fs: Pick<typeof fs, "readFileSync" | "writeFileSync" | "renameSync">;
 	/** Live agent_end append surface — inline rows land in the host's own shard. */
 	appendToIndex: (filePath: string, vector: number[], model: string, embeddingInputHash?: string) => void;
@@ -90,9 +92,9 @@ export async function runStartupInlineEmbed(
 	try {
 		const embedKey = await deps.getApiKey();
 		if (!embedKey) return null;
-		// R2.F2 (PR !160 review): the own shard is read only here — when the
-		// inline pass actually runs — never on nothing-pending or defer
-		// startups. The loader is injected so tests can count reads.
+		// R2.F2 (PR !160 review): this metadata-only own-shard read is only the
+		// inline pending-embedding label guard, never the merged pending scan or
+		// a nothing-pending/defer startup. Tests can count reads through the loader.
 		const ownShardEntries = deps.loadOwnShardEntries();
 		// Label guard backed by a single index load: the index is read
 		// once before embedding, kept as an in-memory Set, and updated on
@@ -176,7 +178,7 @@ export interface StartupBackfillOutcome {
 	 * non-backfill reason, or an error) or when the inline embed pass
 	 * appended rows (captured entries stale — the caller re-reads).
 	 */
-	indexEntries: VectorIndexEntry[] | null;
+	indexEntries: IndexEntryMetadata[] | null;
 }
 
 export async function runStartupBackfill(deps: StartupBackfillDeps): Promise<StartupBackfillOutcome> {
@@ -191,10 +193,12 @@ export async function runStartupBackfill(deps: StartupBackfillDeps): Promise<Sta
 	// dir scan, since a source live at startup may be closed by the time
 	// /reload restarts the extension. Sessions outside the current cwd's dir
 	// are not ours.
-	// R1.F2 (PR !160 review): the merged index is loaded at most once per
-	// startup. The pending scan's load is reused for the final status line
-	// unless the inline embed pass appended rows (then it is stale and the
-	// status re-reads); startups without a pending scan still read once.
+	// R1.F2 (PR !160 review): the merged pending scan loads metadata at most
+	// once per startup. Fresh entries are reused for the final status line
+	// unless the inline embed pass appended rows; otherwise the caller uses the
+	// COUNT(DISTINCT round) aggregate. The separate inline own-shard metadata-only
+	// label guard runs only for inline pending embedding; offline full-row
+	// script consumers are unchanged.
 	if (!isBackfillStartReason(deps.reason)) {
 		return { indexEntries: null };
 	}
@@ -202,8 +206,19 @@ export async function runStartupBackfill(deps: StartupBackfillDeps): Promise<Sta
 	if (!sessionFile) {
 		return { indexEntries: null };
 	}
-	const mergedIndexForStatus: { value: VectorIndexEntry[] | null } = { value: null };
+	const mergedIndexForStatus: { value: IndexEntryMetadata[] | null } = { value: null };
 	try {
+		// Issue #158 (unit-008 consumer wiring): an absent or corrupt own artifact
+		// is treated as empty. On a discard the scan register is cleared so the
+		// session scan below runs full — the register drives the re-embedding
+		// (D-010); the artifact is never truth, and the pending scan over the
+		// empty store re-embeds every round file on disk.
+		const recovery = recoverOwnIndexSqlite(roundsDir, { configuredHostId: config.hostId }, (message) => {
+			ui.setStatus("semblr", `\u{1f9e0} ${message}`);
+		});
+		if (recovery.state === "discarded") {
+			clearScanCutoff(semblrDir, path.dirname(sessionFile));
+		}
 		const candidates = buildBackfillCandidates(path.dirname(sessionFile), sessionFile, deps.previousSessionFile, fs, {
 			stateDir: semblrDir,
 		});
@@ -260,7 +275,11 @@ export async function runStartupBackfill(deps: StartupBackfillDeps): Promise<Sta
 			// Issue #149 (D-010): the pending predicate counts rows across ALL
 			// shards — a round a foreign host already embedded with the current
 			// model must not be re-embedded locally on every startup.
-			const indexEntries = loadShardVectorIndex(roundsDir);
+			// Issue #158 (unit-009): the pending predicate is built over the merged
+			// SQLite artifact view — the own artifact plus every foreign artifact.
+			// The read selects only file_path/model; vector payloads are neither
+			// selected nor parsed.
+			const indexEntries = loadIndexSqliteMergedMetadata(roundsDir, { configuredHostId: config.hostId });
 			mergedIndexForStatus.value = indexEntries;
 			// F2 (PR !141 review): the pending count and the `just index` sweep must
 			// classify a recovered round alike. The sweep derives the *forcing*
@@ -309,7 +328,7 @@ export async function runStartupBackfill(deps: StartupBackfillDeps): Promise<Sta
 					roundsDir,
 					// R2.F2 (PR !160 review): the own shard is read lazily — only when
 					// the inline pass runs (nothing-pending and defer startups skip it).
-					loadOwnShardEntries: deps.loadOwnShardEntries,
+					loadOwnShardEntries: () => deps.loadOwnShardEntries(embedPlan.pendingFiles, config.embeddingModel),
 					fs,
 					appendToIndex: deps.appendToIndex,
 					embeddingModel: config.embeddingModel,

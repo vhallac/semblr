@@ -14,6 +14,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { createRoundFilePath } from "../lib/hash.ts";
+import { appendIndexRowsToSqlite } from "../lib/index-sqlite-write.ts";
 import type { RoundData } from "../lib/round-data.ts";
 import { loadSemblrConfig } from "../lib/semblr-config.ts";
 import { createDefaultStatsState } from "../lib/stats.ts";
@@ -30,8 +31,21 @@ function tmpDir(): string {
 	return dir;
 }
 
-function encodeEntry(vector: number[], filePath: string): string {
-	return `${Buffer.from(JSON.stringify(vector)).toString("base64url")},${filePath}`;
+/** One vector-index row of a fixture store (issue #158 unit-016: SQLite artifacts). */
+interface IndexRow {
+	vector: number[];
+	filePath: string;
+}
+
+function row(vector: number[], filePath: string): IndexRow {
+	return { vector, filePath };
+}
+
+/** Deterministic fixture hostname for the corpus's own SQLite artifact. */
+const TEST_HOST = "host-h";
+
+function writeIndexRows(roundsDir: string, rows: readonly IndexRow[]): void {
+	appendIndexRowsToSqlite(roundsDir, rows, { hostname: TEST_HOST });
 }
 
 function writeRound(roundsDir: string, round: RoundData): string {
@@ -124,10 +138,7 @@ describe("eval-retrieval hybrid tests", () => {
 		const olderFile = writeRound(roundsDir, olderRound);
 		const queryFile = writeRound(roundsDir, queryRound);
 
-		fs.writeFileSync(
-			path.join(roundsDir, "index.csv"),
-			`${[encodeEntry([1, 0], `${olderFile}:prompt`), encodeEntry([1, 0], `${queryFile}:prompt`)].join("\n")}\n`,
-		);
+		writeIndexRows(roundsDir, [row([1, 0], `${olderFile}:prompt`), row([1, 0], `${queryFile}:prompt`)]);
 		fs.writeFileSync(
 			path.join(corpusDir, "chain-read-stats.json"),
 			JSON.stringify(createDefaultStatsState("2026-06-12T03:01:09.000Z"), null, 2),
@@ -227,14 +238,11 @@ describe("eval-retrieval hybrid tests", () => {
 		const fileA = writeRound(roundsDir, roundA);
 		const fileB = writeRound(roundsDir, roundB);
 		const fileC = writeRound(roundsDir, roundC);
-		fs.writeFileSync(
-			path.join(roundsDir, "index.csv"),
-			[
-				encodeEntry([1, 0.1], `${fileA}:prompt`),
-				encodeEntry([1, 0.2], `${fileB}:prompt`),
-				encodeEntry([1, 0.3], `${fileC}:prompt`),
-			].join("\n"),
-		);
+		writeIndexRows(roundsDir, [
+			row([1, 0.1], `${fileA}:prompt`),
+			row([1, 0.2], `${fileB}:prompt`),
+			row([1, 0.3], `${fileC}:prompt`),
+		]);
 		const goldenFile = writeGoldenLabels(root, [
 			{ query: fileA, prompt: roundA.userPrompt, mode: "similarity", labels: ["not-in-index.json"] },
 			{ query: fileB, prompt: roundB.userPrompt, mode: "similarity", labels: ["not-in-index.json"] },
@@ -294,14 +302,11 @@ describe("eval-retrieval hybrid tests", () => {
 		const olderFile = writeRound(roundsDir, olderRound);
 		const lexicalFile = writeRound(roundsDir, lexicalRound);
 		const queryFile = writeRound(roundsDir, queryRound);
-		fs.writeFileSync(
-			path.join(roundsDir, "index.csv"),
-			[
-				encodeEntry([1, 0], `${olderFile}:prompt`),
-				encodeEntry([0.2, 0.98], `${lexicalFile}:prompt`),
-				encodeEntry([1, 0], `${queryFile}:prompt`),
-			].join("\n"),
-		);
+		writeIndexRows(roundsDir, [
+			row([1, 0], `${olderFile}:prompt`),
+			row([0.2, 0.98], `${lexicalFile}:prompt`),
+			row([1, 0], `${queryFile}:prompt`),
+		]);
 		const goldenFile = writeGoldenLabels(root, [
 			{ query: queryFile, prompt: queryRound.userPrompt, mode: "hybrid", labels: [lexicalFile] },
 		]);
@@ -354,15 +359,12 @@ describe("eval-retrieval hybrid tests", () => {
 		const simFile = writeRound(roundsDir, simRound);
 		const hybFile = writeRound(roundsDir, hybRound);
 		const txtFile = writeRound(roundsDir, txtRound);
-		fs.writeFileSync(
-			path.join(roundsDir, "index.csv"),
-			[
-				encodeEntry([1, 0], `${olderFile}:prompt`),
-				encodeEntry([1, 0], `${simFile}:prompt`),
-				encodeEntry([1, 0], `${hybFile}:prompt`),
-				encodeEntry([1, 0], `${txtFile}:prompt`),
-			].join("\n"),
-		);
+		writeIndexRows(roundsDir, [
+			row([1, 0], `${olderFile}:prompt`),
+			row([1, 0], `${simFile}:prompt`),
+			row([1, 0], `${hybFile}:prompt`),
+			row([1, 0], `${txtFile}:prompt`),
+		]);
 		const goldenFile = writeGoldenLabels(root, [
 			{ query: simFile, prompt: simRound.userPrompt, mode: "similarity", labels: [olderFile] },
 			{ query: hybFile, prompt: hybRound.userPrompt, mode: "hybrid", labels: [olderFile] },
@@ -439,14 +441,11 @@ describe("eval-retrieval hybrid tests", () => {
 		const cosineFile = writeRound(roundsDir, cosineOnlyRound);
 		const lexicalFile = writeRound(roundsDir, lexicalRound);
 		const queryFile = writeRound(roundsDir, queryRound);
-		fs.writeFileSync(
-			path.join(roundsDir, "index.csv"),
-			[
-				encodeEntry([1, 0], `${cosineFile}:prompt`),
-				encodeEntry([0.1, 0.995], `${lexicalFile}:prompt`),
-				encodeEntry([1, 0], `${queryFile}:prompt`),
-			].join("\n"),
-		);
+		writeIndexRows(roundsDir, [
+			row([1, 0], `${cosineFile}:prompt`),
+			row([0.1, 0.995], `${lexicalFile}:prompt`),
+			row([1, 0], `${queryFile}:prompt`),
+		]);
 		const goldenFile = writeGoldenLabels(root, [
 			{ query: queryFile, prompt: queryRound.userPrompt, mode: "text-match", labels: [lexicalFile] },
 		]);
@@ -503,14 +502,11 @@ describe("eval-retrieval hybrid tests", () => {
 		const olderFile = writeRound(roundsDir, olderRound);
 		const lexicalFile = writeRound(roundsDir, lexicalRound);
 		const queryFile = writeRound(roundsDir, queryRound);
-		fs.writeFileSync(
-			path.join(roundsDir, "index.csv"),
-			[
-				encodeEntry([1, 0], `${olderFile}:prompt`),
-				encodeEntry([0.2, 0.98], `${lexicalFile}:prompt`),
-				encodeEntry([1, 0], `${queryFile}:prompt`),
-			].join("\n"),
-		);
+		writeIndexRows(roundsDir, [
+			row([1, 0], `${olderFile}:prompt`),
+			row([0.2, 0.98], `${lexicalFile}:prompt`),
+			row([1, 0], `${queryFile}:prompt`),
+		]);
 
 		// goldenByQuery keys one artifact entry per query file, so the two rankings
 		// come from two runs of the identical fixture — one per mode.

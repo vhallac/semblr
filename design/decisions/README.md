@@ -12,10 +12,11 @@ One indexed line per decision. Newest at the top.
 
 ## Multi-host index layout
 
+- 033 — SQLite per-host embedding-index artifact — accepted
 - 026 — Per-host keyword indexes: BM25 and tool-index shards — accepted
-- 025 — Foreign shards are read-only; shared round files are kept and reported — accepted
-- 024 — Legacy index adoption by rename and shard discovery exclusions — accepted
-- 023 — Per-host index shards: own-shard writes, merged reads — accepted
+- 025 — Foreign shards are read-only; shared round files are kept and reported — accepted (amended for SQLite, PR #174 R5.F1: marker-based adoption replaces claim-by-rename)
+- 024 — Legacy index adoption by rename and shard discovery exclusions — accepted (amended by #158: import-on-first-write)
+- 023 — Per-host index shards: own-shard writes, merged reads — accepted (amended for SQLite, PR #174 R5.F1: shards are index.<hostId>.sqlite artifacts)
 
 ## Context-provider contract
 
@@ -33,23 +34,23 @@ One indexed line per decision. Newest at the top.
 ## Performance and correctness invariants
 
 - 032 — Injection scores each row in its own model's vector space — accepted
-- 015 — Atomic file writes: tmp+rename — accepted
-- 014 — Hoist-once artifact loading — accepted
+- 015 — Atomic file writes: tmp+rename — accepted (amended by #158: SQLite journal for the DB artifact)
+- 014 — Hoist-once artifact loading — accepted (amended by #158: open-once DB handle)
 - 013 — Context budget charging: charged == injected — accepted
 - 012 — Depth cap in findMatchingBracket — accepted
 
 ## Round recovery and startup
 
 - 011 — Startup embedding deferral — accepted
-- 010 — Marker semantics: index rows are retrieval truth — accepted
+- 010 — Marker semantics: index rows are retrieval truth — accepted (amended for SQLite, PR #174 R5.F1: rows-are-truth over the SQLite store)
 - 009 — Session-JSONL backfill — accepted
 - 008 — Write-first + defensive-catch round persistence — accepted
 
 ## Index consistency and concurrency
 
-- 007 — Orphan index entry preservation — accepted
-- 006 — Label-guarded index appends for idempotency — accepted
-- 005 — Short-lock merge model for reindexing — accepted
+- 007 — Orphan index entry preservation — accepted (amended by #158: R1.F1 forfeiture on discarded artifact)
+- 006 — Label-guarded index appends for idempotency — accepted (amended for SQLite, PR #174 R5.F1: transactional upsert guard)
+- 005 — Short-lock merge model for reindexing — accepted (amended for SQLite, PR #174 R5.F1: single-writer transaction contract)
 
 ## Embedding pipeline
 

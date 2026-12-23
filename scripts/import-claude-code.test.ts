@@ -1,10 +1,13 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { claudeRoundFileName } from "../lib/claude-code.ts";
-import { loadVectorIndex } from "../lib/index-io.ts";
-import { ownShardPath } from "../lib/index-shards.ts";
+import { encodeVectorIndexLine } from "../lib/index-io.ts";
+import { ownSqliteArtifactPath } from "../lib/index-sqlite.ts";
+import { CONVERTED_LEGACY_NAME } from "../lib/index-sqlite-adopt.ts";
+import { readIndexSqliteRows } from "../lib/index-sqlite-write.ts";
 import { isMainModule, runImportClaudeCode } from "./import-claude-code.ts";
 
 function tmpDir(): string {
@@ -116,7 +119,6 @@ describe("import-claude-code script", () => {
 			runImportClaudeCode({
 				projectsDir,
 				roundsDir,
-				indexPath,
 				dryRun: true,
 				fetchImpl: fetchSpy,
 				stdout: logs.out,
@@ -138,7 +140,6 @@ describe("import-claude-code script", () => {
 		const projectsDir = path.join(root, "projects");
 		fs.mkdirSync(projectsDir, { recursive: true });
 		const roundsDir = path.join(root, "rounds");
-		const indexPath = path.join(roundsDir, "index.csv");
 		const logs = logger();
 		const requests: unknown[] = [];
 
@@ -168,7 +169,6 @@ describe("import-claude-code script", () => {
 			runImportClaudeCode({
 				projectsDir,
 				roundsDir,
-				indexPath,
 				apiKey: "key",
 				fetchImpl,
 				concurrency: 1,
@@ -187,7 +187,7 @@ describe("import-claude-code script", () => {
 		expect(writtenRound.cwd).toBe("/home/user/work");
 		expect(writtenRound.gitBranch).toBe("main");
 
-		expect(loadVectorIndex(ownShardPath(roundsDir))).toEqual([
+		expect(readIndexSqliteRows(ownSqliteArtifactPath(roundsDir))).toEqual([
 			{ vector: [0.6, 0.8], filePath: `${roundFile}:prompt`, model: "openai/text-embedding-3-small" },
 			{ vector: [0.6, 0.8], filePath: `${roundFile}:response`, model: "openai/text-embedding-3-small" },
 		]);
@@ -212,11 +212,62 @@ describe("import-claude-code script", () => {
 		expect(logs.stdout.join("\n")).toContain("✅ Done");
 	});
 
+	it("first write creates the own artifact with its import marker and adopts a legacy CSV (PR-174 R2.F1)", async () => {
+		const root = tmpDir();
+		const projectsDir = path.join(root, "projects");
+		fs.mkdirSync(projectsDir, { recursive: true });
+		const roundsDir = path.join(root, "rounds");
+		fs.mkdirSync(roundsDir, { recursive: true });
+		const logs = logger();
+
+		// A legacy corpus the script's first write must never strand: before the
+		// fix, the first appendRow created a bare artifact (no import_marker) and
+		// every later ensureOwnIndexArtifact early-returned on the healthy check.
+		fs.writeFileSync(
+			path.join(roundsDir, "index.csv"),
+			`${encodeVectorIndexLine([0.9, 0.8], "oldround.json:prompt", "m1")}\n`,
+		);
+
+		writeClaudeJsonl(path.join(projectsDir, "session.jsonl"), [validUserEntry(), validAssistantEntry()]);
+
+		await expect(
+			runImportClaudeCode({
+				projectsDir,
+				roundsDir,
+				apiKey: "key",
+				fetchImpl: embeddingFetch([
+					[0.1, 0.2],
+					[0.3, 0.4],
+				]),
+				concurrency: 1,
+				stdout: logs.out,
+				stderr: logs.err,
+			}),
+		).resolves.toBe(0);
+
+		// The artifact the script created carries the import marker — not a bare
+		// artifact.
+		const db = new DatabaseSync(ownSqliteArtifactPath(roundsDir), { readOnly: true });
+		try {
+			expect(db.prepare("SELECT 1 AS present FROM import_marker WHERE id = 1").get()).toBeDefined();
+		} finally {
+			db.close();
+		}
+
+		// The legacy corpus was imported (its row is visible) and renamed out of
+		// the read path.
+		const filePaths = readIndexSqliteRows(ownSqliteArtifactPath(roundsDir))
+			.map((row) => row.filePath)
+			.sort();
+		expect(filePaths).toContain("oldround.json:prompt");
+		expect(fs.existsSync(path.join(roundsDir, "index.csv"))).toBe(false);
+		expect(fs.existsSync(path.join(roundsDir, CONVERTED_LEGACY_NAME))).toBe(true);
+	});
+
 	it("respects limit option", async () => {
 		const logs = logger();
 		const projectsDir = tmpDir();
 		const roundsDir = tmpDir();
-		const indexPath = path.join(roundsDir, "index.csv");
 		const requests: unknown[] = [];
 
 		const entries: Record<string, any>[] = [];
@@ -250,7 +301,6 @@ describe("import-claude-code script", () => {
 			runImportClaudeCode({
 				projectsDir,
 				roundsDir,
-				indexPath,
 				limit: 2,
 				apiKey: "key",
 				fetchImpl,
@@ -262,14 +312,13 @@ describe("import-claude-code script", () => {
 
 		expect(logs.stdout.join("\n")).toContain("📊 Parsed rounds: 5");
 		expect(logs.stdout.join("\n")).toContain("📊 New rounds to import: 2");
-		expect(loadVectorIndex(ownShardPath(roundsDir))).toHaveLength(4); // 2 prompt + 2 response
+		expect(readIndexSqliteRows(ownSqliteArtifactPath(roundsDir))).toHaveLength(4); // 2 prompt + 2 response
 	});
 
 	it("skips already-indexed rounds on second run", async () => {
 		const logs = logger();
 		const projectsDir = tmpDir();
 		const roundsDir = tmpDir();
-		const indexPath = path.join(roundsDir, "index.csv");
 
 		writeClaudeJsonl(path.join(projectsDir, "session.jsonl"), [
 			validUserEntry({
@@ -295,7 +344,6 @@ describe("import-claude-code script", () => {
 			runImportClaudeCode({
 				projectsDir,
 				roundsDir,
-				indexPath,
 				apiKey: "key",
 				fetchImpl: firstFetch,
 				concurrency: 1,
@@ -313,7 +361,6 @@ describe("import-claude-code script", () => {
 			runImportClaudeCode({
 				projectsDir,
 				roundsDir,
-				indexPath,
 				apiKey: "key",
 				fetchImpl: secondFetch,
 				stdout: secondLogs.out,
@@ -367,7 +414,6 @@ describe("import-claude-code script", () => {
 		const logs = logger();
 		const projectsDir = tmpDir();
 		const roundsDir = tmpDir();
-		const indexPath = path.join(roundsDir, "index.csv");
 
 		// Good file
 		fs.writeFileSync(
@@ -393,7 +439,6 @@ describe("import-claude-code script", () => {
 			runImportClaudeCode({
 				projectsDir,
 				roundsDir,
-				indexPath,
 				dryRun: true,
 				stdout: logs.out,
 				stderr: logs.err,
@@ -459,7 +504,6 @@ describe("import-claude-code script", () => {
 			runImportClaudeCode({
 				projectsDir,
 				roundsDir,
-				indexPath: path.join(roundsDir, "index.csv"),
 				apiKey: "key",
 				fetchImpl: embeddingFetch([[1]]),
 				concurrency: 1,
@@ -471,7 +515,7 @@ describe("import-claude-code script", () => {
 
 		expect(fs.readFileSync(target, "utf-8")).toBe(sentinel);
 		expect(fs.readdirSync(roundsDir).filter((name) => name.includes(".tmp."))).toEqual([]);
-		expect(loadVectorIndex(ownShardPath(roundsDir))).toEqual([]);
+		expect(readIndexSqliteRows(ownSqliteArtifactPath(roundsDir))).toEqual([]);
 	});
 
 	it("detects direct CLI execution", () => {
