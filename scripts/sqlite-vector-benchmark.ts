@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -5,6 +6,7 @@ import { performance } from "node:perf_hooks";
 import { backup, DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { load } from "sqlite-vec";
+import { type AtomicWriteFs, atomicWriteFileSync } from "../lib/atomic-write.ts";
 import { indexRoundFileFromPath, indexRowMergeKey, indexRowSuffix } from "../lib/index-io.ts";
 import { labelSuffixSql, metadataFromRow, resolveIndexArtifacts } from "../lib/index-sqlite.ts";
 import {
@@ -1355,40 +1357,1569 @@ export function compareDiskAnnVariant(
 	};
 }
 
-function parseArgs(args: readonly string[]): { source: string; output: string } {
-	let source: string | undefined;
-	let output: string | undefined;
+export const BENCHMARK_VARIANTS = ["json", "exact-blob", "diskann"] as const;
+export type BenchmarkVariant = (typeof BENCHMARK_VARIANTS)[number];
+export const CACHED_QUERY_MANIFEST_VERSION = 1;
+
+export interface CachedQueryManifestEntry extends CachedQueryIdentity {
+	id: string;
+}
+
+export interface CachedQueryManifest {
+	version: typeof CACHED_QUERY_MANIFEST_VERSION;
+	selection: "first-row-per-effective-model";
+	queries: CachedQueryManifestEntry[];
+	sha256: string;
+}
+
+export interface SanitizedCachedQueryManifest {
+	version: typeof CACHED_QUERY_MANIFEST_VERSION;
+	selection: string;
+	queries: Array<{
+		id: string;
+		model: string;
+		dimension: number;
+		vectorSha256: string;
+	}>;
+	sha256: string;
+}
+
+function sha256Json(value: unknown): string {
+	return crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex");
+}
+
+/** Freeze the deterministic representative selection into a serializable manifest. */
+export function manifestFromCachedQuerySelection(selection: CachedQuerySelection): CachedQueryManifest {
+	const identities = [...selection.identities].sort(
+		(a, b) =>
+			a.effectiveModel.localeCompare(b.effectiveModel) ||
+			a.filePath.localeCompare(b.filePath) ||
+			a.artifact.localeCompare(b.artifact) ||
+			a.rowId - b.rowId,
+	);
+	const body: Omit<CachedQueryManifest, "sha256"> = {
+		version: CACHED_QUERY_MANIFEST_VERSION,
+		selection: "first-row-per-effective-model",
+		queries: identities.map((identity, index) => ({
+			...identity,
+			id: `query-${String(index + 1).padStart(2, "0")}`,
+		})),
+	};
+	return { ...body, sha256: sha256Json(body) };
+}
+
+/** Select once from a verified derivative; every variant receives this same object. */
+export function createFixedCachedQueryManifest(roundsDir: string, opts: ArtifactOptions = {}): CachedQueryManifest {
+	return manifestFromCachedQuerySelection(selectCachedQueries(roundsDir, opts));
+}
+
+export function cachedQueryMap(manifest: CachedQueryManifest): Map<string, number[]> {
+	const queries = new Map<string, number[]>();
+	for (const query of manifest.queries) {
+		if (queries.has(query.effectiveModel)) throw new Error(`Duplicate cached query model: ${query.effectiveModel}`);
+		queries.set(query.effectiveModel, [...query.vector]);
+	}
+	return queries;
+}
+
+function cachedQueryHash(query: CachedQueryManifestEntry): string {
+	return sha256Json({ model: query.effectiveModel, vector: query.vector });
+}
+
+export interface CorpusIdentity {
+	rowCount: number;
+	distinctRounds: number;
+	models: string[];
+	dimensions: number[];
+	artifacts: string[];
+}
+
+/** Inspect actual derivative contents rather than inferring corpus identity from the query manifest. */
+export function inspectDerivativeCorpus(roundsDir: string, opts: ArtifactOptions = {}): CorpusIdentity {
+	const rows = readDerivativeRows(roundsDir, opts);
+	const fallbackModel = opts.fallbackModel ?? "";
+	return {
+		rowCount: rows.length,
+		distinctRounds: new Set(rows.map((row) => indexRoundFileFromPath(row.filePath))).size,
+		models: [...new Set(rows.map((row) => (row.model === "" ? fallbackModel : row.model)))].sort(),
+		dimensions: [...new Set(rows.map((row) => row.vector.length))].sort((a, b) => a - b),
+		artifacts: [...new Set(rows.map((row) => row.artifact))].sort(),
+	};
+}
+
+export type MeasurementPhase = "warmup" | "measured";
+
+export interface MeasurementRunIdentity {
+	runId: string;
+	cycleId: string;
+	queryId: string;
+	querySha256: string;
+	variant: BenchmarkVariant;
+	phase: MeasurementPhase;
+	repetition: number;
+	order: number;
+	manifestSha256: string;
+	topK: number;
+	freshProcess: true;
+}
+
+export interface ControlledCycleIdentity {
+	cycleId: string;
+	queryId: string;
+	phase: MeasurementPhase;
+	repetition: number;
+	order: BenchmarkVariant[];
+}
+
+export interface ControlledMeasurementPlan {
+	manifestSha256: string;
+	topK: number;
+	warmups: number;
+	repetitions: number;
+	variants: BenchmarkVariant[];
+	cycles: ControlledCycleIdentity[];
+	runs: MeasurementRunIdentity[];
+}
+
+export interface BenchmarkArtifactOptions {
+	configuredHostId?: string;
+	hostname?: string;
+	fallbackModel?: string;
+}
+
+export interface ChildRunRequest {
+	run: MeasurementRunIdentity;
+	query: CachedQueryManifestEntry;
+	variant: BenchmarkVariant;
+	roundsDir: string;
+	topK: number;
+	artifactOptions: BenchmarkArtifactOptions;
+}
+
+export interface ChildRunResult {
+	/** Wall time is measured by the parent around the fresh child process. */
+	wallMs?: number;
+	cpuUserMs: number;
+	cpuSystemMs: number;
+	peakRssBytes: number;
+	processId?: number;
+	rounds?: ScoredIndexRound[];
+	evidence?: DiskAnnQueryEvidence[];
+	blockers?: DiskAnnBlocker[];
+	correctness?: boolean;
+	recallAtK?: number;
+	rankingDivergence?: number;
+}
+
+export type BenchmarkChildRunner = (request: ChildRunRequest) => ChildRunResult | Promise<ChildRunResult>;
+
+export interface MeasurementSample extends ChildRunResult {
+	run: MeasurementRunIdentity;
+	wallMs: number;
+	cpuMs: number;
+}
+
+export interface ControlledMeasurementPlanOptions {
+	topK: number;
+	warmups?: number;
+	repetitions?: number;
+	variants?: readonly BenchmarkVariant[];
+}
+
+export interface ControlledMeasurementOptions extends ControlledMeasurementPlanOptions {
+	variantRoundsDirs: Record<BenchmarkVariant, string>;
+	artifactOptions?: BenchmarkArtifactOptions;
+	runChild: BenchmarkChildRunner;
+}
+
+export interface ControlledMeasurementResult {
+	plan: ControlledMeasurementPlan;
+	samples: MeasurementSample[];
+}
+
+function rotateVariants(variants: readonly BenchmarkVariant[], offset: number): BenchmarkVariant[] {
+	return variants.map((_, index) => variants[(index + offset) % variants.length] as BenchmarkVariant);
+}
+
+/** Alternate direction where possible, while never allowing a consecutive variant at a cycle boundary. */
+function nextVariantOrder(
+	variants: readonly BenchmarkVariant[],
+	cycleIndex: number,
+	previous: BenchmarkVariant | undefined,
+): BenchmarkVariant[] {
+	const base = cycleIndex % 2 === 0 ? [...variants] : [...variants].reverse();
+	for (let offset = 0; offset < base.length; offset += 1) {
+		const order = rotateVariants(base, offset);
+		if (previous === undefined || order[0] !== previous) return order;
+	}
+	throw new Error("Controlled schedule requires at least two distinct variants");
+}
+
+export function planControlledMeasurement(
+	manifest: CachedQueryManifest,
+	options: ControlledMeasurementPlanOptions,
+): ControlledMeasurementPlan {
+	const warmups = options.warmups ?? 3;
+	const repetitions = options.repetitions ?? 15;
+	if (!Number.isInteger(options.topK) || options.topK <= 0) throw new Error("topK must be a positive integer");
+	if (!Number.isInteger(warmups) || warmups < 0) throw new Error("warmups must be a non-negative integer");
+	if (!Number.isInteger(repetitions) || repetitions <= 0) throw new Error("repetitions must be a positive integer");
+	const variants = [...(options.variants ?? BENCHMARK_VARIANTS)];
+	if (variants.length < 2 || new Set(variants).size !== variants.length) {
+		throw new Error("Controlled schedule requires at least two distinct variants");
+	}
+	const cycles: ControlledCycleIdentity[] = [];
+	const runs: MeasurementRunIdentity[] = [];
+	let previous: BenchmarkVariant | undefined;
+	let cycleIndex = 0;
+	let order = 0;
+	for (const query of manifest.queries) {
+		for (const phase of ["warmup", "measured"] as const) {
+			const count = phase === "warmup" ? warmups : repetitions;
+			for (let repetition = 0; repetition < count; repetition += 1) {
+				const cycleId = `${query.id}:${phase}:${repetition}`;
+				const variantOrder = nextVariantOrder(variants, cycleIndex, previous);
+				cycles.push({ cycleId, queryId: query.id, phase, repetition, order: variantOrder });
+				for (const variant of variantOrder) {
+					runs.push({
+						runId: `${cycleId}:${variant}:${order}`,
+						cycleId,
+						queryId: query.id,
+						querySha256: cachedQueryHash(query),
+						variant,
+						phase,
+						repetition,
+						order,
+						manifestSha256: manifest.sha256,
+						topK: options.topK,
+						freshProcess: true,
+					});
+					previous = variant;
+					order += 1;
+				}
+				cycleIndex += 1;
+			}
+		}
+	}
+	return {
+		manifestSha256: manifest.sha256,
+		topK: options.topK,
+		warmups,
+		repetitions,
+		variants,
+		cycles,
+		runs,
+	};
+}
+
+function assertMeasurementMetric(value: number, label: string): void {
+	if (!Number.isFinite(value) || value < 0) throw new Error(`${label} must be a finite non-negative number`);
+}
+
+/** Execute every warm-up and measured identity through the injected fresh-process runner. */
+export async function executeControlledMeasurement(
+	manifest: CachedQueryManifest,
+	options: ControlledMeasurementOptions,
+): Promise<ControlledMeasurementResult> {
+	const plan = planControlledMeasurement(manifest, options);
+	const queries = new Map(manifest.queries.map((query) => [query.id, query]));
+	const samples: MeasurementSample[] = [];
+	for (const run of plan.runs) {
+		const query = queries.get(run.queryId);
+		if (query === undefined) throw new Error(`Missing cached query identity: ${run.queryId}`);
+		const started = performance.now();
+		const result = await options.runChild({
+			run,
+			query,
+			variant: run.variant,
+			roundsDir: options.variantRoundsDirs[run.variant],
+			topK: plan.topK,
+			artifactOptions: options.artifactOptions ?? {},
+		});
+		const wallMs = result.wallMs ?? performance.now() - started;
+		assertMeasurementMetric(wallMs, "wallMs");
+		assertMeasurementMetric(result.cpuUserMs, "cpuUserMs");
+		assertMeasurementMetric(result.cpuSystemMs, "cpuSystemMs");
+		assertMeasurementMetric(result.peakRssBytes, "peakRssBytes");
+		samples.push({ ...result, wallMs, cpuMs: result.cpuUserMs + result.cpuSystemMs, run });
+	}
+	return { plan, samples };
+}
+
+/** Nearest-rank percentile, with the method fixed for reproducible reports. */
+export function percentile(values: readonly number[], probability: number): number {
+	if (values.length === 0) throw new Error("Cannot calculate a percentile without samples");
+	if (!Number.isFinite(probability) || probability < 0 || probability > 1) {
+		throw new Error("Percentile probability must be between 0 and 1");
+	}
+	const sorted = [...values].sort((a, b) => a - b);
+	const rank = Math.max(1, Math.ceil(probability * sorted.length));
+	const value = sorted[rank - 1];
+	if (value === undefined) throw new Error("Percentile rank is outside the sample");
+	return value;
+}
+
+export interface VariantBuildMeasurement {
+	buildTimeMs: number;
+	dbBytes: number;
+	rowCount: number;
+}
+
+export interface VariantCorrectness {
+	completed: boolean;
+	equivalent: boolean;
+	failedRunIds: string[];
+}
+
+export interface VariantBlockerSummary {
+	phase: DiskAnnBlocker["phase"];
+	count: number;
+}
+
+export interface VariantAggregate {
+	variant: BenchmarkVariant;
+	buildTimeMs: number | null;
+	dbBytes: number | null;
+	rowCount: number | null;
+	queryCount: number;
+	measuredRunCount: number;
+	wallMs: { p50: number | null; p95: number | null; p99: number | null };
+	cpuMsPerQuery: number | null;
+	cpuMsPerRun: number | null;
+	peakRssBytes: number | null;
+	correctness: VariantCorrectness;
+	recallAtK: number | null;
+	rankingDivergence: number | null;
+	blockers: VariantBlockerSummary[];
+	blockerEvidence?: DiskAnnBlocker[];
+	queryEvidence?: DiskAnnQueryEvidence[];
+	annProofValid: boolean | null;
+}
+
+function average(values: readonly number[]): number {
+	return values.reduce((sum, value) => sum + value, 0) / values.length;
+}
+
+function summarizeBlockers(blockers: readonly DiskAnnBlocker[]): VariantBlockerSummary[] {
+	const counts = new Map<DiskAnnBlocker["phase"], number>();
+	for (const blocker of blockers) counts.set(blocker.phase, (counts.get(blocker.phase) ?? 0) + 1);
+	return [...counts].map(([phase, count]) => ({ phase, count }));
+}
+
+function validAnnProof(evidence: readonly DiskAnnQueryEvidence[]): boolean {
+	if (evidence.length === 0) return false;
+	try {
+		for (const item of evidence) validateDiskAnnProof(item.proof);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+export function aggregateVariantMeasurements(
+	manifest: CachedQueryManifest,
+	plan: ControlledMeasurementPlan,
+	samples: readonly MeasurementSample[],
+	builds: Partial<Record<BenchmarkVariant, VariantBuildMeasurement>> = {},
+	buildBlockers: Partial<Record<BenchmarkVariant, readonly DiskAnnBlocker[]>> = {},
+): VariantAggregate[] {
+	return BENCHMARK_VARIANTS.map((variant) => {
+		const measured = samples.filter((sample) => sample.run.variant === variant && sample.run.phase === "measured");
+		const expectedRuns = plan.variants.includes(variant) ? manifest.queries.length * plan.repetitions : 0;
+		const blockers = [...(buildBlockers[variant] ?? []), ...measured.flatMap((sample) => sample.blockers ?? [])];
+		const build = builds[variant];
+		const complete =
+			expectedRuns > 0 &&
+			measured.length === expectedRuns &&
+			measured.every(
+				(sample) =>
+					sample.correctness !== false &&
+					typeof sample.recallAtK === "number" &&
+					typeof sample.rankingDivergence === "number",
+			);
+		const recalls = measured.map((sample) => sample.recallAtK);
+		const divergences = measured.map((sample) => sample.rankingDivergence);
+		const hasRecalls = measured.length > 0 && recalls.every((value): value is number => typeof value === "number");
+		const hasDivergences =
+			measured.length > 0 && divergences.every((value): value is number => typeof value === "number");
+		const queryEvidence = measured.flatMap((sample) => sample.evidence ?? []);
+		return {
+			variant,
+			buildTimeMs: build?.buildTimeMs ?? null,
+			dbBytes: build?.dbBytes ?? null,
+			rowCount: build?.rowCount ?? null,
+			queryCount: manifest.queries.length,
+			measuredRunCount: measured.length,
+			wallMs:
+				measured.length === 0
+					? { p50: null, p95: null, p99: null }
+					: {
+							p50: percentile(
+								measured.map((sample) => sample.wallMs),
+								0.5,
+							),
+							p95: percentile(
+								measured.map((sample) => sample.wallMs),
+								0.95,
+							),
+							p99: percentile(
+								measured.map((sample) => sample.wallMs),
+								0.99,
+							),
+						},
+			cpuMsPerQuery:
+				measured.length === 0 || manifest.queries.length === 0
+					? null
+					: measured.reduce((sum, sample) => sum + sample.cpuMs, 0) / manifest.queries.length,
+			cpuMsPerRun: measured.length === 0 ? null : average(measured.map((sample) => sample.cpuMs)),
+			peakRssBytes: measured.length === 0 ? null : Math.max(...measured.map((sample) => sample.peakRssBytes)),
+			correctness: {
+				completed: complete,
+				equivalent: measured.length > 0 && measured.every((sample) => sample.correctness === true),
+				failedRunIds: measured.filter((sample) => sample.correctness !== true).map((sample) => sample.run.runId),
+			},
+			recallAtK: hasRecalls ? average(recalls as number[]) : null,
+			rankingDivergence: hasDivergences ? average(divergences as number[]) : null,
+			blockers: summarizeBlockers(blockers),
+			blockerEvidence: blockers,
+			queryEvidence,
+			annProofValid: variant === "diskann" ? validAnnProof(queryEvidence) : null,
+		};
+	});
+}
+
+export type RecommendationChoice = "keep-current" | "adopt-BLOB-KNN" | "pursue-ANN" | "follow-up-spike";
+
+export interface BenchmarkRecommendation {
+	choice: RecommendationChoice;
+	rationale: string;
+	limitations: string[];
+	evidence: {
+		jsonWallP50Ms: number | null;
+		exactBlobWallP50Ms: number | null;
+		diskAnnWallP50Ms: number | null;
+		diskAnnRecallAtK: number | null;
+	};
+}
+
+export interface CorpusIdentityWithHash extends CorpusIdentity {
+	sha256: string;
+}
+
+export interface SanitizedCorpusIdentity {
+	sha256: string;
+	rowCount: number;
+	distinctRounds: number;
+	models: string[];
+	dimensions: number[];
+}
+
+export interface BenchmarkRunMetadataBase {
+	runId: string;
+	corpus: CorpusIdentityWithHash | SanitizedCorpusIdentity;
+	topK: number;
+	warmups: number;
+	repetitions: number;
+	variants: BenchmarkVariant[];
+	blockedVariants: BenchmarkVariant[];
+	queryCount: number;
+	measuredRunCount: number;
+	warmupRunCount: number;
+	cycles: ControlledCycleIdentity[];
+	runs: MeasurementRunIdentity[];
+	order: BenchmarkVariant[];
+	embeddingApiCalls: 0;
+	networkCalls: 0;
+	measurementIncludesEmbeddingApi: false;
+	measurementIncludesNetwork: false;
+}
+
+export interface RawBenchmarkRunMetadata extends BenchmarkRunMetadataBase {
+	corpus: CorpusIdentityWithHash;
+}
+
+export interface SanitizedBenchmarkRunMetadata extends BenchmarkRunMetadataBase {
+	corpus: SanitizedCorpusIdentity;
+}
+
+export interface SanitizedSafetyEvidence {
+	integrityCheck: string;
+	rowCount: number;
+	roundCount: number;
+	sourceHashMatch: boolean;
+	sourceFilesHashed: number;
+	writeTargetsWithinDerivatives: boolean;
+}
+
+export type SanitizedVariantAggregate = Omit<VariantAggregate, "blockerEvidence" | "queryEvidence">;
+
+export interface RawBenchmarkReport {
+	schemaVersion: 1;
+	kind: "raw";
+	manifest: CachedQueryManifest;
+	run: RawBenchmarkRunMetadata;
+	safety: VerifiedBackupEvidence;
+	variants: VariantAggregate[];
+	samples: MeasurementSample[];
+	recommendation: BenchmarkRecommendation;
+}
+
+export interface SanitizedBenchmarkReport {
+	schemaVersion: 1;
+	kind: "sanitized";
+	manifest: SanitizedCachedQueryManifest;
+	run: SanitizedBenchmarkRunMetadata;
+	safety: SanitizedSafetyEvidence;
+	variants: SanitizedVariantAggregate[];
+	recommendation: BenchmarkRecommendation;
+}
+
+export type BenchmarkReport = RawBenchmarkReport | SanitizedBenchmarkReport;
+
+function metricText(value: number | null): string {
+	return value === null ? "n/a" : value.toFixed(3);
+}
+
+/** Choose only from the recorded controlled evidence; incomplete evidence always needs a follow-up. */
+export function recommendBenchmark(variants: readonly VariantAggregate[]): BenchmarkRecommendation {
+	const json = variants.find((variant) => variant.variant === "json");
+	const exact = variants.find((variant) => variant.variant === "exact-blob");
+	const ann = variants.find((variant) => variant.variant === "diskann");
+	if (json === undefined || exact === undefined || ann === undefined) throw new Error("Missing benchmark variants");
+	const evidence = {
+		jsonWallP50Ms: json.wallMs.p50,
+		exactBlobWallP50Ms: exact.wallMs.p50,
+		diskAnnWallP50Ms: ann.wallMs.p50,
+		diskAnnRecallAtK: ann.recallAtK,
+	};
+	const incomplete = variants.some(
+		(variant) =>
+			variant.measuredRunCount === 0 ||
+			!variant.correctness.completed ||
+			(variant.variant === "diskann" && variant.annProofValid !== true),
+	);
+	let choice: RecommendationChoice;
+	let limitations: string[];
+	if (incomplete) {
+		choice = "follow-up-spike";
+		limitations = ["One or more variants lacks complete measurements, correctness, or ANN proof evidence."];
+	} else if (
+		ann.wallMs.p50 !== null &&
+		exact.wallMs.p50 !== null &&
+		ann.recallAtK !== null &&
+		ann.recallAtK >= 0.9 &&
+		ann.wallMs.p50 < exact.wallMs.p50
+	) {
+		choice = "pursue-ANN";
+		limitations = ["Review ANN recall, ranking divergence, and production safety before adoption."];
+	} else if (
+		exact.wallMs.p50 !== null &&
+		json.wallMs.p50 !== null &&
+		exact.wallMs.p50 <= json.wallMs.p50 &&
+		exact.correctness.equivalent
+	) {
+		choice = "adopt-BLOB-KNN";
+		limitations = ["Exact BLOB parity is fixture/measurement evidence, not a production migration approval."];
+	} else {
+		choice = "keep-current";
+		limitations = ["The measured trade-offs do not justify changing the current JSON path."];
+	}
+	return {
+		choice,
+		rationale: `Controlled p50 wall ms — JSON: ${metricText(json.wallMs.p50)}, exact BLOB: ${metricText(exact.wallMs.p50)}, DiskANN: ${metricText(ann.wallMs.p50)}; DiskANN recall@k: ${metricText(ann.recallAtK)}.`,
+		limitations,
+		evidence,
+	};
+}
+
+export interface BenchmarkReportInput {
+	runId?: string;
+	corpus: CorpusIdentityWithHash;
+	safety: VerifiedBackupEvidence;
+	manifest: CachedQueryManifest;
+	measurement: ControlledMeasurementResult;
+	builds?: Partial<Record<BenchmarkVariant, VariantBuildMeasurement>>;
+	blockers?: Partial<Record<BenchmarkVariant, readonly DiskAnnBlocker[]>>;
+}
+
+export function createBenchmarkReport(input: BenchmarkReportInput): RawBenchmarkReport {
+	const { plan, samples } = input.measurement;
+	const variants = aggregateVariantMeasurements(input.manifest, plan, samples, input.builds, input.blockers);
+	const measuredRuns = plan.runs.filter((run) => run.phase === "measured");
+	const warmupRuns = plan.runs.filter((run) => run.phase === "warmup");
+	return {
+		schemaVersion: 1,
+		kind: "raw",
+		manifest: input.manifest,
+		run: {
+			runId: input.runId ?? `run-${input.manifest.sha256.slice(0, 16)}`,
+			corpus: input.corpus,
+			topK: plan.topK,
+			warmups: plan.warmups,
+			repetitions: plan.repetitions,
+			variants: [...plan.variants],
+			blockedVariants: BENCHMARK_VARIANTS.filter((variant) => !plan.variants.includes(variant)),
+			queryCount: input.manifest.queries.length,
+			measuredRunCount: measuredRuns.length,
+			warmupRunCount: warmupRuns.length,
+			cycles: plan.cycles,
+			runs: plan.runs,
+			order: measuredRuns.map((run) => run.variant),
+			embeddingApiCalls: 0,
+			networkCalls: 0,
+			measurementIncludesEmbeddingApi: false,
+			measurementIncludesNetwork: false,
+		},
+		safety: input.safety,
+		variants,
+		samples,
+		recommendation: recommendBenchmark(variants),
+	};
+}
+
+export function sanitizeBenchmarkReport(report: RawBenchmarkReport): SanitizedBenchmarkReport {
+	validateBenchmarkReport(report);
+	const { corpus, ...run } = report.run;
+	return {
+		schemaVersion: 1,
+		kind: "sanitized",
+		manifest: {
+			version: report.manifest.version,
+			selection: report.manifest.selection,
+			queries: report.manifest.queries.map((query) => ({
+				id: query.id,
+				model: query.effectiveModel,
+				dimension: query.vector.length,
+				vectorSha256: cachedQueryHash(query),
+			})),
+			sha256: report.manifest.sha256,
+		},
+		run: {
+			...run,
+			corpus: {
+				sha256: corpus.sha256,
+				rowCount: corpus.rowCount,
+				distinctRounds: corpus.distinctRounds,
+				models: [...corpus.models],
+				dimensions: [...corpus.dimensions],
+			},
+		},
+		safety: {
+			integrityCheck: report.safety.integrityCheck,
+			rowCount: report.safety.rowCount,
+			roundCount: report.safety.roundCount,
+			sourceHashMatch:
+				JSON.stringify(report.safety.sourceHashes.beforeOpen) ===
+				JSON.stringify(report.safety.sourceHashes.afterClose),
+			sourceFilesHashed: Object.keys(report.safety.sourceHashes.beforeOpen).length,
+			writeTargetsWithinDerivatives: report.safety.writeTargets.every(
+				(target) =>
+					isPathWithin(report.safety.outputDirectory, target) &&
+					target !== report.safety.source &&
+					!isPathWithin(path.dirname(report.safety.source), target),
+			),
+		},
+		variants: report.variants.map((variant) => ({
+			variant: variant.variant,
+			buildTimeMs: variant.buildTimeMs,
+			dbBytes: variant.dbBytes,
+			rowCount: variant.rowCount,
+			queryCount: variant.queryCount,
+			measuredRunCount: variant.measuredRunCount,
+			wallMs: { ...variant.wallMs },
+			cpuMsPerQuery: variant.cpuMsPerQuery,
+			cpuMsPerRun: variant.cpuMsPerRun,
+			peakRssBytes: variant.peakRssBytes,
+			correctness: { ...variant.correctness, failedRunIds: [...variant.correctness.failedRunIds] },
+			recallAtK: variant.recallAtK,
+			rankingDivergence: variant.rankingDivergence,
+			blockers: variant.blockers.map((blocker) => ({ ...blocker })),
+			annProofValid: variant.annProofValid,
+		})),
+		recommendation: {
+			...report.recommendation,
+			limitations: [...report.recommendation.limitations],
+			evidence: { ...report.recommendation.evidence },
+		},
+	};
+}
+
+export function renderBenchmarkMarkdown(report: BenchmarkReport): string {
+	if (report.kind === "raw") {
+		return `# SQLite vector benchmark raw report\n\n\`\`\`json\n${JSON.stringify(report, null, 2)}\n\`\`\`\n`;
+	}
+	const rows = report.variants
+		.map((variant) =>
+			[
+				variant.variant,
+				metricText(variant.wallMs.p50),
+				metricText(variant.wallMs.p95),
+				metricText(variant.wallMs.p99),
+				metricText(variant.cpuMsPerQuery),
+				metricText(variant.peakRssBytes),
+				metricText(variant.buildTimeMs),
+				metricText(variant.dbBytes),
+				metricText(variant.recallAtK),
+			].join(" | "),
+		)
+		.join("\n");
+	return `# SQLite vector benchmark\n\n## Run identity\n\n- Run: ${report.run.runId}\n- Corpus SHA-256: ${report.run.corpus.sha256}\n- Query manifest SHA-256: ${report.manifest.sha256}\n- Top-k: ${report.run.topK}\n- Warm-ups / repetitions: ${report.run.warmups} / ${report.run.repetitions}\n- Embedding API calls: ${report.run.embeddingApiCalls}; network calls: ${report.run.networkCalls}\n\n## Controlled measurements\n\n| Variant | Wall p50 ms | Wall p95 ms | Wall p99 ms | CPU ms/query | Peak RSS bytes | Build ms | DB bytes | Recall@k |\n|---|---:|---:|---:|---:|---:|---:|---:|---:|\n${rows}\n\n## Safety\n\n- Integrity: ${report.safety.integrityCheck}; source hashes match: ${report.safety.sourceHashMatch}; derivative-only write targets: ${report.safety.writeTargetsWithinDerivatives}\n\n## Recommendation\n\n### ${report.recommendation.choice}\n\n${report.recommendation.rationale}\n\n${report.recommendation.limitations.map((limitation) => `- ${limitation}`).join("\n")}\n`;
+}
+
+export interface BenchmarkReportPaths {
+	rawJson: string;
+	rawMarkdown: string;
+	sanitizedJson: string;
+	sanitizedMarkdown: string;
+}
+
+export type BenchmarkReportFs = AtomicWriteFs & Pick<typeof fs, "mkdirSync">;
+
+export function benchmarkReportPaths(outputDirectory: string): BenchmarkReportPaths {
+	return {
+		rawJson: path.join(outputDirectory, "sqlite-vector-benchmark.local.json"),
+		rawMarkdown: path.join(outputDirectory, "sqlite-vector-benchmark.local.md"),
+		sanitizedJson: path.join(outputDirectory, "sqlite-vector-benchmark.json"),
+		sanitizedMarkdown: path.join(outputDirectory, "sqlite-vector-benchmark.md"),
+	};
+}
+
+/** Publish each raw and sanitized artifact through decision-015 tmp+rename. */
+export function writeBenchmarkReports(
+	report: RawBenchmarkReport,
+	outputDirectory: string,
+	fsImpl: BenchmarkReportFs = fs,
+): BenchmarkReportPaths {
+	validateBenchmarkReport(report);
+	const sanitized = sanitizeBenchmarkReport(report);
+	const paths = benchmarkReportPaths(outputDirectory);
+	fsImpl.mkdirSync(outputDirectory, { recursive: true });
+	atomicWriteFileSync(paths.rawJson, `${JSON.stringify(report, null, 2)}\n`, fsImpl);
+	atomicWriteFileSync(paths.rawMarkdown, renderBenchmarkMarkdown(report), fsImpl);
+	atomicWriteFileSync(paths.sanitizedJson, `${JSON.stringify(sanitized, null, 2)}\n`, fsImpl);
+	atomicWriteFileSync(paths.sanitizedMarkdown, renderBenchmarkMarkdown(sanitized), fsImpl);
+	return paths;
+}
+
+function reportFailure(message: string): never {
+	throw new Error(`Report validation failed: ${message}`);
+}
+
+function requireReport(condition: unknown, message: string): asserts condition {
+	if (!condition) reportFailure(message);
+}
+
+function isReportRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isMetric(value: unknown): value is number {
+	return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+function isFiniteNumber(value: unknown): value is number {
+	return typeof value === "number" && Number.isFinite(value);
+}
+
+function isUnitMetric(value: unknown): value is number {
+	return isMetric(value) && value <= 1;
+}
+
+export function assertAlternatingVariantSchedule(runs: readonly { variant: BenchmarkVariant }[]): void {
+	for (let index = 1; index < runs.length; index += 1) {
+		if (runs[index]?.variant === runs[index - 1]?.variant) {
+			throw new Error(
+				`Non-alternating schedule: consecutive ${String(runs[index]?.variant)} runs at order ${index}`,
+			);
+		}
+	}
+}
+
+function validateRunMetadata(
+	run: BenchmarkRunMetadataBase,
+	manifestSha256: string,
+	queryIds: ReadonlySet<string>,
+): void {
+	requireReport(isReportRecord(run), "run metadata must be an object");
+	requireReport(isMetric(run.topK) && Number.isInteger(run.topK) && run.topK > 0, "run topK must be positive");
+	requireReport(Number.isInteger(run.warmups) && run.warmups >= 0, "run warmups must be non-negative");
+	requireReport(Number.isInteger(run.repetitions) && run.repetitions > 0, "run repetitions must be positive");
+	requireReport(run.queryCount === queryIds.size && run.queryCount > 0, "run query count does not match manifest");
+	requireReport(Array.isArray(run.variants) && run.variants.length >= 2, "run variants are incomplete");
+	requireReport(new Set(run.variants).size === run.variants.length, "run variants contain duplicates");
+	requireReport(Array.isArray(run.blockedVariants), "run blocked variants are missing");
+	requireReport(
+		run.variants.every((variant) => BENCHMARK_VARIANTS.includes(variant)) &&
+			run.blockedVariants.every((variant) => BENCHMARK_VARIANTS.includes(variant)) &&
+			new Set([...run.variants, ...run.blockedVariants]).size === BENCHMARK_VARIANTS.length &&
+			run.variants.every((variant) => !run.blockedVariants.includes(variant)),
+		"run must account for every benchmark variant exactly once",
+	);
+	requireReport(run.embeddingApiCalls === 0 && run.networkCalls === 0, "embedding/network calls must be zero");
+	requireReport(
+		run.measurementIncludesEmbeddingApi === false && run.measurementIncludesNetwork === false,
+		"measurement must exclude embedding API and network time",
+	);
+	requireReport(isReportRecord(run.corpus), "run corpus identity is missing");
+	const corpus = run.corpus as unknown as CorpusIdentityWithHash;
+	requireReport(typeof corpus.sha256 === "string" && corpus.sha256.length > 0, "corpus hash is missing");
+	requireReport(
+		Number.isInteger(corpus.rowCount) &&
+			corpus.rowCount >= 0 &&
+			Number.isInteger(corpus.distinctRounds) &&
+			corpus.distinctRounds >= 0,
+		"corpus row/round counts are invalid",
+	);
+	requireReport(
+		Array.isArray(corpus.models) && corpus.models.every((model) => typeof model === "string"),
+		"corpus models are invalid",
+	);
+	requireReport(
+		Array.isArray(corpus.dimensions) &&
+			corpus.dimensions.every((dimension) => Number.isInteger(dimension) && dimension > 0),
+		"corpus dimensions are invalid",
+	);
+	requireReport(
+		Array.isArray(run.cycles) && Array.isArray(run.runs) && Array.isArray(run.order),
+		"run schedule is missing",
+	);
+	const cycles = new Map<string, ControlledCycleIdentity>();
+	for (const cycle of run.cycles) {
+		requireReport(isReportRecord(cycle) && typeof cycle.cycleId === "string", "invalid run cycle");
+		requireReport(!cycles.has(cycle.cycleId), `duplicate run cycle: ${cycle.cycleId}`);
+		requireReport(queryIds.has(cycle.queryId), `cycle has unknown query: ${cycle.queryId}`);
+		requireReport(cycle.phase === "warmup" || cycle.phase === "measured", "invalid cycle phase");
+		requireReport(Number.isInteger(cycle.repetition) && cycle.repetition >= 0, "invalid cycle repetition");
+		requireReport(
+			Array.isArray(cycle.order) &&
+				cycle.order.length === run.variants.length &&
+				new Set(cycle.order).size === cycle.order.length &&
+				cycle.order.every((variant) => run.variants.includes(variant)),
+			`cycle ${cycle.cycleId} does not contain every scheduled variant`,
+		);
+		cycles.set(cycle.cycleId, cycle);
+	}
+	const runsByCycle = new Map<string, MeasurementRunIdentity[]>();
+	const runIds = new Set<string>();
+	for (const [index, identity] of run.runs.entries()) {
+		requireReport(isReportRecord(identity) && typeof identity.runId === "string", "invalid run identity");
+		requireReport(!runIds.has(identity.runId), `duplicate run id: ${identity.runId}`);
+		runIds.add(identity.runId);
+		requireReport(identity.order === index, `run order is not contiguous at ${identity.runId}`);
+		requireReport(identity.manifestSha256 === manifestSha256, `run manifest mismatch: ${identity.runId}`);
+		requireReport(
+			identity.topK === run.topK && identity.freshProcess === true,
+			`run is not a fresh controlled process: ${identity.runId}`,
+		);
+		requireReport(queryIds.has(identity.queryId), `run has unknown query: ${identity.runId}`);
+		requireReport(
+			typeof identity.querySha256 === "string" && identity.querySha256.length > 0,
+			"run query hash is missing",
+		);
+		const cycle = cycles.get(identity.cycleId);
+		requireReport(cycle !== undefined, `run has unknown cycle: ${identity.runId}`);
+		requireReport(
+			identity.queryId === cycle.queryId &&
+				identity.phase === cycle.phase &&
+				identity.repetition === cycle.repetition &&
+				cycle.order.includes(identity.variant),
+			`run/cycle identity mismatch: ${identity.runId}`,
+		);
+		const cycleRuns = runsByCycle.get(identity.cycleId) ?? [];
+		cycleRuns.push(identity);
+		runsByCycle.set(identity.cycleId, cycleRuns);
+	}
+	for (const cycle of run.cycles) {
+		const cycleRuns = runsByCycle.get(cycle.cycleId) ?? [];
+		requireReport(
+			cycleRuns.length === cycle.order.length &&
+				cycleRuns.every((identity, index) => identity.variant === cycle.order[index]),
+			`cycle run order mismatch: ${cycle.cycleId}`,
+		);
+	}
+	assertAlternatingVariantSchedule(run.runs);
+	const measured = run.runs.filter((identity) => identity.phase === "measured");
+	const warmups = run.runs.filter((identity) => identity.phase === "warmup");
+	requireReport(run.measuredRunCount === measured.length, "measured run count mismatch");
+	requireReport(run.warmupRunCount === warmups.length, "warm-up run count mismatch");
+	requireReport(
+		run.order.length === measured.length && run.order.every((variant, index) => variant === measured[index]?.variant),
+		"run order identity mismatch",
+	);
+}
+
+function validateRawManifest(manifest: CachedQueryManifest): void {
+	requireReport(
+		isReportRecord(manifest) && manifest.version === CACHED_QUERY_MANIFEST_VERSION,
+		"unsupported query manifest",
+	);
+	requireReport(manifest.selection === "first-row-per-effective-model", "query manifest selection changed");
+	requireReport(Array.isArray(manifest.queries) && manifest.queries.length > 0, "query manifest is empty");
+	const body = { version: manifest.version, selection: manifest.selection, queries: manifest.queries };
+	requireReport(manifest.sha256 === sha256Json(body), "query manifest hash mismatch");
+	const ids = new Set<string>();
+	const models = new Set<string>();
+	for (const query of manifest.queries) {
+		requireReport(
+			isReportRecord(query) && typeof query.id === "string" && query.id.length > 0,
+			"query identity is missing",
+		);
+		requireReport(!ids.has(query.id) && !models.has(query.effectiveModel), `duplicate query identity: ${query.id}`);
+		ids.add(query.id);
+		models.add(query.effectiveModel);
+		requireReport(
+			typeof query.effectiveModel === "string" && typeof query.filePath === "string",
+			"query source identity is incomplete",
+		);
+		requireReport(
+			typeof query.artifact === "string" && Number.isInteger(query.rowId),
+			"query artifact identity is incomplete",
+		);
+		requireReport(
+			Array.isArray(query.vector) && query.vector.length > 0 && query.vector.every((value) => isFiniteNumber(value)),
+			"query vector is invalid",
+		);
+	}
+}
+
+function validateSanitizedManifest(manifest: SanitizedCachedQueryManifest): void {
+	requireReport(
+		isReportRecord(manifest) && manifest.version === CACHED_QUERY_MANIFEST_VERSION,
+		"unsupported sanitized query manifest",
+	);
+	requireReport(
+		typeof manifest.sha256 === "string" && manifest.sha256.length > 0,
+		"sanitized manifest hash is missing",
+	);
+	requireReport(Array.isArray(manifest.queries) && manifest.queries.length > 0, "sanitized query manifest is empty");
+	const ids = new Set<string>();
+	for (const query of manifest.queries) {
+		requireReport(
+			isReportRecord(query) && typeof query.id === "string" && !ids.has(query.id),
+			"sanitized query identity is invalid",
+		);
+		ids.add(query.id);
+		requireReport(
+			typeof query.model === "string" && Number.isInteger(query.dimension) && query.dimension > 0,
+			"sanitized query metadata is incomplete",
+		);
+		requireReport(
+			typeof query.vectorSha256 === "string" && query.vectorSha256.length > 0,
+			"sanitized query vector hash is missing",
+		);
+	}
+}
+
+function validateRawSafety(safety: VerifiedBackupEvidence): void {
+	requireReport(isReportRecord(safety), "safety evidence is missing");
+	requireReport(safety.integrityCheck === "ok", "backup integrity check is not ok");
+	requireReport(Number.isInteger(safety.rowCount) && safety.rowCount >= 0, "safety row count is invalid");
+	requireReport(Number.isInteger(safety.roundCount) && safety.roundCount >= 0, "safety round count is invalid");
+	requireReport(isReportRecord(safety.sourceHashes), "source hashes are missing");
+	const before = safety.sourceHashes.beforeOpen;
+	const after = safety.sourceHashes.afterClose;
+	requireReport(isReportRecord(before) && isReportRecord(after), "source hash snapshots are missing");
+	requireReport(JSON.stringify(before) === JSON.stringify(after), "source hashes changed");
+	requireReport(Object.keys(before).length > 0, "source hash snapshot is empty");
+	requireReport(
+		typeof safety.source === "string" && typeof safety.outputDirectory === "string",
+		"safety paths are missing",
+	);
+	requireReport(Array.isArray(safety.writeTargets) && safety.writeTargets.length > 0, "write targets are missing");
+	for (const target of safety.writeTargets) {
+		requireReport(
+			typeof target === "string" &&
+				isPathWithin(safety.outputDirectory, target) &&
+				target !== safety.source &&
+				!isPathWithin(path.dirname(safety.source), target),
+			`unsafe write target: ${target}`,
+		);
+	}
+}
+
+function validateSamples(report: RawBenchmarkReport): void {
+	requireReport(Array.isArray(report.samples), "raw measurement samples are missing");
+	const identities = new Map(report.run.runs.map((identity) => [identity.runId, identity]));
+	let measured = 0;
+	let warmups = 0;
+	for (const sample of report.samples) {
+		requireReport(
+			isReportRecord(sample) && typeof sample.run?.runId === "string",
+			"measurement sample identity is missing",
+		);
+		const identity = identities.get(sample.run.runId);
+		requireReport(
+			identity !== undefined && identity.variant === sample.run.variant,
+			`sample/run mismatch: ${sample.run.runId}`,
+		);
+		requireReport(
+			isMetric(sample.wallMs) && isMetric(sample.cpuUserMs) && isMetric(sample.cpuSystemMs),
+			"sample wall/CPU metrics are invalid",
+		);
+		requireReport(isMetric(sample.peakRssBytes) && isMetric(sample.cpuMs), "sample RSS/CPU total is invalid");
+		requireReport(sample.cpuMs === sample.cpuUserMs + sample.cpuSystemMs, "sample CPU total is not user plus system");
+		if (sample.run.phase === "measured") {
+			measured += 1;
+			requireReport(typeof sample.correctness === "boolean", `sample correctness is missing: ${sample.run.runId}`);
+			requireReport(isUnitMetric(sample.recallAtK), `sample recall is missing: ${sample.run.runId}`);
+			requireReport(
+				isUnitMetric(sample.rankingDivergence),
+				`sample ranking divergence is missing: ${sample.run.runId}`,
+			);
+			if (sample.run.variant === "diskann" && (sample.blockers?.length ?? 0) === 0) {
+				requireReport(
+					Array.isArray(sample.evidence) && sample.evidence.length > 0,
+					`ANN proof is missing: ${sample.run.runId}`,
+				);
+				for (const evidence of sample.evidence) validateDiskAnnProof(evidence.proof);
+			}
+		} else {
+			warmups += 1;
+		}
+	}
+	requireReport(measured === report.run.measuredRunCount, "raw measured sample count mismatch");
+	requireReport(warmups === report.run.warmupRunCount, "raw warm-up sample count mismatch");
+}
+
+function validateVariants(report: RawBenchmarkReport | SanitizedBenchmarkReport, raw: boolean): void {
+	requireReport(
+		Array.isArray(report.variants) && report.variants.length === BENCHMARK_VARIANTS.length,
+		"variant report is incomplete",
+	);
+	for (const name of BENCHMARK_VARIANTS) {
+		const variant = report.variants.find((item) => item.variant === name);
+		requireReport(variant !== undefined, `missing variant: ${name}`);
+		requireReport(variant.queryCount === report.run.queryCount, `variant query count mismatch: ${name}`);
+		const expected = report.run.runs.filter(
+			(identity) => identity.variant === name && identity.phase === "measured",
+		).length;
+		requireReport(variant.measuredRunCount === expected, `variant measured run count mismatch: ${name}`);
+		requireReport(Array.isArray(variant.blockers), `variant blocker summary is missing: ${name}`);
+		requireReport(
+			variant.blockers.every((blocker) =>
+				blocker.phase === "create" || blocker.phase === "query" || blocker.phase === "proof"
+					? Number.isInteger(blocker.count) && blocker.count > 0
+					: false,
+			),
+			`variant blocker summary is invalid: ${name}`,
+		);
+		requireReport(Array.isArray(variant.correctness.failedRunIds), `correctness failures are missing: ${name}`);
+		const blocked = report.run.blockedVariants.includes(name) || variant.blockers.length > 0;
+		if (expected === 0) {
+			requireReport(blocked, `variant has no measurements or blockers: ${name}`);
+			requireReport(
+				variant.wallMs.p50 === null &&
+					variant.wallMs.p95 === null &&
+					variant.wallMs.p99 === null &&
+					variant.cpuMsPerQuery === null &&
+					variant.cpuMsPerRun === null &&
+					variant.peakRssBytes === null &&
+					variant.recallAtK === null &&
+					variant.rankingDivergence === null &&
+					!variant.correctness.completed,
+				`blocked variant has incomplete metrics presented as complete: ${name}`,
+			);
+			continue;
+		}
+		requireReport(!blocked, `measured variant is marked blocked: ${name}`);
+		requireReport(
+			isMetric(variant.wallMs.p50) &&
+				isMetric(variant.wallMs.p95) &&
+				isMetric(variant.wallMs.p99) &&
+				isMetric(variant.cpuMsPerQuery) &&
+				isMetric(variant.cpuMsPerRun) &&
+				isMetric(variant.peakRssBytes) &&
+				isMetric(variant.buildTimeMs) &&
+				isMetric(variant.dbBytes) &&
+				isMetric(variant.rowCount),
+			`required variant metrics are missing: ${name}`,
+		);
+		requireReport(
+			variant.correctness.completed && variant.correctness.failedRunIds.length === 0,
+			`variant correctness is incomplete: ${name}`,
+		);
+		requireReport(
+			isUnitMetric(variant.recallAtK) && isUnitMetric(variant.rankingDivergence),
+			`variant recall/divergence is missing: ${name}`,
+		);
+		if (name !== "diskann")
+			requireReport(variant.correctness.equivalent, `exact/baseline correctness diverged: ${name}`);
+		if (name === "diskann") {
+			requireReport(variant.annProofValid === true, "ANN proof is missing or invalid");
+			if (raw) {
+				const rawVariant = variant as VariantAggregate;
+				requireReport(
+					Array.isArray(rawVariant.queryEvidence) && rawVariant.queryEvidence.length > 0,
+					"raw ANN proof evidence is missing",
+				);
+				for (const evidence of rawVariant.queryEvidence) validateDiskAnnProof(evidence.proof);
+			}
+		}
+	}
+}
+
+function validateRecommendation(variants: readonly VariantAggregate[], recommendation: BenchmarkRecommendation): void {
+	requireReport(isReportRecord(recommendation), "recommendation is missing");
+	requireReport(
+		["keep-current", "adopt-BLOB-KNN", "pursue-ANN", "follow-up-spike"].includes(recommendation.choice),
+		"recommendation choice is unsupported",
+	);
+	requireReport(
+		typeof recommendation.rationale === "string" && recommendation.rationale.trim().length > 0,
+		"recommendation rationale is missing",
+	);
+	requireReport(
+		Array.isArray(recommendation.limitations) &&
+			recommendation.limitations.every((item) => typeof item === "string" && item.length > 0),
+		"recommendation limitations are missing",
+	);
+	const evidence = recommendation.evidence;
+	requireReport(isReportRecord(evidence), "recommendation evidence is missing");
+	for (const value of Object.values(evidence))
+		requireReport(value === null || isMetric(value), "recommendation evidence metric is invalid");
+	const json = variants.find((variant) => variant.variant === "json");
+	const exact = variants.find((variant) => variant.variant === "exact-blob");
+	const ann = variants.find((variant) => variant.variant === "diskann");
+	requireReport(
+		json !== undefined && exact !== undefined && ann !== undefined,
+		"recommendation variants are incomplete",
+	);
+	requireReport(
+		evidence.jsonWallP50Ms === json.wallMs.p50 &&
+			evidence.exactBlobWallP50Ms === exact.wallMs.p50 &&
+			evidence.diskAnnWallP50Ms === ann.wallMs.p50 &&
+			evidence.diskAnnRecallAtK === ann.recallAtK,
+		"recommendation evidence does not match variant measurements",
+	);
+	if (recommendation.choice === "pursue-ANN") {
+		requireReport(
+			ann.recallAtK !== null &&
+				ann.recallAtK >= 0.9 &&
+				ann.wallMs.p50 !== null &&
+				exact.wallMs.p50 !== null &&
+				ann.wallMs.p50 < exact.wallMs.p50,
+			"pursue-ANN recommendation is not supported by measured recall/latency",
+		);
+	}
+	if (recommendation.choice === "adopt-BLOB-KNN") {
+		requireReport(
+			exact.correctness.equivalent &&
+				exact.wallMs.p50 !== null &&
+				json.wallMs.p50 !== null &&
+				exact.wallMs.p50 <= json.wallMs.p50,
+			"adopt-BLOB-KNN recommendation is not supported by measured parity/latency",
+		);
+	}
+	if (recommendation.choice === "follow-up-spike")
+		requireReport(recommendation.limitations.length > 0, "follow-up recommendation lacks a limitation");
+}
+
+const PRIVATE_REPORT_KEYS = new Set([
+	"source",
+	"output",
+	"sourcePath",
+	"outputPath",
+	"filePath",
+	"roundFile",
+	"roundIds",
+	"vector",
+	"vectors",
+	"samples",
+	"queryEvidence",
+	"blockerEvidence",
+	"sourceHashes",
+	"writeTargets",
+	"backup",
+]);
+
+function assertSanitizedValue(value: unknown): void {
+	if (Array.isArray(value)) {
+		for (const item of value) assertSanitizedValue(item);
+		return;
+	}
+	if (!isReportRecord(value)) {
+		if (typeof value === "string") {
+			requireReport(
+				!path.isAbsolute(value) && !value.includes("rounds/") && !/^[A-Za-z]:[\\/]/.test(value),
+				"sanitized report contains a private path or round identity",
+			);
+		}
+		return;
+	}
+	for (const [key, item] of Object.entries(value)) {
+		requireReport(!PRIVATE_REPORT_KEYS.has(key), `sanitized report contains private field: ${key}`);
+		assertSanitizedValue(item);
+	}
+}
+
+function validateRawReport(report: RawBenchmarkReport): void {
+	validateRawManifest(report.manifest);
+	validateRunMetadata(report.run, report.manifest.sha256, new Set(report.manifest.queries.map((query) => query.id)));
+	validateRawSafety(report.safety);
+	validateSamples(report);
+	validateVariants(report, true);
+	validateRecommendation(report.variants, report.recommendation);
+}
+
+function validateSanitizedReport(report: SanitizedBenchmarkReport): void {
+	validateSanitizedManifest(report.manifest);
+	validateRunMetadata(report.run, report.manifest.sha256, new Set(report.manifest.queries.map((query) => query.id)));
+	requireReport(isReportRecord(report.safety), "sanitized safety evidence is missing");
+	requireReport(
+		report.safety.integrityCheck === "ok" && report.safety.sourceHashMatch === true,
+		"sanitized safety evidence is unsafe",
+	);
+	requireReport(report.safety.writeTargetsWithinDerivatives === true, "sanitized write-target evidence is unsafe");
+	requireReport(
+		Number.isInteger(report.safety.rowCount) &&
+			report.safety.rowCount >= 0 &&
+			Number.isInteger(report.safety.roundCount) &&
+			report.safety.roundCount >= 0 &&
+			Number.isInteger(report.safety.sourceFilesHashed) &&
+			report.safety.sourceFilesHashed > 0,
+		"sanitized safety counts are invalid",
+	);
+	validateVariants(report, false);
+	validateRecommendation(report.variants, report.recommendation);
+	assertSanitizedValue(report);
+}
+
+export function validateBenchmarkReport(report: unknown): void {
+	try {
+		requireReport(isReportRecord(report), "report must be an object");
+		requireReport(report.schemaVersion === 1, "unsupported report schema");
+		if (report.kind === "raw") validateRawReport(report as unknown as RawBenchmarkReport);
+		else if (report.kind === "sanitized") validateSanitizedReport(report as unknown as SanitizedBenchmarkReport);
+		else reportFailure("report kind must be raw or sanitized");
+	} catch (error) {
+		if (error instanceof Error && error.message.startsWith("Report validation failed:")) throw error;
+		throw new Error(`Report validation failed: ${errorMessage(error)}`);
+	}
+}
+
+export function checkBenchmarkReportFile(filePath: string): BenchmarkReport {
+	const report = JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
+	validateBenchmarkReport(report);
+	return report as BenchmarkReport;
+}
+
+function childPeakRssBytes(): number {
+	const maxRss = process.resourceUsage().maxRSS;
+	return process.platform === "linux" ? maxRss * 1024 : maxRss;
+}
+
+/** Execute one local query in the child; no embedding or network surface is involved. */
+export function executeChildQuery(request: ChildRunRequest): ChildRunResult {
+	const queries = new Map([[request.query.effectiveModel, request.query.vector]]);
+	const opts: QuerySqliteRoundsOptions = { ...request.artifactOptions, limit: request.topK };
+	const cpuStart = process.cpuUsage();
+	let rounds: ScoredIndexRound[] = [];
+	let evidence: DiskAnnQueryEvidence[] = [];
+	let blockers: DiskAnnBlocker[] = [];
+	if (request.variant === "json") {
+		rounds = queryIndexSqliteRounds(request.roundsDir, queries, opts);
+	} else if (request.variant === "exact-blob") {
+		rounds = queryExactBlobRounds(request.roundsDir, queries, opts);
+	} else {
+		const ann = queryDiskAnnRounds(request.roundsDir, queries, opts);
+		rounds = ann.rounds;
+		evidence = ann.evidence;
+		blockers = ann.blockers;
+	}
+	const cpu = process.cpuUsage(cpuStart);
+	return {
+		wallMs: 0,
+		cpuUserMs: cpu.user / 1000,
+		cpuSystemMs: cpu.system / 1000,
+		peakRssBytes: childPeakRssBytes(),
+		processId: process.pid,
+		rounds,
+		evidence,
+		blockers,
+	};
+}
+
+/** Spawn a fresh Node process and measure its wall time in the parent. */
+export function runFreshChildProcess(request: ChildRunRequest): ChildRunResult {
+	const scriptPath = path.resolve(process.argv[1] ?? "scripts/sqlite-vector-benchmark.ts");
+	const started = performance.now();
+	const child = spawnSync(process.execPath, ["--experimental-transform-types", scriptPath, "--child-run"], {
+		input: JSON.stringify({ request }),
+		encoding: "utf8",
+		maxBuffer: 16 * 1024 * 1024,
+	});
+	const wallMs = performance.now() - started;
+	if (child.error !== undefined) throw child.error;
+	if (child.status !== 0) {
+		throw new Error(`Benchmark child failed (${child.status ?? child.signal ?? "unknown"}): ${child.stderr}`);
+	}
+	const result = JSON.parse(child.stdout) as ChildRunResult;
+	return { ...result, wallMs, processId: child.pid ?? result.processId };
+}
+
+function readChildRequest(): ChildRunRequest {
+	const payload = JSON.parse(fs.readFileSync(0, "utf8")) as { request?: ChildRunRequest };
+	if (payload.request === undefined) throw new Error("Child request payload is missing");
+	return payload.request;
+}
+
+export interface ControlledBenchmarkDriverOptions {
+	source: string;
+	output: string;
+	topK?: number;
+	warmups?: number;
+	repetitions?: number;
+	hostname?: string;
+	configuredHostId?: string;
+	fallbackModel?: string;
+	diskAnnSettings?: Partial<DiskAnnSettings>;
+	fallbackToInt8?: boolean;
+	reportDirectory?: string;
+	/** Test seam: synthetic metrics with local fixture queries, never a real-corpus run. */
+	runChild?: BenchmarkChildRunner;
+}
+
+export interface ControlledBenchmarkDriverResult {
+	report: RawBenchmarkReport;
+	paths: BenchmarkReportPaths;
+}
+
+function sumBuildEvidence(
+	build: readonly ExactBlobBuildEvidence[] | readonly DiskAnnBuildEvidence[],
+): VariantBuildMeasurement {
+	return {
+		buildTimeMs: build.reduce((sum, item) => sum + item.buildTimeMs, 0),
+		dbBytes: build.reduce((sum, item) => sum + item.dbBytes, 0),
+		rowCount: build.reduce((sum, item) => sum + item.rowCount, 0),
+	};
+}
+
+/** Build all variants from one verified backup, then execute the controlled schedule. */
+export async function runControlledBenchmarkDriver(
+	options: ControlledBenchmarkDriverOptions,
+): Promise<ControlledBenchmarkDriverResult> {
+	const source = path.resolve(options.source);
+	const output = path.resolve(options.output);
+	if (fs.existsSync(output)) throw new Error(`Destination already exists; refusing to reuse it: ${output}`);
+	const topK = options.topK ?? 20;
+	if (!Number.isInteger(topK) || topK <= 0) throw new Error("topK must be a positive integer");
+	const backup = await createVerifiedBackup(source, path.join(output, "backup"));
+	const sourceName = path.basename(source);
+	const sourceHost = /^index\.(.+)\.sqlite$/.exec(sourceName)?.[1];
+	const hostId = options.configuredHostId ?? sourceHost ?? options.hostname ?? "benchmark";
+	const artifactName = sourceName.startsWith("index.") ? sourceName : `index.${hostId}.sqlite`;
+	const artifactOptions: BenchmarkArtifactOptions = {
+		configuredHostId: hostId,
+		hostname: options.hostname ?? hostId,
+		fallbackModel: options.fallbackModel,
+	};
+	const artifactOpts: ArtifactOptions = artifactOptions;
+	const jsonDir = path.join(output, "json");
+	fs.mkdirSync(jsonDir, { recursive: true });
+	const jsonArtifact = path.join(jsonDir, artifactName);
+	const copyStarted = performance.now();
+	fs.copyFileSync(backup.backup, jsonArtifact);
+	const jsonBuild: VariantBuildMeasurement = {
+		buildTimeMs: performance.now() - copyStarted,
+		dbBytes: fs.statSync(jsonArtifact).size,
+		rowCount: backup.rowCount,
+	};
+	const manifest = createFixedCachedQueryManifest(jsonDir, artifactOpts);
+	if (manifest.queries.length === 0) throw new Error("Verified backup contains no cached query identities");
+	const corpus = {
+		...inspectDerivativeCorpus(jsonDir, artifactOpts),
+		sha256: sha256Json(backup.sourceHashes.beforeOpen),
+	};
+	const exactDir = path.join(output, "exact-blob");
+	const exactBuild = buildExactBlobVariants(jsonDir, exactDir, artifactOpts);
+	const annDir = path.join(output, "diskann");
+	const annBuild = buildDiskAnnVariants(jsonDir, annDir, {
+		...artifactOpts,
+		settings: options.diskAnnSettings,
+		fallbackToInt8: options.fallbackToInt8,
+	});
+	const builds: Partial<Record<BenchmarkVariant, VariantBuildMeasurement>> = {
+		json: jsonBuild,
+		"exact-blob": sumBuildEvidence(exactBuild),
+	};
+	if (annBuild.build.length > 0) builds.diskann = sumBuildEvidence(annBuild.build);
+	const variantsToRun: BenchmarkVariant[] =
+		annBuild.blockers.length === 0 ? [...BENCHMARK_VARIANTS] : ["json", "exact-blob"];
+	const baselineByQuery = new Map<string, ScoredIndexRound[]>();
+	for (const query of manifest.queries) {
+		baselineByQuery.set(
+			query.id,
+			queryIndexSqliteRounds(jsonDir, new Map([[query.effectiveModel, query.vector]]), {
+				...artifactOpts,
+				limit: topK,
+			}),
+		);
+	}
+	const baseRunner = options.runChild ?? runFreshChildProcess;
+	const runner: BenchmarkChildRunner = async (request) => {
+		const result = await baseRunner(request);
+		const baseline = baselineByQuery.get(request.query.id) ?? [];
+		let correctness = result.correctness;
+		let recallAtK = result.recallAtK;
+		let rankingDivergence = result.rankingDivergence;
+		if (request.variant === "json") {
+			correctness ??= (result.blockers?.length ?? 0) === 0;
+			recallAtK ??= 1;
+			rankingDivergence ??= 0;
+		} else if (result.rounds !== undefined) {
+			const comparison = compareDiskAnnResults(baseline, result.rounds, topK);
+			recallAtK ??= comparison.recallAtK;
+			rankingDivergence ??= comparison.rankingDivergence;
+			if (request.variant === "exact-blob") {
+				correctness ??= compareRoundResults(baseline, result.rounds).equivalent;
+			} else {
+				correctness ??= (result.blockers?.length ?? 0) === 0;
+			}
+		}
+		return { ...result, correctness, recallAtK, rankingDivergence };
+	};
+	const measurement = await executeControlledMeasurement(manifest, {
+		topK,
+		warmups: options.warmups,
+		repetitions: options.repetitions,
+		variants: variantsToRun,
+		variantRoundsDirs: { json: jsonDir, "exact-blob": exactDir, diskann: annDir },
+		artifactOptions,
+		runChild: runner,
+	});
+	const report = createBenchmarkReport({
+		corpus,
+		safety: backup,
+		manifest,
+		measurement,
+		builds,
+		blockers: { diskann: annBuild.blockers },
+	});
+	const reportDirectory = path.resolve(options.reportDirectory ?? output);
+	if (isPathWithin(path.dirname(source), reportDirectory) || isPathWithin(reportDirectory, source)) {
+		throw new Error(`Unsafe report/source overlap: ${source} and ${reportDirectory}`);
+	}
+	const paths = writeBenchmarkReports(report, reportDirectory);
+	return { report, paths };
+}
+
+const BENCHMARK_USAGE =
+	"Usage: sqlite-vector-benchmark.ts --source <artifact> --output <fresh-directory> [--benchmark] | --check-report <report.json>";
+
+interface ParsedBenchmarkArgs {
+	source?: string;
+	output?: string;
+	checkReport?: string;
+	benchmark: boolean;
+	topK?: number;
+	warmups?: number;
+	repetitions?: number;
+	hostname?: string;
+	configuredHostId?: string;
+	fallbackModel?: string;
+}
+
+function parseArgs(args: readonly string[]): ParsedBenchmarkArgs {
+	const parsed: ParsedBenchmarkArgs = { benchmark: false };
 	for (let index = 0; index < args.length; index += 1) {
 		const arg = args[index];
-		if (arg !== "--source" && arg !== "--output" && arg !== "--out") {
+		if (arg === "--benchmark") {
+			parsed.benchmark = true;
+			continue;
+		}
+		if (
+			arg !== "--source" &&
+			arg !== "--output" &&
+			arg !== "--out" &&
+			arg !== "--check-report" &&
+			arg !== "--top-k" &&
+			arg !== "--warmups" &&
+			arg !== "--repetitions" &&
+			arg !== "--hostname" &&
+			arg !== "--configured-host-id" &&
+			arg !== "--fallback-model"
+		) {
 			throw new Error(`Unknown argument: ${arg}`);
 		}
 		const value = args[index + 1];
-		if (value === undefined || value.startsWith("--")) {
-			throw new Error(`Missing value for ${arg}`);
+		if (value === undefined || value.startsWith("--")) throw new Error(`Missing value for ${arg}`);
+		if (arg === "--source") parsed.source = value;
+		else if (arg === "--output" || arg === "--out") parsed.output = value;
+		else if (arg === "--check-report") parsed.checkReport = value;
+		else if (arg === "--hostname") parsed.hostname = value;
+		else if (arg === "--configured-host-id") parsed.configuredHostId = value;
+		else if (arg === "--fallback-model") parsed.fallbackModel = value;
+		else {
+			const number = Number(value);
+			if (!Number.isInteger(number)) throw new Error(`${arg} must be an integer`);
+			if (arg === "--top-k") parsed.topK = number;
+			else if (arg === "--warmups") parsed.warmups = number;
+			else parsed.repetitions = number;
 		}
-		if (arg === "--source") source = value;
-		else output = value;
 		index += 1;
 	}
-	if (source === undefined || output === undefined) {
-		throw new Error("Usage: sqlite-vector-benchmark.ts --source <artifact> --output <fresh-directory>");
+	if (parsed.checkReport !== undefined) {
+		if (parsed.benchmark || parsed.source !== undefined || parsed.output !== undefined) {
+			throw new Error(`--check-report cannot be combined with benchmark arguments: ${BENCHMARK_USAGE}`);
+		}
+	} else if (parsed.benchmark) {
+		if (parsed.source === undefined || parsed.output === undefined) throw new Error(BENCHMARK_USAGE);
+	} else if ((parsed.source === undefined) !== (parsed.output === undefined)) {
+		throw new Error(BENCHMARK_USAGE);
 	}
-	return { source, output };
+	return parsed;
 }
 
 export interface RunSqliteVectorBenchmarkOptions {
 	args?: string[];
 	stdout?: Pick<typeof console, "log">;
 	stderr?: Pick<typeof console, "error">;
+	runChild?: BenchmarkChildRunner;
 }
 
 export async function runSqliteVectorBenchmark(options: RunSqliteVectorBenchmarkOptions = {}): Promise<number> {
 	const out = options.stdout ?? console;
 	const err = options.stderr ?? console;
 	try {
-		const { source, output } = parseArgs(options.args ?? process.argv.slice(2));
-		const evidence = await createVerifiedBackup(source, output);
+		const args = options.args ?? process.argv.slice(2);
+		if (args[0] === "--child-run") {
+			out.log(JSON.stringify(executeChildQuery(readChildRequest())));
+			return 0;
+		}
+		const parsed = parseArgs(args);
+		if (parsed.checkReport !== undefined) {
+			const report = checkBenchmarkReportFile(parsed.checkReport);
+			out.log(JSON.stringify({ valid: true, kind: report.kind, runId: report.run.runId }));
+			return 0;
+		}
+		if (parsed.benchmark) {
+			if (parsed.source === undefined || parsed.output === undefined) throw new Error(BENCHMARK_USAGE);
+			const result = await runControlledBenchmarkDriver({
+				source: parsed.source,
+				output: parsed.output,
+				topK: parsed.topK,
+				warmups: parsed.warmups,
+				repetitions: parsed.repetitions,
+				hostname: parsed.hostname,
+				configuredHostId: parsed.configuredHostId,
+				fallbackModel: parsed.fallbackModel,
+				runChild: options.runChild,
+			});
+			out.log(
+				JSON.stringify(
+					{
+						raw: result.paths.rawJson,
+						sanitized: result.paths.sanitizedJson,
+						recommendation: result.report.recommendation,
+					},
+					null,
+					2,
+				),
+			);
+			return 0;
+		}
+		if (parsed.source === undefined || parsed.output === undefined) throw new Error(BENCHMARK_USAGE);
+		const evidence = await createVerifiedBackup(parsed.source, parsed.output);
 		out.log(JSON.stringify(evidence, null, 2));
 		return 0;
 	} catch (error) {

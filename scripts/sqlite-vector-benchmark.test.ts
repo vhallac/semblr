@@ -6,18 +6,32 @@ import { load } from "sqlite-vec";
 import { afterEach, describe, expect, it } from "vitest";
 import { queryIndexSqliteRounds } from "../lib/index-sqlite-query.ts";
 import {
+	assertAlternatingVariantSchedule,
 	assertEquivalentRoundResults,
+	type BenchmarkReportFs,
 	captureDiskAnnProof,
 	compareDerivativeVariants,
 	compareDiskAnnResults,
 	compareDiskAnnVariant,
+	createBenchmarkReport,
 	createVerifiedBackup,
+	type DiskAnnQueryEvidence,
+	executeChildQuery,
+	executeControlledMeasurement,
 	FLOAT32_SCORE_TOLERANCE,
+	manifestFromCachedQuerySelection,
+	percentile,
 	queryExactBlobRounds,
+	type RawBenchmarkReport,
+	runControlledBenchmarkDriver,
 	runSqliteVectorBenchmark,
 	SQLITE_BACKUP_FILENAME,
+	sanitizeBenchmarkReport,
 	selectCachedQueries,
+	type VerifiedBackupEvidence,
+	validateBenchmarkReport,
 	validateDiskAnnProof,
+	writeBenchmarkReports,
 } from "./sqlite-vector-benchmark.ts";
 
 const dirs: string[] = [];
@@ -486,5 +500,293 @@ describe("sqlite vector benchmark backup foundation", () => {
 		});
 		expect(exitCode).toBe(1);
 		expect(stderr.join("\n")).toContain("Usage: sqlite-vector-benchmark.ts --source");
+	});
+});
+
+async function makeControlledReportFixture() {
+	const root = tmpDir();
+	const sourceDir = path.join(root, "source");
+	const output = path.join(root, "derivative");
+	fs.mkdirSync(sourceDir, { recursive: true });
+	fs.mkdirSync(output, { recursive: true });
+	const sourcePath = path.join(sourceDir, "index.host-fixture.sqlite");
+	fs.writeFileSync(sourcePath, "fixture");
+	const sourceHashes = {
+		[sourcePath]: "source-hash",
+		[`${sourcePath}-wal`]: null,
+		[`${sourcePath}-shm`]: null,
+		[`${sourcePath}-journal`]: null,
+	};
+	const backup = path.join(output, "backup.sqlite");
+	const safety: VerifiedBackupEvidence = {
+		source: sourcePath,
+		outputDirectory: output,
+		backup,
+		writeTargets: [output, backup],
+		sourceHashes: { beforeOpen: sourceHashes, afterClose: { ...sourceHashes } },
+		integrityCheck: "ok",
+		rowCount: 3,
+		roundCount: 2,
+	};
+	const identity = {
+		effectiveModel: "model-a",
+		storedModel: "model-a",
+		filePath: "rounds/a.json:prompt",
+		label: "prompt",
+		artifact: "index.host-fixture.sqlite",
+		rowId: 1,
+		vector: [1, 0, 0, 0, 0, 0, 0, 0],
+	};
+	const manifest = manifestFromCachedQuerySelection({
+		queries: new Map([["model-a", identity.vector]]),
+		identities: [identity],
+	});
+	const annEvidence: DiskAnnQueryEvidence = {
+		artifact: identity.artifact,
+		partition: "partition-a",
+		model: "model-a",
+		dimension: 8,
+		requestedSettings: { quantizer: "binary", nNeighbors: 8, searchListSize: 16 },
+		settings: { quantizer: "binary", nNeighbors: 8, searchListSize: 16 },
+		proof: {
+			table: "ann_0",
+			schemaSql:
+				"CREATE VIRTUAL TABLE ann_0 USING vec0(id integer primary key, emb float[8], INDEXED BY diskann (ann_0))",
+			queryPlan: [{ detail: "SCAN ann_0 VIRTUAL TABLE INDEX 2:" }],
+			shadow: [{ table: "ann_0_diskann_nodes00", rowCount: 1 }],
+			state: [{ key: "diskann_medoid_00", value: 0 }],
+		},
+		returnedRowIds: [1],
+		mappedSourceRowIds: [1],
+	};
+	const measurement = await executeControlledMeasurement(manifest, {
+		topK: 2,
+		warmups: 1,
+		repetitions: 2,
+		variantRoundsDirs: { json: output, "exact-blob": output, diskann: output },
+		runChild: (request) => ({
+			wallMs:
+				request.variant === "json"
+					? 10 + request.run.repetition
+					: request.variant === "exact-blob"
+						? 20 + request.run.repetition
+						: 30 + request.run.repetition,
+			cpuUserMs: 2,
+			cpuSystemMs: 1,
+			peakRssBytes: 1000 + request.run.repetition,
+			processId: 1000 + request.run.order,
+			rounds: [],
+			evidence: request.variant === "diskann" ? [annEvidence] : [],
+			correctness: true,
+			recallAtK: request.variant === "diskann" ? 0.5 : 1,
+			rankingDivergence: request.variant === "diskann" ? 0.25 : 0,
+		}),
+	});
+	const report = createBenchmarkReport({
+		corpus: {
+			sha256: "corpus-fixture-hash",
+			rowCount: 3,
+			distinctRounds: 2,
+			models: ["model-a"],
+			dimensions: [8],
+			artifacts: [identity.artifact],
+		},
+		safety,
+		manifest,
+		measurement,
+		builds: {
+			json: { buildTimeMs: 5, dbBytes: 100, rowCount: 3 },
+			"exact-blob": { buildTimeMs: 6, dbBytes: 200, rowCount: 3 },
+			diskann: { buildTimeMs: 7, dbBytes: 300, rowCount: 3 },
+		},
+	});
+	validateBenchmarkReport(report);
+	return { report, root, output, sourcePath, measurement };
+}
+
+function cloneControlledReport(report: RawBenchmarkReport): RawBenchmarkReport {
+	return JSON.parse(JSON.stringify(report)) as RawBenchmarkReport;
+}
+
+describe("controlled sqlite vector measurement and reports", () => {
+	// claim: issue-178-SC-5/1/measurements-use-one-controlled-method
+	// claim text: Measurements use one controlled method
+	// scenario: Given one verified backup and a fixed representative cached query set, when variants are measured with warm-up and repeated fresh processes in alternating order, then every variant uses the same top-k and excludes embedding API and network time, and wall-time p50, p95, and p99, user plus system CPU ms per query, and peak RSS are reported, and index-build time and resulting DB size are reported.
+	it("uses fresh alternating identities and aggregates wall, CPU, and RSS metrics (SC-5)", async () => {
+		const fixture = await makeControlledReportFixture();
+		const measured = fixture.measurement.samples.filter((sample) => sample.run.phase === "measured");
+		expect(measured).toHaveLength(6);
+		expect(fixture.measurement.samples).toHaveLength(9);
+		expect(new Set(fixture.measurement.samples.map((sample) => sample.run.runId)).size).toBe(9);
+		expect(fixture.measurement.samples.every((sample) => sample.run.freshProcess)).toBe(true);
+		expect(fixture.measurement.samples.every((sample) => sample.run.topK === 2)).toBe(true);
+		expect(() => assertAlternatingVariantSchedule(fixture.measurement.plan.runs)).not.toThrow();
+		const json = fixture.report.variants.find((variant) => variant.variant === "json");
+		if (json === undefined) throw new Error("Missing JSON aggregate");
+		expect(json.wallMs).toEqual({ p50: 10, p95: 11, p99: 11 });
+		expect(json.cpuMsPerQuery).toBe(6);
+		expect(json.cpuMsPerRun).toBe(3);
+		expect(json.peakRssBytes).toBe(1001);
+		expect(json.buildTimeMs).toBe(5);
+		expect(json.dbBytes).toBe(100);
+		expect(percentile([40, 10, 30, 20], 0.5)).toBe(20);
+		expect(percentile([40, 10, 30, 20], 0.95)).toBe(40);
+	});
+
+	// claim: issue-178-DATA-1/1/the-report-contains-all-decision-inputs
+	// claim text: The report contains all decision inputs
+	// scenario: Given completed or blocked variant runs, when the report is validated, then it records actual rows, distinct rounds, models, dimensions, query identities, run counts, and variant order, and it records correctness or recall, safety evidence, build cost, DB size, latency, CPU, and memory for every applicable variant.
+	it("publishes complete raw and sanitized reports atomically and validates them (DATA-1)", async () => {
+		const fixture = await makeControlledReportFixture();
+		const events: string[] = [];
+		const fsImpl: BenchmarkReportFs = {
+			mkdirSync: fs.mkdirSync,
+			writeFileSync: (target, data) => {
+				events.push(`write:${target}`);
+				fs.writeFileSync(target, data);
+			},
+			renameSync: (from, to) => {
+				events.push(`rename:${from}->${to}`);
+				fs.renameSync(from, to);
+			},
+		};
+		const paths = writeBenchmarkReports(fixture.report, fixture.output, fsImpl);
+		expect(events.filter((event) => event.startsWith("write:"))).toHaveLength(4);
+		expect(events.filter((event) => event.startsWith("rename:"))).toHaveLength(4);
+		expect(events.filter((event) => event.startsWith("write:")).every((event) => event.includes(".tmp."))).toBe(true);
+		expect(fs.readdirSync(fixture.output).filter((name) => name.includes(".tmp."))).toEqual([]);
+		const before = fs.readFileSync(paths.rawJson, "utf8");
+		const failingFs: BenchmarkReportFs = {
+			mkdirSync: fs.mkdirSync,
+			writeFileSync: () => {
+				throw new Error("injected write failure");
+			},
+			renameSync: fs.renameSync,
+		};
+		expect(() => writeBenchmarkReports(fixture.report, fixture.output, failingFs)).toThrow("injected write failure");
+		expect(fs.readFileSync(paths.rawJson, "utf8")).toBe(before);
+		const raw = JSON.parse(fs.readFileSync(paths.rawJson, "utf8")) as unknown;
+		const sanitized = JSON.parse(fs.readFileSync(paths.sanitizedJson, "utf8")) as unknown;
+		expect(() => validateBenchmarkReport(raw)).not.toThrow();
+		expect(() => validateBenchmarkReport(sanitized)).not.toThrow();
+		const serialized = JSON.stringify(sanitized);
+		expect(serialized).not.toContain(fixture.sourcePath);
+		expect(serialized).not.toContain("rounds/a.json");
+		expect(serialized).not.toContain("queryEvidence");
+		expect(serialized).not.toContain('"vector":');
+		const stdout: string[] = [];
+		const exitCode = await runSqliteVectorBenchmark({
+			args: ["--check-report", paths.rawJson],
+			stdout: { log: (line: string) => stdout.push(line) },
+			stderr: { error: () => undefined },
+		});
+		expect(exitCode).toBe(0);
+		expect(JSON.parse(stdout.join("\n"))).toMatchObject({ valid: true, kind: "raw" });
+	});
+
+	// claim: issue-178-SC-6/1/the-recommendation-follows-the-measured-trade-offs
+	// claim text: The recommendation follows the measured trade-offs
+	// scenario: Given a validated results report, when the maintainer reviews the aggregate comparison, then the report states keep-current, adopt-BLOB-KNN, pursue-ANN, or follow-up-spike, and the recommendation cites the measured trade-offs and any unverified limitation.
+	it("requires evidence-backed recommendations and rejects incomplete or unsafe reports (SC-6 and falsifiers)", async () => {
+		const fixture = await makeControlledReportFixture();
+		const unsupported = cloneControlledReport(fixture.report);
+		unsupported.recommendation.choice = "pursue-ANN";
+		expect(() => validateBenchmarkReport(unsupported)).toThrow(/pursue-ANN recommendation is not supported/);
+		expect(() =>
+			assertAlternatingVariantSchedule([{ variant: "json" }, { variant: "json" }, { variant: "exact-blob" }]),
+		).toThrow(/consecutive json/);
+
+		const missingHashes = cloneControlledReport(fixture.report);
+		delete (missingHashes.safety as unknown as Record<string, unknown>).sourceHashes;
+		const missingAnn = cloneControlledReport(fixture.report);
+		const ann = missingAnn.variants.find((variant) => variant.variant === "diskann");
+		if (ann === undefined) throw new Error("Missing ANN variant");
+		delete (ann as unknown as Record<string, unknown>).queryEvidence;
+		const missingRecall = cloneControlledReport(fixture.report);
+		const json = missingRecall.variants.find((variant) => variant.variant === "json");
+		if (json === undefined) throw new Error("Missing JSON variant");
+		(json as unknown as Record<string, unknown>).recallAtK = null;
+		const missingMetric = cloneControlledReport(fixture.report);
+		const jsonForMetric = missingMetric.variants.find((variant) => variant.variant === "json");
+		if (jsonForMetric === undefined) throw new Error("Missing JSON variant");
+		delete (jsonForMetric.wallMs as unknown as Record<string, unknown>).p95;
+		const changedHashes = cloneControlledReport(fixture.report);
+		changedHashes.safety.sourceHashes.afterClose = {
+			...changedHashes.safety.sourceHashes.beforeOpen,
+			[fixture.sourcePath]: "changed",
+		};
+		const unsafeSanitized = sanitizeBenchmarkReport(fixture.report) as unknown as Record<string, unknown>;
+		unsafeSanitized.samples = [];
+		const cases: Array<{ name: string; value: unknown; expected: string }> = [
+			{ name: "missing-hashes", value: missingHashes, expected: "source hashes are missing" },
+			{ name: "missing-ann", value: missingAnn, expected: "raw ANN proof evidence is missing" },
+			{ name: "missing-recall", value: missingRecall, expected: "variant recall/divergence is missing: json" },
+			{ name: "missing-metric", value: missingMetric, expected: "required variant metrics are missing: json" },
+			{ name: "changed-hashes", value: changedHashes, expected: "source hashes changed" },
+			{
+				name: "unsafe-sanitized",
+				value: unsafeSanitized,
+				expected: "sanitized report contains private field: samples",
+			},
+		];
+		for (const testCase of cases) {
+			const reportPath = path.join(fixture.root, `${testCase.name}.json`);
+			fs.writeFileSync(reportPath, JSON.stringify(testCase.value));
+			const stderr: string[] = [];
+			const exitCode = await runSqliteVectorBenchmark({
+				args: ["--check-report", reportPath],
+				stdout: { log: () => undefined },
+				stderr: { error: (line: string) => stderr.push(line) },
+			});
+			expect(exitCode).toBe(1);
+			expect(stderr.join("\n")).toContain(testCase.expected);
+		}
+	});
+
+	// claim: issue-178-SC-5/1/measurements-use-one-controlled-method
+	// claim text: Measurements use one controlled method
+	// scenario: Given one verified backup and a fixed representative cached query set, when variants are measured with warm-up and repeated fresh processes in alternating order, then every variant uses the same top-k and excludes embedding API and network time, and wall-time p50, p95, and p99, user plus system CPU ms per query, and peak RSS are reported, and index-build time and resulting DB size are reported.
+	it("derives every variant from one verified backup with a fake runner", async () => {
+		const root = tmpDir();
+		const sourceDir = path.join(root, "source");
+		fs.mkdirSync(sourceDir, { recursive: true });
+		const sourcePath = path.join(sourceDir, "index.host-a.sqlite");
+		const v8 = (first: number, second = 0): number[] => [first, second, 0, 0, 0, 0, 0, 0];
+		writeRawArtifact(sourcePath, [
+			{ filePath: "rounds/a.json:prompt", label: "prompt", model: "model-a", vector: v8(1) },
+			{ filePath: "rounds/b.json:prompt", label: "prompt", model: "model-a", vector: v8(0, 1) },
+			{ filePath: "rounds/c.json:prompt", label: "prompt", model: "model-b", vector: v8(1) },
+		]);
+		const output = path.join(root, "run");
+		const result = await runControlledBenchmarkDriver({
+			source: sourcePath,
+			output,
+			topK: 2,
+			warmups: 1,
+			repetitions: 2,
+			hostname: "host-a",
+			fallbackModel: "model-a",
+			diskAnnSettings: { quantizer: "binary", nNeighbors: 8, searchListSize: 16 },
+			runChild: (request) => ({
+				...executeChildQuery(request),
+				wallMs: request.variant === "json" ? 10 : request.variant === "exact-blob" ? 20 : 30,
+				cpuUserMs: 2,
+				cpuSystemMs: 1,
+				peakRssBytes: 2048,
+			}),
+		});
+		expect(result.report.run.topK).toBe(2);
+		expect(result.report.manifest.queries).toHaveLength(2);
+		expect(result.report.samples).toHaveLength(18);
+		expect(result.report.samples.every((sample) => sample.run.manifestSha256 === result.report.manifest.sha256)).toBe(
+			true,
+		);
+		expect(result.report.samples.every((sample) => sample.run.topK === 2)).toBe(true);
+		expect(result.report.variants.every((variant) => variant.measuredRunCount === 4)).toBe(true);
+		expect(result.report.safety.sourceHashes.beforeOpen).toEqual(result.report.safety.sourceHashes.afterClose);
+		expect(() => validateBenchmarkReport(result.report)).not.toThrow();
+		expect(() =>
+			validateBenchmarkReport(JSON.parse(fs.readFileSync(result.paths.sanitizedJson, "utf8"))),
+		).not.toThrow();
 	});
 });
