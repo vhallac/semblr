@@ -2,7 +2,13 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { compareFrozenSnapshot, compareParity, runIssue181Acceptance } from "./issue-181-acceptance.ts";
+import {
+	compareFrozenSnapshot,
+	compareParity,
+	renderAcceptanceReport,
+	runIssue181Acceptance,
+	writeAcceptanceReports,
+} from "./issue-181-acceptance.ts";
 
 const dirs: string[] = [];
 
@@ -95,5 +101,47 @@ describe("Issue #181 offline acceptance", () => {
 		const budgetDifference = compareFrozenSnapshot(baseline, [{ query: "q", selection: ["a", "b"], budget: 101 }]);
 		expect(budgetDifference.accepted).toBe(false);
 		expect(budgetDifference.differences).toContain("budget differs for q: 100 != 101");
+	});
+
+	// claim: issue-181-EXT-17/E5b/atomic-report-snapshots
+	// claim text: JSON and Markdown acceptance reports are published with tmp+rename, preserve the prior complete target on a failed write, and replace same-target reports with the latest complete snapshot
+	// scenario: an acceptance report write fails with an existing report, then a later report is written to the same paths
+	it("writes acceptance reports atomically without tearing prior snapshots", async () => {
+		const report = await runIssue181Acceptance({ workRoot: tempDir() });
+		const outputDir = tempDir();
+		const outFile = path.join(outputDir, "acceptance.json");
+		const markdownFile = path.join(outputDir, "acceptance.md");
+		const priorReport = `${JSON.stringify({ previous: true }, null, 2)}\n`;
+		const priorMarkdown = "prior complete markdown\n";
+		fs.writeFileSync(outFile, priorReport);
+		fs.writeFileSync(markdownFile, priorMarkdown);
+		const reportTmpPath = `${outFile}.tmp.${process.pid}`;
+		const failingFs = new Proxy(fs, {
+			get(target, property, receiver) {
+				if (property === "writeFileSync") {
+					return (...args: unknown[]) => {
+						if (args[0] === reportTmpPath) {
+							fs.writeFileSync(reportTmpPath, "partial");
+							throw new Error("injected acceptance report failure");
+						}
+						return Reflect.apply(Reflect.get(target, property, receiver), target, args);
+					};
+				}
+				const value = Reflect.get(target, property, receiver);
+				return typeof value === "function" ? (...args: unknown[]) => Reflect.apply(value, target, args) : value;
+			},
+		}) as typeof fs;
+
+		expect(() => writeAcceptanceReports(report, outFile, markdownFile, failingFs)).toThrow(
+			"injected acceptance report failure",
+		);
+		expect(fs.readFileSync(outFile, "utf8")).toBe(priorReport);
+		expect(fs.readFileSync(markdownFile, "utf8")).toBe(priorMarkdown);
+		expect(fs.readdirSync(outputDir).filter((file) => file.includes(".tmp."))).toEqual([]);
+
+		writeAcceptanceReports(report, outFile, markdownFile);
+		expect(fs.readFileSync(outFile, "utf8")).toBe(`${JSON.stringify(report, null, 2)}\n`);
+		expect(fs.readFileSync(markdownFile, "utf8")).toBe(renderAcceptanceReport(report));
+		expect(fs.readdirSync(outputDir).filter((file) => file.includes(".tmp."))).toEqual([]);
 	});
 });

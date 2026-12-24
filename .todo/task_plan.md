@@ -75,13 +75,34 @@ Verification per unit: run the contract verify command from /home/vedat/work/per
   - added 2026-12-24T21:42:24Z: appended at tail
   - done 2026-12-24T23:20:26Z: Declared verify: for f in scripts/migrate.test.ts lib/foreign-backlog.test.ts lib/script-config.test.ts; do grep -q "claim: issue-181-EXT-15/" "$f" || exit 1; done && npm test -- scripts/migrate.test.ts lib/foreign-backlog.test.ts lib/script-config.test.ts — Test Files 3 passed (3); Tests 45 passed (45). Full repository gate: npm run verify — Test Files 71 passed (71); Tests 1134 passed (1134); Statements 91.45% (5254/5745); Branches 84.07% (3269/3888); Functions 92.83% (894/963); Lines 92.9% (4717/5077). No new red relative to 763ae0b.
     falsify-outcome: early backlog clear: rehearsal, unapproved-apply, and failed-verification preservation tests failed (3 failed | 41 passed (44)); exit 1; post-apply clear restored completely and declared verify passed again
-- [ ] unit-009 — F3 report atomicity and commit truth
+- [x] unit-009 — F3 report atomicity and commit truth
   - input: Working directory: /home/vedat/work/personal/semblr-wt/issue-181-compatible-blob. Inputs: scripts/migrate.ts, scripts/migrate.test.ts, scripts/issue-181-acceptance.ts, scripts/issue-181-acceptance.test.ts, lib/atomic-write.ts, lib/atomic-write.test.ts, .todo/findings.md#extra-information.
   - scope: Reuse lib/atomic-write.ts for durable reports and distinguish post-commit report/cleanup errors as applied. Same-target reports remain latest-run snapshots; atomic rename prevents torn reads rather than merging concurrent reports.
   - output: Atomic durable reports and truthful post-commit status with regression tests and claims issue-181-EXT-16 and issue-181-EXT-17 emitted above the realizing tests; one coherent unit commit.
   - verify: for c in EXT-16 EXT-17; do grep -q "claim: issue-181-$c/" scripts/migrate.test.ts scripts/issue-181-acceptance.test.ts || exit 1; done && npm test -- scripts/migrate.test.ts scripts/issue-181-acceptance.test.ts lib/atomic-write.test.ts
   - falsify: input: post-commit report failure: injected report/cleanup failure after commit preserves the prior complete report and reports the committed state accurately.
   - added 2026-12-24T21:42:43Z: placed after unit-004
+  - done 2026-12-24T23:25:58Z: Declared verify (restored implementation):
+    for c in EXT-16 EXT-17; do grep -q "claim: issue-181-$c/" scripts/migrate.test.ts scripts/issue-181-acceptance.test.ts || exit 1; done && npm test -- scripts/migrate.test.ts scripts/issue-181-acceptance.test.ts lib/atomic-write.test.ts
+     Test Files  3 passed (3)
+          Tests  37 passed (37)
+    
+    Declared falsifier (post-commit report failure):
+    npm test -- scripts/migrate.test.ts -t "preserves the prior report and applied status after post-commit failures"
+    AssertionError: expected 'partial' to be '{\n  "mode": "apply",\n  "status": "p…' // Object.is equality
+     Test Files  1 failed (1)
+          Tests  1 failed | 25 skipped (26)
+    Command exited with code 1
+    
+    Repository gate:
+    npm run verify
+     Test Files  71 passed (71)
+          Tests  1136 passed (1136)
+    Statements   : 91.61% ( 5280/5763 )
+    Branches     : 84.01% ( 3284/3909 )
+    Functions    : 93.15% ( 898/964 )
+    Lines        : 93.12% ( 4743/5093 )
+    falsify-outcome: post-commit report failure: AssertionError expected 'partial' instead of the prior complete report; Test Files 1 failed (1), Tests 1 failed | 25 skipped (26), Command exited with code 1; atomic publication restored and declared verify passed again
 - [-] unit-005 — F3 report atomicity and commit truth
   - input: Working directory: /home/vedat/work/personal/semblr-wt/issue-181-compatible-blob. Inputs: scripts/migrate.ts, scripts/migrate.test.ts, scripts/issue-181-acceptance.ts, scripts/issue-181-acceptance.test.ts, lib/atomic-write.ts, lib/atomic-write.test.ts, .todo/findings.md#extra-information.
   - scope: Reuse lib/atomic-write.ts for durable reports and distinguish post-commit report/cleanup errors as applied. Same-target reports remain latest-run snapshots; atomic rename prevents torn reads rather than merging concurrent reports.
