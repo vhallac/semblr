@@ -1,0 +1,278 @@
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { afterEach, describe, expect, it } from "vitest";
+import { appendIndexRowsToSqlite, readIndexSqliteRows } from "../lib/index-sqlite-write.ts";
+import type { SemblrConfig } from "../lib/semblr-config.ts";
+import { type MigrationReport, type RunMigrateOptions, runMigrate } from "./migrate.ts";
+
+const dirs: string[] = [];
+
+afterEach(() => {
+	for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+});
+
+function tempDir(): string {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "semblr-migrate-test-"));
+	dirs.push(dir);
+	return dir;
+}
+
+function testConfig(root: string): SemblrConfig {
+	const agentDir = path.join(root, "agent");
+	return {
+		agentDir,
+		embeddingProvider: "openrouter",
+		embeddingModel: "openai/text-embedding-3-small",
+		embeddingMaxTokens: 8000,
+		roundsDir: path.join(agentDir, "semblr", "rounds"),
+		hostId: "host-a",
+		groupThreshold: 0.77,
+		minSimilarity: 0.3,
+		embedTimeoutMs: 15_000,
+		embedMaxRetries: 3,
+		embedBackoffMs: 1000,
+		hybridSemanticWeight: 0.7,
+		summaryThresholdExtra: 40_000,
+		contextPromptHeadChars: 260,
+		contextPromptTailChars: 140,
+		contextBudgetRatio: 0.08,
+		contextRelevanceMaxEntries: 20,
+		contextRecencyMaxEntries: 20,
+		promptNoiseFenceMaxChars: 600,
+		promptNoiseJsonMaxChars: 600,
+		promptNoiseRepeatMaxChars: 200,
+	};
+}
+
+function ownPath(config: SemblrConfig): string {
+	return path.join(config.roundsDir, `index.${config.hostId}.sqlite`);
+}
+
+function foreignPath(config: SemblrConfig): string {
+	return path.join(config.roundsDir, "index.host-b.sqlite");
+}
+
+function createOwnArtifact(config: SemblrConfig): void {
+	appendIndexRowsToSqlite(
+		config.roundsDir,
+		[
+			{ filePath: "round-a.json:prompt", vector: [1, 0], model: "m" },
+			{ filePath: "round-empty.json:response", vector: [], model: "m" },
+		],
+		{ hostname: config.hostId },
+	);
+}
+
+function createForeignArtifact(config: SemblrConfig): void {
+	appendIndexRowsToSqlite(config.roundsDir, [{ filePath: "foreign.json:prompt", vector: [0, 1], model: "m" }], {
+		hostname: "host-b",
+	});
+}
+
+async function invoke(
+	config: SemblrConfig,
+	args: string[] = [],
+	extra: Partial<RunMigrateOptions> = {},
+): Promise<{ code: number; report: MigrationReport; stdout: string[]; stderr: string[] }> {
+	const stdout: string[] = [];
+	const stderr: string[] = [];
+	const code = await runMigrate({
+		config,
+		args,
+		...extra,
+		stdout: { log: (line: string) => stdout.push(line) },
+		stderr: { error: (line: string) => stderr.push(line) },
+	});
+	const report = JSON.parse(stdout.at(-1) ?? "null") as MigrationReport;
+	return { code, report, stdout, stderr };
+}
+
+function blobColumn(artifactPath: string): Record<string, unknown> | undefined {
+	const db = new DatabaseSync(artifactPath, { readOnly: true });
+	try {
+		return (db.prepare("PRAGMA table_info(index_rows)").all() as Record<string, unknown>[]).find(
+			(column) => column.name === "vector_blob",
+		);
+	} finally {
+		db.close();
+	}
+}
+
+function failedVerification() {
+	return {
+		passed: false,
+		retention: true,
+		dimensions: true,
+		metadata: true,
+		emptyAndMalformed: true,
+		retrieval: { checked: true, orderedIdsEqual: true, maxCosineDrift: 0 },
+		errors: ["injected verification failure"],
+	};
+}
+
+describe("standing migration rehearsal and approval gate", () => {
+	it("exposes one parameterized just migrate entry", () => {
+		const justfile = fs.readFileSync(new URL("../justfile", import.meta.url), "utf8");
+		expect(justfile).toMatch(/^migrate \*args:/m);
+		expect(justfile).toContain("npx tsx scripts/migrate.ts {{args}}");
+	});
+
+	// claim: issue-181-SC-1/1/consistent-derivative-rehearsal
+	// claim text: a standing migration rehearsal copies every committed source row, expands only the derivative, and reports retention and retrieval verification while leaving the source unchanged
+	// scenario: an own artifact with committed WAL rows is rehearsed through just migrate
+	it("rehearses a consistent derivative without changing the source", async () => {
+		const config = testConfig(tempDir());
+		createOwnArtifact(config);
+		const source = ownPath(config);
+		const writer = new DatabaseSync(source);
+		try {
+			writer.exec("PRAGMA journal_mode=WAL");
+			writer
+				.prepare(
+					"INSERT INTO index_rows(file_path, label, model, vector, embedding_input_hash) VALUES (?, ?, ?, ?, ?)",
+				)
+				.run("round-wal.json:prompt", "prompt", "m", "[0,1]", "wal-hash");
+			const sourceBefore = fs.readFileSync(source);
+			const walBefore = fs.readFileSync(`${source}-wal`);
+
+			const { code, report } = await invoke(config);
+
+			expect(code).toBe(0);
+			expect(report.status).toBe("passed");
+			expect(report.verification).toMatchObject({
+				passed: true,
+				retention: true,
+				dimensions: true,
+				metadata: true,
+				emptyAndMalformed: true,
+				retrieval: { checked: true, orderedIdsEqual: true },
+			});
+			expect(report.derivativePath).toBeTruthy();
+			const derivative = report.derivativePath as string;
+			expect(fs.existsSync(derivative)).toBe(true);
+			expect(readIndexSqliteRows(derivative)).toEqual(
+				expect.arrayContaining([
+					{ filePath: "round-a.json:prompt", vector: [1, 0], model: "m" },
+					{ filePath: "round-wal.json:prompt", vector: [0, 1], model: "m", embeddingInputHash: "wal-hash" },
+				]),
+			);
+			expect(blobColumn(derivative)).toMatchObject({ type: "BLOB", notnull: 0 });
+			expect(blobColumn(source)).toBeUndefined();
+			expect(fs.readFileSync(source)).toEqual(sourceBefore);
+			expect(fs.readFileSync(`${source}-wal`)).toEqual(walBefore);
+			expect(JSON.parse(fs.readFileSync(report.reportPath as string, "utf8")).status).toBe("passed");
+		} finally {
+			writer.close();
+		}
+	});
+
+	it("refuses live apply without separate explicit approval", async () => {
+		const config = testConfig(tempDir());
+		createOwnArtifact(config);
+		const source = ownPath(config);
+		const before = fs.readFileSync(source);
+
+		const { code, report, stderr } = await invoke(config, ["--apply"]);
+
+		expect(code).toBe(1);
+		expect(report.applyAllowed).toBe(false);
+		expect(report.formatSwitchBlocked).toBe(true);
+		expect(stderr.join("\n")).toContain("separate explicit --approve");
+		expect(fs.readFileSync(source)).toEqual(before);
+	});
+
+	// claim: issue-181-EXT-7/E2e/foreign-artifact-read-only-and-advisory-backlog
+	// claim text: migration leaves a foreign artifact byte-identical, reports its owner and row count, records advisory backlog work, and never lets backlog failure fail the own-artifact operation
+	// scenario: migration runs with a foreign artifact and an unusable advisory backlog
+	it("reports foreign ownership and rows without modifying the foreign artifact", async () => {
+		const config = testConfig(tempDir());
+		createOwnArtifact(config);
+		createForeignArtifact(config);
+		const foreign = foreignPath(config);
+		const before = fs.readFileSync(foreign);
+
+		const { code, stdout } = await invoke(config);
+
+		expect(code).toBe(0);
+		expect(fs.readFileSync(foreign)).toEqual(before);
+		expect(stdout.join("\n")).toContain("Foreign shards left untouched: index.host-b.sqlite (1 rows)");
+		const backlog = JSON.parse(fs.readFileSync(path.join(config.roundsDir, "index.backlog.json"), "utf8"));
+		expect(backlog.entries).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({ script: "migrate", shard: "index.host-b.sqlite", rows: 1 }),
+			]),
+		);
+	});
+
+	it("keeps backlog failures advisory", async () => {
+		const config = testConfig(tempDir());
+		createOwnArtifact(config);
+		createForeignArtifact(config);
+		fs.mkdirSync(path.join(config.roundsDir, "index.backlog.json"));
+
+		const { code, stdout } = await invoke(config);
+
+		expect(code).toBe(0);
+		expect(stdout.join("\n")).toContain("Foreign shards left untouched: index.host-b.sqlite (1 rows)");
+	});
+
+	it("refuses approval of a foreign artifact", async () => {
+		const config = testConfig(tempDir());
+		createOwnArtifact(config);
+		createForeignArtifact(config);
+		const own = ownPath(config);
+		const foreign = foreignPath(config);
+		const ownBefore = fs.readFileSync(own);
+		const foreignBefore = fs.readFileSync(foreign);
+
+		const { code } = await invoke(config, ["--apply", "--approve", foreign]);
+
+		expect(code).toBe(1);
+		expect(fs.readFileSync(own)).toEqual(ownBefore);
+		expect(fs.readFileSync(foreign)).toEqual(foreignBefore);
+	});
+
+	// claim: issue-181-EXT-8/E3a/failed-verification-discards-and-blocks
+	// claim text: failed derivative verification discards the derivative and blocks both live apply and the later format switch without changing the source
+	// scenario: derivative verification fails during rehearsal and during an attempted approved apply
+	it("discards a failed derivative and blocks apply and format switch", async () => {
+		const config = testConfig(tempDir());
+		createOwnArtifact(config);
+		const source = ownPath(config);
+		const before = fs.readFileSync(source);
+
+		const rehearsal = await invoke(config, [], { verifyExpansion: failedVerification });
+		expect(rehearsal.code).toBe(1);
+		expect(rehearsal.report.derivativeDiscarded).toBe(true);
+		expect(rehearsal.report.applyAllowed).toBe(false);
+		expect(rehearsal.report.formatSwitchBlocked).toBe(true);
+		expect(fs.existsSync(rehearsal.report.derivativePath as string)).toBe(false);
+		expect(fs.readFileSync(source)).toEqual(before);
+		expect(JSON.parse(fs.readFileSync(rehearsal.report.reportPath as string, "utf8")).status).toBe("failed");
+
+		const apply = await invoke(config, ["--apply", "--approve", source], { verifyExpansion: failedVerification });
+		expect(apply.code).toBe(1);
+		expect(apply.report.applyAllowed).toBe(false);
+		expect(apply.report.formatSwitchBlocked).toBe(true);
+		expect(fs.readFileSync(source)).toEqual(before);
+	});
+
+	it("applies only with exact approval and is a no-op when current", async () => {
+		const config = testConfig(tempDir());
+		createOwnArtifact(config);
+		const source = ownPath(config);
+
+		const first = await invoke(config, ["--apply", "--approve", source]);
+		expect(first.code).toBe(0);
+		expect(first.report.liveExpansion).toMatchObject({ expanded: true, schemaAdded: true });
+		expect(blobColumn(source)).toMatchObject({ type: "BLOB", notnull: 0 });
+		const afterFirst = fs.readFileSync(source);
+
+		const second = await invoke(config, ["--apply", "--approve", source]);
+		expect(second.code).toBe(0);
+		expect(second.report.liveExpansion).toMatchObject({ expanded: false, updatedRows: 0 });
+		expect(fs.readFileSync(source)).toEqual(afterFirst);
+	});
+});
