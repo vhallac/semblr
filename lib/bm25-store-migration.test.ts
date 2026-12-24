@@ -294,6 +294,33 @@ describe("atomic race-safe import (F3 interleaving probes)", () => {
 		expect(readMarkerValue()).toBe("index.bm25.json");
 	});
 
+	// claim: bm25-review-round4-F2/late-source-selected-transactionally
+	// claim text: a legacy source that appears while the first import waits for the write lock is selected before the no-source marker can commit
+	// scenario: Scenario: A legacy source appearing during lock wait is selected transactionally
+	//   Given no legacy source was visible before the import waited for the write lock
+	//   When a per-host legacy source appears before the import acquires the lock
+	//   Then candidate selection observes that source before deciding the import is empty
+	//   And its eligible documents and the marker commit together
+	it("selects a per-host source that appears at the import transaction boundary", () => {
+		const store = openStore("cowork");
+		const importUnderMarkerOnce = store.importUnderMarkerOnce.bind(store);
+		let sourceInjected = false;
+		store.importUnderMarkerOnce = (markerKey, attempt) => {
+			// The old importer has already filtered candidates at this point;
+			// the fixed importer filters them in the callback below. Inject the
+			// source at this deterministic transaction-entry seam.
+			sourceInjected = true;
+			touchLegacyJson("index.bm25.cowork.json", [{ fileName: "late.json", text: "late arriving content" }]);
+			return importUnderMarkerOnce(markerKey, attempt);
+		};
+
+		expect(importLegacyBm25Json(store, tempDir, { configuredHostId: "cowork" })).toBe(true);
+		expect(sourceInjected).toBe(true);
+		expect(store.document("late.json")).toBeDefined();
+		expect(store.score("late").get("late.json")).toBeGreaterThan(0);
+		expect(readMarkerValue()).toBe("index.bm25.cowork.json");
+	});
+
 	// claim: bm25-review-round4-F3/import-timeout-remains-atomic
 	// claim text: when a held write lock outlasts an injectable busy bound, the legacy import reports exhaustion and commits neither rows nor marker
 	// scenario: Scenario: Busy-bound exhaustion leaves the import unchanged

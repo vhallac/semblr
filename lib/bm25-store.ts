@@ -555,19 +555,20 @@ export function importLegacyBm25Json(
 	if (store.hasMetaKey(LEGACY_IMPORT_MARKER)) return false;
 	const { hostId } = resolveHostId({ configuredHostId: opts.configuredHostId, hostname: opts.hostname });
 	const candidates = [path.join(roundsDir, `index.bm25.${hostId}.json`), path.join(roundsDir, LEGACY_BM25_FILENAME)];
-	// Only the cheap existence check runs outside the critical section — the
-	// source read/parse itself lives inside the import transaction (PR-177
-	// R2.F2: no parse-before-transaction window).
-	const present = candidates.filter((candidate) => fsImpl.existsSync(candidate));
 	try {
-		if (present.length === 0) {
-			// No-source first write: the import is marked done anyway, so a
-			// legacy JSON that only appears later is never imported (PR-177
-			// R2.F2: once-only includes the empty/no-source case).
-			return store.importUnderMarkerOnce(LEGACY_IMPORT_MARKER, () => ({ docs: [], markerValue: "" }));
-		}
-		const candidate = present[0];
 		return store.importUnderMarkerOnce(LEGACY_IMPORT_MARKER, () => {
+			// Candidate existence and per-host priority belong to the same
+			// transaction as the marker re-check and source read/parse. A source
+			// that appears while this writer waits is seen before the no-source
+			// decision (PR-177 R4.F2).
+			const present = candidates.filter((candidate) => fsImpl.existsSync(candidate));
+			if (present.length === 0) {
+				// No-source first write: the import is marked done anyway, so a
+				// legacy JSON that only appears later is never imported (PR-177
+				// R2.F2: once-only includes the empty/no-source case).
+				return { docs: [], markerValue: "" };
+			}
+			const candidate = present[0];
 			// loadBm25Index reads outside its parse catch: read/vanish errors
 			// propagate through this transaction and roll back rows + marker;
 			// invalid JSON is accepted as an empty index and still marked.
