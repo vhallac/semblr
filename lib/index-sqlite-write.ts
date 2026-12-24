@@ -324,16 +324,31 @@ export function rewriteOwnIndexSqlite(
 			}
 		}
 		db.exec("DELETE FROM index_rows");
+		const columns = db.prepare("PRAGMA table_info(index_rows)").all() as Array<{ name: unknown }>;
+		const hasVectorBlob = columns.some((column) => column.name === "vector_blob");
 		const upsert = db.prepare(
-			`INSERT INTO index_rows (file_path, label, model, vector, embedding_input_hash)
-			 VALUES (?, ?, ?, ?, ?)
-			 ON CONFLICT (file_path, label, model) DO UPDATE SET
-		\tvector = excluded.vector,
-	\t\tembedding_input_hash = excluded.embedding_input_hash`,
+			hasVectorBlob
+				? `INSERT INTO index_rows (file_path, label, model, vector, embedding_input_hash, vector_blob)
+				 VALUES (?, ?, ?, ?, ?, ?)
+				 ON CONFLICT (file_path, label, model) DO UPDATE SET
+					vector = excluded.vector,
+					embedding_input_hash = excluded.embedding_input_hash,
+					vector_blob = excluded.vector_blob`
+				: `INSERT INTO index_rows (file_path, label, model, vector, embedding_input_hash)
+				 VALUES (?, ?, ?, ?, ?)
+				 ON CONFLICT (file_path, label, model) DO UPDATE SET
+					vector = excluded.vector,
+					embedding_input_hash = excluded.embedding_input_hash`,
 		);
 		for (const row of finalRows) {
 			const label = splitLabel(row.filePath);
-			upsert.run(row.filePath, label, row.model ?? "", JSON.stringify(row.vector), row.embeddingInputHash ?? null);
+			const vector = JSON.stringify(row.vector);
+			const hash = row.embeddingInputHash ?? null;
+			if (hasVectorBlob) {
+				upsert.run(row.filePath, label, row.model ?? "", vector, hash, encodeVectorBlob(row.vector));
+			} else {
+				upsert.run(row.filePath, label, row.model ?? "", vector, hash);
+			}
 		}
 		db.exec("COMMIT");
 		return ownPath;
