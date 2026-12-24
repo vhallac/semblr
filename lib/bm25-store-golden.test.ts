@@ -42,27 +42,33 @@ function pickSubsetRoundFiles(snapshotRoundsDir: string, count: number): string[
 
 describe("frozen golden-eval corpus differential (issue-159 SC-4)", () => {
 	// claim: bm25-sqlite-SC-4/4/keyword-results-match-the-legacy-json-index
-	// claim text: on the frozen golden-eval corpus, the SQLite store returns the same rounds with the same scores and the same ranking as the legacy JSON index for lexically active queries
+	// claim text: on the frozen golden-eval corpus, the SQLite store returns the same rounds with the same scores and the same ranking as the legacy JSON index for lexically active queries; a missing snapshot fails with an actionable error naming SEMBLR_BM25_SNAPSHOT_DIR and the expected path instead of passing without corpus work
 	// scenario: Scenario: Frozen-corpus score/rank differential
 	//   Given a deterministic subset of the frozen golden-eval corpus loaded through the production corpus→store path and the frozen legacy index over the same rounds
 	//   When lexically active anchor queries (each anchored so the legacy index ranks its source round strictly first) run through both paths
 	//   Then both paths return the same rounds with the same scores (frozen formula, to 1e-10)
 	//   And the score-descending ranking is identical on both sides
 	//   And the store's top round is the lexically predicted source round
+	// Scenario: A missing frozen snapshot cannot report a passing differential
+	//   Given SEMBLR_BM25_SNAPSHOT_DIR names a missing snapshot
+	//   When the frozen-corpus differential test runs
+	//   Then the test fails with an actionable error naming the variable and expected path
+	//   And no passing claim is recorded for an unexecuted differential
 	it("matches the legacy JSON index on the frozen golden-eval corpus with lexically active queries", () => {
 		const snapshotDir = frozenSnapshotDir();
-		if (!fs.existsSync(snapshotDir)) {
-			// The frozen corpus lives outside the repository (a local evaluation
-			// snapshot). Without it the differential cannot run; skip rather than
-			// fake the anchor (same precedent as the SC-2 heap probe without
-			// --expose-gc).
-			return;
-		}
+		expect(
+			fs.existsSync(snapshotDir),
+			`Missing frozen BM25 snapshot at ${snapshotDir}; set SEMBLR_BM25_SNAPSHOT_DIR to the corpus-2026-12-11 snapshot directory`,
+		).toBe(true);
+		const snapshotRoundsDir = path.join(snapshotDir, "rounds");
+		expect(
+			fs.existsSync(snapshotRoundsDir),
+			`Missing frozen BM25 snapshot rounds directory at ${snapshotRoundsDir}; set SEMBLR_BM25_SNAPSHOT_DIR to the corpus-2026-12-11 snapshot directory`,
+		).toBe(true);
 
 		// Work on a copy; the snapshot itself is untouched (D-010: round files
 		// are truth, the snapshot is read-only acceptance evidence).
 		const subsetCount = 240;
-		const snapshotRoundsDir = path.join(snapshotDir, "rounds");
 		const pickedFiles = pickSubsetRoundFiles(snapshotRoundsDir, subsetCount);
 		const roundsDir = path.join(tempDir, "rounds");
 		fs.mkdirSync(roundsDir);
