@@ -1,0 +1,109 @@
+{
+  "fixture": "issue-181-parity-v1",
+  "baseRevision": "763ae0bc71169f51ede7b4dc601c303fb6bade43",
+  "parity": {
+    "rules": [
+      "per-model query vectors and model fallback",
+      "dimension guards and empty-vector skipping",
+      "read-time dedupe",
+      "round grouping",
+      "row/round limits",
+      "deterministic similarity and row tie-breaks"
+    ],
+    "full": {
+      "accepted": true,
+      "orderedIdsMatch": true,
+      "maxCosineDrift": 0,
+      "differences": []
+    },
+    "limited": {
+      "accepted": true,
+      "orderedIdsMatch": true,
+      "maxCosineDrift": 0,
+      "differences": []
+    },
+    "reverseFull": {
+      "accepted": true,
+      "orderedIdsMatch": true,
+      "maxCosineDrift": 0,
+      "differences": []
+    },
+    "reverseLimited": {
+      "accepted": true,
+      "orderedIdsMatch": true,
+      "maxCosineDrift": 0,
+      "differences": []
+    },
+    "blobCosine": {
+      "accepted": true,
+      "orderedIdsMatch": true,
+      "maxCosineDrift": 9.536742839877377e-9,
+      "differences": []
+    },
+    "rowCount": 9,
+    "roundCount": 7
+  },
+  "q4b": {
+    "admission": {
+      "kind": "admission",
+      "baseScore": 0.29999549999999997,
+      "derivedScore": 0.3000045,
+      "cosineDrift": 0.000009000000000036756,
+      "baseOutcome": "rejected",
+      "derivedOutcome": "selected",
+      "difference": "admission changed",
+      "accepted": true
+    },
+    "budget": {
+      "kind": "budget",
+      "baseScore": 0.4749955,
+      "derivedScore": 0.4750045,
+      "cosineDrift": 0.000008999999999981245,
+      "baseOutcome": 199,
+      "derivedOutcome": 200,
+      "difference": "budget changed",
+      "accepted": true
+    },
+    "accepted": true
+  },
+  "failureAtomicity": {
+    "malformedRollback": "passed: malformed nonempty vector rolled back byte-identically",
+    "forcedFailureRollback": "passed: forced update failure left no schema or row changes",
+    "concurrentWriter": "passed: concurrent commit preserved and expansion retried current state"
+  },
+  "frozenGoldenEval": {
+    "accepted": true,
+    "differences": [],
+    "baseline": [
+      {
+        "query": "query.json",
+        "selection": [
+          "a.json",
+          "b.json"
+        ],
+        "budget": 10240
+      }
+    ],
+    "derived": [
+      {
+        "query": "query.json",
+        "selection": [
+          "a.json",
+          "b.json"
+        ],
+        "budget": 10240
+      }
+    ],
+    "baselineMetrics": {
+      "hit_at_5": 1,
+      "recall_at_5": 1,
+      "mrr": 1
+    },
+    "derivedMetrics": {
+      "hit_at_5": 1,
+      "recall_at_5": 1,
+      "mrr": 1
+    }
+  },
+  "cutover": "accepted"
+}
