@@ -53,6 +53,9 @@ import type { RoundData } from "./round-data.ts";
 const BM25_K1 = 1.2;
 const BM25_B = 0.75;
 
+/** Default busy timeout for every BM25 connection, including health checks. */
+const DEFAULT_BM25_BUSY_TIMEOUT_MS = 30_000;
+
 const BM25_STORE_SCHEMA = `
 CREATE TABLE IF NOT EXISTS docs (
 	id INTEGER PRIMARY KEY,
@@ -419,6 +422,11 @@ export interface OpenBm25StoreOptions {
 	 * lockfile protocol; tests inject this to simulate lock contention.
 	 */
 	recoveryLockAcquire?: RecoveryLockAcquire;
+	/**
+	 * Busy timeout (ms) applied to every BM25 connection, including read-only
+	 * artifact health checks. Defaults to 30s; tests inject a short bound.
+	 */
+	busyTimeoutMs?: number;
 }
 
 /**
@@ -427,10 +435,11 @@ export interface OpenBm25StoreOptions {
  * meta(key, value). A missing, unreadable, schema-less, or incompatible file
  * (including a zero-byte file) is not healthy.
  */
-function isBm25ArtifactHealthy(artifactPath: string): boolean {
+function isBm25ArtifactHealthy(artifactPath: string, busyTimeoutMs: number): boolean {
 	try {
 		const db = new DatabaseSync(artifactPath, { readOnly: true });
 		try {
+			db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
 			db.prepare("SELECT id, file_name, length FROM docs LIMIT 0").get();
 			db.prepare("SELECT doc_id, term, tf FROM postings LIMIT 0").get();
 			db.prepare("SELECT key, value FROM meta LIMIT 0").get();
@@ -461,15 +470,18 @@ export function openBm25Store(roundsDir: string, opts: OpenBm25StoreOptions = {}
 	const fsImpl = opts.fsImpl ?? fs;
 	fsImpl.mkdirSync(roundsDir, { recursive: true });
 	const ownPath = ownBm25SqlitePath(roundsDir, opts);
+	const busyTimeoutMs = opts.busyTimeoutMs ?? DEFAULT_BM25_BUSY_TIMEOUT_MS;
 	try {
-		if (fsImpl.existsSync(ownPath) && !isBm25ArtifactHealthy(ownPath)) {
+		if (fsImpl.existsSync(ownPath) && !isBm25ArtifactHealthy(ownPath, busyTimeoutMs)) {
 			throw new Error("BM25 SQLite artifact has an incompatible or incomplete schema");
 		}
-		return new Bm25Store(openAndSchema(ownPath));
+		return new Bm25Store(openAndSchema(ownPath, busyTimeoutMs));
 	} catch (err) {
 		if (!fsImpl.existsSync(ownPath)) throw err;
 		const reason = err instanceof Error ? err.message : String(err);
-		const outcome = discardCorruptArtifactGuarded(ownPath, opts.recoveryLockAcquire, isBm25ArtifactHealthy);
+		const outcome = discardCorruptArtifactGuarded(ownPath, opts.recoveryLockAcquire, (artifactPath) =>
+			isBm25ArtifactHealthy(artifactPath, busyTimeoutMs),
+		);
 		if (outcome === "lock-busy") throw err;
 		if (outcome === "discarded") {
 			console.warn(
@@ -477,14 +489,20 @@ export function openBm25Store(roundsDir: string, opts: OpenBm25StoreOptions = {}
 					`treating the store as empty; it will be rebuilt from the round files`,
 			);
 		}
-		return new Bm25Store(openAndSchema(ownPath));
+		return new Bm25Store(openAndSchema(ownPath, busyTimeoutMs));
 	}
 }
 
-function openAndSchema(ownPath: string): DatabaseSync {
+function openAndSchema(ownPath: string, busyTimeoutMs: number): DatabaseSync {
 	const db = new DatabaseSync(ownPath);
-	db.exec(BM25_STORE_SCHEMA);
-	return db;
+	try {
+		db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
+		db.exec(BM25_STORE_SCHEMA);
+		return db;
+	} catch (err) {
+		db.close();
+		throw err;
+	}
 }
 
 /** Meta key marking the one-time legacy JSON import as done. */

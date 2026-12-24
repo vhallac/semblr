@@ -24,8 +24,8 @@ afterEach(() => {
 });
 
 /** Open a store over the temp rounds directory with a fixed host id. */
-function openStore(hostId = "cowork"): Bm25Store {
-	return openBm25Store(tempDir, { configuredHostId: hostId });
+function openStore(hostId = "cowork", busyTimeoutMs?: number): Bm25Store {
+	return openBm25Store(tempDir, { configuredHostId: hostId, busyTimeoutMs });
 }
 
 /** Write a round file into the temp rounds directory. */
@@ -294,17 +294,25 @@ describe("atomic race-safe import (F3 interleaving probes)", () => {
 		expect(readMarkerValue()).toBe("index.bm25.json");
 	});
 
+	// claim: bm25-review-round4-F3/import-timeout-remains-atomic
+	// claim text: when a held write lock outlasts an injectable busy bound, the legacy import reports exhaustion and commits neither rows nor marker
+	// scenario: Scenario: Busy-bound exhaustion leaves the import unchanged
+	//   Given a legacy JSON source and a foreign writer holding the write lock
+	//   When the import waits beyond its short busy bound
+	//   Then no imported rows or import marker are committed
 	it("an import interrupted by write-lock contention leaves nothing committed, and the retry imports cleanly (interleaving 2)", () => {
 		touchLegacyJson("index.bm25.json", LEGACY_DOCS);
-		const store = openStore("cowork");
+		const busyTimeoutMs = 50;
+		const store = openStore("cowork", busyTimeoutMs);
 
-		// A foreign writer holds the write lock: this process's import cannot
-		// open its transaction (database is locked) — the attempt aborts with
-		// no rows and no marker committed.
+		// A foreign writer holds the write lock: this process's import waits
+		// for the short bound to expire, then aborts with no rows or marker committed.
 		const blocker = new DatabaseSync(ownBm25SqlitePath(tempDir, { configuredHostId: "cowork" }));
 		blocker.exec("BEGIN IMMEDIATE");
 
+		const started = Date.now();
 		expect(importLegacyBm25Json(store, tempDir, { configuredHostId: "cowork" })).toBe(false);
+		expect(Date.now() - started).toBeGreaterThanOrEqual(busyTimeoutMs - 20);
 		expect(store.documentCount).toBe(0);
 		expect(store.hasMetaKey("legacyImported")).toBe(false);
 
@@ -357,6 +365,14 @@ describe("atomic race-safe import (F3 interleaving probes)", () => {
 		expect(readMarkerValue()).toBe("index.bm25.json");
 	});
 
+	// claim: bm25-review-round4-F3/import-timeout-prevents-source-parse
+	// claim text: an import blocked beyond its busy bound never parses the legacy source and leaves a later retry able to import it
+	// scenario: Scenario: Timeout exhaustion precedes the source parse
+	//   Given a legacy JSON source and a foreign writer holding the write lock
+	//   When the first import exhausts its short busy bound
+	//   Then the source is not parsed and no marker commits
+	//   When the lock clears and the import retries
+	//   Then the source is parsed once and the import commits
 	it("two concurrent first imports parse the legacy JSON at most once — the parse lives inside the critical section", () => {
 		// claim: bm25-review-round2-SC-2/PR177:R2.F2/concurrent-imports-parse-at-most-once
 		// claim text: two concurrent first imports parse the legacy JSON at most once because the source read/parse runs inside the migration critical section, not before it
@@ -375,10 +391,10 @@ describe("atomic race-safe import (F3 interleaving probes)", () => {
 			}) as typeof fs.readFileSync,
 		};
 		touchLegacyJson("index.bm25.json", LEGACY_DOCS);
-		const store = openStore("cowork");
+		const store = openStore("cowork", 50);
 
-		// A foreign writer holds the write lock: the import cannot open its
-		// transaction — and because the read/parse runs INSIDE that critical
+		// A foreign writer holds the write lock: the import waits for the short
+		// bound to expire — and because the read/parse runs INSIDE that critical
 		// section (PR-177 R2.F2), the blocked attempt parses nothing.
 		const blocker = new DatabaseSync(ownBm25SqlitePath(tempDir, { configuredHostId: "cowork" }));
 		blocker.exec("BEGIN IMMEDIATE");

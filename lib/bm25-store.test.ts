@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -33,6 +34,76 @@ function openStore(hostId = "cowork"): Bm25Store {
 /** Write one round fixture file into the temp rounds directory. */
 function writeRound(fileName: string, round: Pick<RoundData, "userPrompt" | "responseSequence">): void {
 	fs.writeFileSync(path.join(tempDir, fileName), JSON.stringify(round));
+}
+
+/**
+ * Run `body` while a child process holds a SQLite lock, then release it.
+ * Returns the elapsed time so tests distinguish waiting from fail-fast behavior.
+ */
+async function withHeldBm25Lock(
+	artifactPath: string,
+	lockSql: string,
+	holdMs: number,
+	body: () => void,
+): Promise<number> {
+	const script = `
+import { DatabaseSync } from "node:sqlite";
+const db = new DatabaseSync(process.env.BM25_LOCK_ARTIFACT);
+try {
+	db.exec(process.env.BM25_LOCK_SQL);
+	console.log("locked");
+	setTimeout(() => {
+		db.exec("ROLLBACK");
+		db.close();
+		process.exit(0);
+	}, Number(process.env.BM25_LOCK_HOLD_MS));
+} catch (error) {
+	console.error(error);
+	process.exit(1);
+}
+`;
+	const child = spawn(process.execPath, ["--input-type=module", "--eval", script], {
+		env: {
+			...process.env,
+			BM25_LOCK_ARTIFACT: artifactPath,
+			BM25_LOCK_SQL: lockSql,
+			BM25_LOCK_HOLD_MS: String(holdMs),
+		},
+		stdio: ["ignore", "pipe", "pipe"],
+	});
+	let stderr = "";
+	child.stderr.on("data", (chunk) => {
+		stderr += String(chunk);
+	});
+	const exited = new Promise<number | null>((resolve) => {
+		child.once("exit", (code) => resolve(code));
+		child.once("error", () => resolve(null));
+	});
+	try {
+		await new Promise<void>((resolve, reject) => {
+			child.stdout.once("data", (chunk) => {
+				if (String(chunk).includes("locked")) resolve();
+				else reject(new Error(`lock holder did not become ready: ${String(chunk)}`));
+			});
+			child.once("error", reject);
+			child.once("exit", (code) => reject(new Error(`lock holder exited ${code}: ${stderr}`)));
+		});
+		const started = Date.now();
+		let failure: unknown;
+		try {
+			body();
+		} catch (error) {
+			failure = error;
+		}
+		const exitCode = await exited;
+		const elapsed = Date.now() - started;
+		if (failure !== undefined) throw failure;
+		if (exitCode !== 0) throw new Error(`lock holder exited ${exitCode}: ${stderr}`);
+		return elapsed;
+	} finally {
+		if (child.exitCode === null && child.signalCode === null) child.kill();
+		await exited;
+	}
 }
 
 /** Commit a second-connection writer on the first round-file read. */
@@ -427,4 +498,75 @@ it("discards a corrupt artifact and opens a fresh empty store", () => {
 	expect(recovered.documentCount).toBe(0);
 	recovered.upsert("b.json", "fresh after recovery");
 	expect(recovered.score("fresh").get("b.json")).toBeGreaterThan(0);
+});
+
+describe("BM25 connection busy timeout (PR-177 R4.F3)", () => {
+	const busyTimeoutMs = 1_000;
+	const holdMs = 150;
+	const artifact = () => ownBm25SqlitePath(tempDir, { configuredHostId: "cowork" });
+	const expectWait = (elapsed: number) => {
+		expect(elapsed).toBeGreaterThanOrEqual(holdMs - 50);
+		expect(elapsed).toBeLessThan(busyTimeoutMs);
+	};
+
+	// claim: bm25-review-round4-F3/writer-waits-for-held-lock
+	// claim text: a BM25 writer with an injectable busy bound waits for a short held write lock and commits the complete round
+	// scenario: Scenario: Writer lock contention
+	//   Given a BM25 connection with a short busy bound
+	//   And another connection holds the write lock for less than that bound
+	//   When the connection upserts a round
+	//   Then it waits for the lock and commits the complete round
+	it("writer waits for a short held lock and commits", async () => {
+		const store = openBm25Store(tempDir, { configuredHostId: "cowork", busyTimeoutMs });
+		store.upsert("seed.json", "seed");
+
+		const elapsed = await withHeldBm25Lock(artifact(), "BEGIN IMMEDIATE", holdMs, () => {
+			store.upsert("writer.json", "writer round");
+		});
+
+		expectWait(elapsed);
+		expect(store.document("writer.json")).toBeDefined();
+		expect(store.documentCount).toBe(2);
+	});
+
+	// claim: bm25-review-round4-F3/reader-health-check-waits-for-held-lock
+	// claim text: the read-only BM25 artifact health check waits for a short exclusive lock and then returns the committed store
+	// scenario: Scenario: Reader lock contention
+	//   Given a healthy BM25 artifact and a short injectable busy bound
+	//   And another connection holds an exclusive lock for less than that bound
+	//   When the read opener loads the store
+	//   Then the health check waits and the committed document is returned
+	it("reader health check waits for a short held lock", async () => {
+		const store = openBm25Store(tempDir, { configuredHostId: "cowork", busyTimeoutMs });
+		store.upsert("seed.json", "reader seed");
+
+		const elapsed = await withHeldBm25Lock(artifact(), "BEGIN EXCLUSIVE", holdMs, () => {
+			const readStore = loadOrRebuildBm25StoreForRead(tempDir, {
+				configuredHostId: "cowork",
+				busyTimeoutMs,
+			});
+			expect(readStore.document("seed.json")).toBeDefined();
+		});
+
+		expectWait(elapsed);
+	});
+
+	// claim: bm25-review-round4-F3/rebuild-waits-for-held-lock
+	// claim text: a BM25 rebuild with an injectable busy bound waits for a short held write lock and commits the scanned round
+	// scenario: Scenario: Rebuild lock contention
+	//   Given a BM25 connection with a short busy bound and a round file
+	//   And another connection holds the write lock for less than that bound
+	//   When the rebuild runs
+	//   Then it waits for the lock and commits the complete round
+	it("rebuild waits for a short held lock and commits", async () => {
+		writeRound("rebuild.json", { userPrompt: "rebuild busy marker", responseSequence: "rebuild response" });
+		const store = openBm25Store(tempDir, { configuredHostId: "cowork", busyTimeoutMs });
+
+		const elapsed = await withHeldBm25Lock(artifact(), "BEGIN IMMEDIATE", holdMs, () => {
+			expect(rebuildBm25StoreFromRounds(store, tempDir)).toBe(1);
+		});
+
+		expectWait(elapsed);
+		expect(store.document("rebuild.json")).toBeDefined();
+	});
 });
