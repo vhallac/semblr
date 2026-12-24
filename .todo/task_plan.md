@@ -66,13 +66,15 @@ Verification per unit: run the contract verify command from /home/vedat/work/per
     Lines        : 92.89% ( 4708/5068 )
     falsify-outcome: rowid reordering:  Test Files  1 passed (1); Tests  1 passed | 5 skipped (6)
     falsify-outcome: omit rowid: AssertionError: expected 0 to be greater than 0;  Test Files  1 failed (1); Tests  1 failed | 5 skipped (6); falsifier exit 1; rowid fingerprint restored and declared verify passed again
-- [ ] unit-004 — F4 backlog outcome semantics
+- [x] unit-004 — F4 backlog outcome semantics
   - input: Working directory: /home/vedat/work/personal/semblr-wt/issue-181-compatible-blob. Inputs: scripts/migrate.ts, scripts/migrate.test.ts, lib/foreign-backlog.ts, lib/foreign-backlog.test.ts, lib/script-config.ts, lib/script-config.test.ts, .todo/findings.md#extra-information.
   - scope: Preserve the own and unrelated backlog entries through rehearsal and every failure; clear only the completed own entry after successful approved apply. Preserve advisory backlog-failure semantics and other scripts behavior.
   - output: Outcome-correct backlog mutation with regression tests and claim issue-181-EXT-15 emitted above the realizing tests; one coherent unit commit.
   - verify: for f in scripts/migrate.test.ts lib/foreign-backlog.test.ts lib/script-config.test.ts; do grep -q "claim: issue-181-EXT-15/" "$f" || exit 1; done && npm test -- scripts/migrate.test.ts lib/foreign-backlog.test.ts lib/script-config.test.ts
   - falsify: mutation: early backlog clear: moving the own-entry clear before approved apply fails the rehearsal, failure, and unrelated-entry preservation tests.
   - added 2026-12-24T21:42:24Z: appended at tail
+  - done 2026-12-24T23:20:26Z: Declared verify: for f in scripts/migrate.test.ts lib/foreign-backlog.test.ts lib/script-config.test.ts; do grep -q "claim: issue-181-EXT-15/" "$f" || exit 1; done && npm test -- scripts/migrate.test.ts lib/foreign-backlog.test.ts lib/script-config.test.ts — Test Files 3 passed (3); Tests 45 passed (45). Full repository gate: npm run verify — Test Files 71 passed (71); Tests 1134 passed (1134); Statements 91.45% (5254/5745); Branches 84.07% (3269/3888); Functions 92.83% (894/963); Lines 92.9% (4717/5077). No new red relative to 763ae0b.
+    falsify-outcome: early backlog clear: rehearsal, unapproved-apply, and failed-verification preservation tests failed (3 failed | 41 passed (44)); exit 1; post-apply clear restored completely and declared verify passed again
 - [ ] unit-009 — F3 report atomicity and commit truth
   - input: Working directory: /home/vedat/work/personal/semblr-wt/issue-181-compatible-blob. Inputs: scripts/migrate.ts, scripts/migrate.test.ts, scripts/issue-181-acceptance.ts, scripts/issue-181-acceptance.test.ts, lib/atomic-write.ts, lib/atomic-write.test.ts, .todo/findings.md#extra-information.
   - scope: Reuse lib/atomic-write.ts for durable reports and distinguish post-commit report/cleanup errors as applied. Same-target reports remain latest-run snapshots; atomic rename prevents torn reads rather than merging concurrent reports.

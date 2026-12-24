@@ -75,6 +75,28 @@ describe("foreign-shard backlog", () => {
 		expect(readForeignBacklog(roundsDir).map((entry) => entry.shard)).toEqual(["index.alpha"]);
 	});
 
+	// claim: issue-181-EXT-15/E4a/clear-only-completed-own-entry
+	// claim text: clearing a completed own migration entry preserves unrelated pending backlog entries
+	// scenario: the own migrate entry and other pending entries coexist when the owner completes its approved rewrite
+	it("clears only the completed own migration entry", () => {
+		recordForeignBacklog(roundsDir, "migrate", [
+			{ shard: "index.host-a.sqlite", rows: 2, roundFiles: [] },
+			{ shard: "index.host-c.sqlite", rows: 3, roundFiles: [] },
+		]);
+		recordForeignBacklog(roundsDir, "other-script", [{ shard: "index.host-d.sqlite", rows: 4, roundFiles: [] }]);
+
+		expect(clearForeignBacklog(roundsDir, "migrate", ["index.host-a.sqlite"])).toBe(true);
+
+		const entries = readForeignBacklog(roundsDir);
+		expect(entries).toHaveLength(2);
+		expect(entries).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({ script: "migrate", shard: "index.host-c.sqlite" }),
+				expect.objectContaining({ script: "other-script", shard: "index.host-d.sqlite" }),
+			]),
+		);
+	});
+
 	it("keeps the entry when another script is cleared", () => {
 		recordForeignBacklog(roundsDir, "migrate-model-column", [{ shard: "index.beta", rows: 3, roundFiles: [] }]);
 

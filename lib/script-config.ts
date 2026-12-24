@@ -1,4 +1,4 @@
-import type * as fs from "node:fs";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import {
 	createEmbeddingModelRegistry,
@@ -141,17 +141,35 @@ export function reportForeignArtifacts(
 	ownArtifactName: string,
 	hostId: string,
 	out: Pick<typeof console, "log">,
+	options: { preserveBacklog?: boolean } = {},
 ): void {
 	// Issue #149 (OI-8): the notice is transient, so the outstanding
-	// foreign-artifact backlog is recorded in the backlog state file. This
-	// host clears its own entry first — it just ran the rewrite the foreign
-	// hosts were waiting for. The backlog is advisory state: a failed record
-	// must never break the rewrite it describes.
-	try {
-		clearForeignBacklog(shardRoot, script, [ownArtifactName]);
-		recordForeignBacklog(shardRoot, script, describeForeignIndexArtifacts(shardRoot, { configuredHostId: hostId }));
-	} catch {
-		// Advisory state.
+	// foreign-artifact backlog is recorded in the backlog state file. The default
+	// retains the legacy clear-and-replace behavior for other scripts. Migration
+	// uses preserveBacklog while its outcome is unknown and clears the own entry
+	// separately only after a successful approved apply. Backlog failures are advisory.
+	if (options.preserveBacklog) {
+		try {
+			const foreign = describeForeignIndexArtifacts(shardRoot, { configuredHostId: hostId });
+			const foreignNames = new Set(foreign.map((artifact) => artifact.shard));
+			recordForeignBacklog(shardRoot, script, foreign, fs, new Date(), {
+				preserve: (entry) =>
+					entry.script !== script || entry.shard === ownArtifactName || !foreignNames.has(entry.shard),
+			});
+		} catch {
+			// Advisory state.
+		}
+	} else {
+		try {
+			clearForeignBacklog(shardRoot, script, [ownArtifactName]);
+			recordForeignBacklog(
+				shardRoot,
+				script,
+				describeForeignIndexArtifacts(shardRoot, { configuredHostId: hostId }),
+			);
+		} catch {
+			// Advisory state.
+		}
 	}
 	const notice = foreignShardNotice(
 		describeForeignIndexArtifacts(shardRoot, { configuredHostId: hostId }).map((artifact) => ({

@@ -3,6 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
+import { readForeignBacklog, recordForeignBacklog } from "../lib/foreign-backlog.ts";
 import { appendIndexRowsToSqlite, readIndexSqliteRows } from "../lib/index-sqlite-write.ts";
 import type { SemblrConfig } from "../lib/semblr-config.ts";
 import { type MigrationReport, type RunMigrateOptions, runMigrate, verifyMigration } from "./migrate.ts";
@@ -69,6 +70,24 @@ function createForeignArtifact(config: SemblrConfig): void {
 	appendIndexRowsToSqlite(config.roundsDir, [{ filePath: "foreign.json:prompt", vector: [0, 1], model: "m" }], {
 		hostname: "host-b",
 	});
+}
+
+function seedMigrationBacklog(config: SemblrConfig): void {
+	recordForeignBacklog(config.roundsDir, "migrate", [
+		{ shard: path.basename(ownPath(config)), rows: 2, roundFiles: ["round-a.json"] },
+		{ shard: "index.host-c.sqlite", rows: 3, roundFiles: ["unrelated.json"] },
+	]);
+	recordForeignBacklog(config.roundsDir, "other-script", [{ shard: "index.host-d.sqlite", rows: 4, roundFiles: [] }]);
+}
+
+function expectMigrationBacklogPreserved(config: SemblrConfig): void {
+	expect(readForeignBacklog(config.roundsDir)).toEqual(
+		expect.arrayContaining([
+			expect.objectContaining({ script: "migrate", shard: path.basename(ownPath(config)) }),
+			expect.objectContaining({ script: "migrate", shard: "index.host-c.sqlite" }),
+			expect.objectContaining({ script: "other-script", shard: "index.host-d.sqlite" }),
+		]),
+	);
 }
 
 async function invoke(
@@ -266,6 +285,82 @@ describe("standing migration rehearsal and approval gate", () => {
 
 		expect(code).toBe(0);
 		expect(stdout.join("\n")).toContain("Foreign shards left untouched: index.host-b.sqlite (1 rows)");
+
+		const applied = await invoke(config, ["--apply", "--approve", ownPath(config)]);
+		expect(applied.code).toBe(0);
+	});
+
+	// claim: issue-181-EXT-15/E4c/rehearsal-preserves-backlog
+	// claim text: rehearsal-only migration preserves the own pending entry and unrelated backlog entries while foreign reporting remains advisory
+	// scenario: a successful rehearsal starts with pre-existing own and unrelated pending entries
+	it("preserves own and unrelated backlog entries through rehearsal", async () => {
+		const config = testConfig(tempDir());
+		createOwnArtifact(config);
+		createForeignArtifact(config);
+		seedMigrationBacklog(config);
+
+		const { code } = await invoke(config);
+
+		expect(code).toBe(0);
+		expectMigrationBacklogPreserved(config);
+	});
+
+	// claim: issue-181-EXT-15/E4d/invalid-apply-preserves-backlog
+	// claim text: an invalid live apply preserves all pending backlog entries because no approved expansion completed
+	// scenario: apply is requested without separate explicit approval while own and unrelated entries are pending
+	it("preserves backlog entries when live apply is not approved", async () => {
+		const config = testConfig(tempDir());
+		createOwnArtifact(config);
+		seedMigrationBacklog(config);
+
+		const { code } = await invoke(config, ["--apply"]);
+
+		expect(code).toBe(1);
+		expectMigrationBacklogPreserved(config);
+	});
+
+	// claim: issue-181-EXT-15/E4e/failed-verification-preserves-backlog
+	// claim text: failed derivative verification preserves own and unrelated pending entries during rehearsal and approved apply
+	// scenario: verification fails before live expansion with pre-existing backlog entries
+	it("preserves backlog entries after failed verification", async () => {
+		const config = testConfig(tempDir());
+		createOwnArtifact(config);
+		const source = ownPath(config);
+		seedMigrationBacklog(config);
+
+		const rehearsal = await invoke(config, [], { verifyExpansion: failedVerification });
+		expect(rehearsal.code).toBe(1);
+		expectMigrationBacklogPreserved(config);
+
+		const apply = await invoke(config, ["--apply", "--approve", source], { verifyExpansion: failedVerification });
+		expect(apply.code).toBe(1);
+		expectMigrationBacklogPreserved(config);
+	});
+
+	// claim: issue-181-EXT-15/E4f/successful-apply-clears-own-only
+	// claim text: only a successful approved live apply clears the completed own backlog entry and preserves unrelated pending entries
+	// scenario: an approved live expansion completes with own and unrelated pending entries
+	it("clears only the completed own backlog entry after successful approved apply", async () => {
+		const config = testConfig(tempDir());
+		createOwnArtifact(config);
+		createForeignArtifact(config);
+		const source = ownPath(config);
+		seedMigrationBacklog(config);
+
+		const { code } = await invoke(config, ["--apply", "--approve", source]);
+
+		expect(code).toBe(0);
+		const entries = readForeignBacklog(config.roundsDir);
+		expect(entries).not.toEqual(
+			expect.arrayContaining([expect.objectContaining({ script: "migrate", shard: path.basename(source) })]),
+		);
+		expect(entries).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({ script: "migrate", shard: "index.host-c.sqlite" }),
+				expect.objectContaining({ script: "other-script", shard: "index.host-d.sqlite" }),
+				expect.objectContaining({ script: "migrate", shard: "index.host-b.sqlite" }),
+			]),
+		);
 	});
 
 	it("refuses approval of a foreign artifact", async () => {
