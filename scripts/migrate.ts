@@ -3,6 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
+import { clearForeignBacklog } from "../lib/foreign-backlog.ts";
 import { ownSqliteArtifactPath, resolveIndexArtifacts } from "../lib/index-sqlite.ts";
 import { assertSqliteDerivativeDisjoint, copySqliteArtifact } from "../lib/index-sqlite-copy.ts";
 import {
@@ -371,9 +372,10 @@ export async function runMigrate(options: RunMigrateOptions = {}): Promise<numbe
 
 	try {
 		// This is the common decision-025 surface. Its backlog writes are advisory;
-		// it runs before any approved live write so a reporting failure cannot follow one.
-		reportForeignArtifacts(roundsDir, "migrate", path.basename(ownArtifact), config.hostId, out);
-
+		// migration preserves pending entries until the approved live apply completes.
+		reportForeignArtifacts(roundsDir, "migrate", path.basename(ownArtifact), config.hostId, out, {
+			preserveBacklog: true,
+		});
 		const parsed = parseArgs(args);
 		const apply = options.apply ?? parsed.apply;
 		const approve = options.approve ?? parsed.approve;
@@ -434,6 +436,12 @@ export async function runMigrate(options: RunMigrateOptions = {}): Promise<numbe
 				throw new Error("source changed before live apply; request a fresh derivative");
 			}
 			liveExpansion = expandIndexSqliteArtifact(ownArtifact);
+			try {
+				// The live expansion committed; only now may the completed own entry clear.
+				clearForeignBacklog(roundsDir, "migrate", [path.basename(ownArtifact)], fsImpl);
+			} catch {
+				// Advisory state.
+			}
 		}
 		removeArtifactFiles(baselinePath, fsImpl);
 		return complete(

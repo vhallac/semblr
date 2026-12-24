@@ -2,10 +2,11 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { readForeignBacklog, recordForeignBacklog } from "./foreign-backlog.ts";
 import { encodeVectorIndexLine } from "./index-io.ts";
 import { ensureOwnIndexArtifact } from "./index-sqlite-adopt.ts";
 import { appendIndexRowsToSqlite, appendIndexRowToSqlite, readIndexSqliteRows } from "./index-sqlite-write.ts";
-import { resolveScriptIndexContext } from "./script-config.ts";
+import { reportForeignArtifacts, resolveScriptIndexContext } from "./script-config.ts";
 import { loadSemblrConfig, type SemblrConfig } from "./semblr-config.ts";
 
 describe("resolveScriptIndexContext", () => {
@@ -140,5 +141,55 @@ describe("resolveScriptIndexContext", () => {
 
 		expect(index.foreignShardsReferencing("old.json")).toEqual([path.join(roundsDir, "index.host-b.sqlite")]);
 		expect(index.foreignShardsReferencing("other.json")).toHaveLength(0);
+	});
+
+	// claim: issue-181-EXT-15/E4b/transient-report-preserves-backlog
+	// claim text: non-destructive foreign reporting preserves own and unrelated pending entries while refreshing foreign work
+	// scenario: migration reports foreign artifacts before its live outcome is known
+	it("preserves pending entries during non-destructive foreign reporting", () => {
+		recordForeignBacklog(roundsDir, "migrate", [
+			{ shard: "index.host-a.sqlite", rows: 1, roundFiles: [] },
+			{ shard: "index.host-c.sqlite", rows: 2, roundFiles: [] },
+		]);
+		recordForeignBacklog(roundsDir, "other-script", [{ shard: "index.host-d.sqlite", rows: 3, roundFiles: [] }]);
+		appendIndexRowToSqlite(
+			roundsDir,
+			{ filePath: "foreign.json:prompt", vector: [1], model: "m" },
+			{ hostname: "host-b" },
+		);
+
+		reportForeignArtifacts(
+			roundsDir,
+			"migrate",
+			"index.host-a.sqlite",
+			"host-a",
+			{ log: () => {} },
+			{
+				preserveBacklog: true,
+			},
+		);
+
+		expect(readForeignBacklog(roundsDir)).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({ script: "migrate", shard: "index.host-a.sqlite" }),
+				expect.objectContaining({ script: "migrate", shard: "index.host-c.sqlite" }),
+				expect.objectContaining({ script: "other-script", shard: "index.host-d.sqlite" }),
+				expect.objectContaining({ script: "migrate", shard: "index.host-b.sqlite", rows: 1 }),
+			]),
+		);
+	});
+
+	it("retains clear-and-replace reporting for other scripts", () => {
+		recordForeignBacklog(roundsDir, "erase", [
+			{ shard: "index.host-a.sqlite", rows: 1, roundFiles: [] },
+			{ shard: "index.host-c.sqlite", rows: 2, roundFiles: [] },
+		]);
+		recordForeignBacklog(roundsDir, "other-script", [{ shard: "index.host-d.sqlite", rows: 3, roundFiles: [] }]);
+
+		reportForeignArtifacts(roundsDir, "erase", "index.host-a.sqlite", "host-a", { log: () => {} });
+
+		expect(readForeignBacklog(roundsDir)).toEqual([
+			expect.objectContaining({ script: "other-script", shard: "index.host-d.sqlite" }),
+		]);
 	});
 });

@@ -162,9 +162,10 @@ function withBacklogLock<T>(shardRoot: string, fsImpl: ForeignBacklogFs, run: ()
 
 /**
  * Record the outstanding foreign shards of a rewrite run. The entries of the
- * given script are replaced wholesale: the run knows the full set of foreign
- * shards it left untouched, so a shard that disappeared (or was adopted) does
- * not keep a stale entry.
+ * given script are replaced wholesale by default: the run knows the full set of
+ * foreign shards it left untouched, so a shard that disappeared (or was adopted)
+ * does not keep a stale entry. Selective callers can preserve specific same-script
+ * entries with `options.preserve`.
  */
 export function recordForeignBacklog(
 	shardRoot: string,
@@ -172,9 +173,12 @@ export function recordForeignBacklog(
 	shards: readonly ForeignShardDescription[],
 	fsImpl: ForeignBacklogFs = fs,
 	now: Date = new Date(),
+	options: { preserve?: (entry: ForeignBacklogEntry) => boolean } = {},
 ): void {
 	withBacklogLock(shardRoot, fsImpl, () => {
-		const kept = readForeignBacklog(shardRoot, fsImpl).filter((entry) => entry.script !== script);
+		const kept = readForeignBacklog(shardRoot, fsImpl).filter(
+			(entry) => entry.script !== script || options.preserve?.(entry) === true,
+		);
 		const recordedAt = now.toISOString();
 		const added: ForeignBacklogEntry[] = shards.map((shard) => ({
 			script,
