@@ -275,4 +275,38 @@ describe("standing migration rehearsal and approval gate", () => {
 		expect(second.report.liveExpansion).toMatchObject({ expanded: false, updatedRows: 0 });
 		expect(fs.readFileSync(source)).toEqual(afterFirst);
 	});
+
+	// claim: issue-181-EXT-13/E4/cli-rejects-own-foreign-artifact-aliases
+	// claim text: migration rejects own and foreign main, WAL/SHM/journal, lock, and atomic-temp derivative aliases before copying or cleanup without changing either artifact
+	// scenario: each protected alias form is requested through --derivative for both artifact owners
+	it.each(
+		["own", "foreign"].flatMap((owner) =>
+			[
+				["main", ""],
+				["WAL sidecar", "-wal"],
+				["SHM sidecar", "-shm"],
+				["journal sidecar", "-journal"],
+				["lock", ".lock"],
+				["atomic temp", ".tmp.123"],
+			].map(([label, suffix]) => ({ owner, label, suffix })),
+		),
+	)("rejects $owner $label derivative alias", async ({ owner, suffix }) => {
+		const config = testConfig(tempDir());
+		createOwnArtifact(config);
+		createForeignArtifact(config);
+		const protectedArtifact = owner === "own" ? ownPath(config) : foreignPath(config);
+		const derivative = `${protectedArtifact}${suffix}`;
+		const ownBefore = fs.readFileSync(ownPath(config));
+		const foreignBefore = fs.readFileSync(foreignPath(config));
+
+		const { code, report } = await invoke(config, ["--derivative", derivative]);
+
+		expect(code).toBe(1);
+		expect(report.error).toMatch(/alias.*fresh derivative/);
+		for (const fileSuffix of ["", "-wal", "-shm", "-journal"]) {
+			expect(fs.existsSync(`${derivative}${fileSuffix}`)).toBe(suffix === "" && fileSuffix === "");
+		}
+		expect(fs.readFileSync(ownPath(config))).toEqual(ownBefore);
+		expect(fs.readFileSync(foreignPath(config))).toEqual(foreignBefore);
+	});
 });

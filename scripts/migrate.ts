@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { ownSqliteArtifactPath, resolveIndexArtifacts } from "../lib/index-sqlite.ts";
-import { copySqliteArtifact } from "../lib/index-sqlite-copy.ts";
+import { assertSqliteDerivativeDisjoint, copySqliteArtifact } from "../lib/index-sqlite-copy.ts";
 import {
 	decodeVectorBlob,
 	type ExpandIndexSqliteResult,
@@ -397,8 +397,12 @@ export async function runMigrate(options: RunMigrateOptions = {}): Promise<numbe
 			? path.resolve(expandHome(requestedDerivative))
 			: path.join(runDir, path.basename(ownArtifact));
 		baselinePath = path.join(runDir, "baseline.sqlite");
-		if (path.resolve(derivativePath) === ownArtifact) throw new Error("derivative must differ from the own artifact");
-		for (const artifact of resolveIndexArtifacts(roundsDir).artifacts) {
+		const discoveredArtifacts = resolveIndexArtifacts(roundsDir).artifacts;
+		assertSqliteDerivativeDisjoint(derivativePath, [
+			ownArtifact,
+			...discoveredArtifacts.filter((artifact) => artifact.ownership !== "legacy").map((artifact) => artifact.path),
+		]);
+		for (const artifact of discoveredArtifacts) {
 			if (path.resolve(artifact.path) === path.resolve(derivativePath)) {
 				throw new Error(`derivative must not overwrite a discovered artifact: ${derivativePath}`);
 			}
