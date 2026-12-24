@@ -1,0 +1,247 @@
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { afterEach, describe, expect, it } from "vitest";
+import { decodeVectorBlob, encodeVectorBlob, expandIndexSqliteArtifact } from "./index-sqlite-migrate.ts";
+
+const dirs: string[] = [];
+
+interface FixtureRow {
+	filePath: string;
+	label?: string;
+	model?: string;
+	vector: string;
+	hash?: string;
+	blob?: Uint8Array | null;
+}
+
+function tempDir(): string {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "semblr-sqlite-migrate-"));
+	dirs.push(dir);
+	return dir;
+}
+
+afterEach(() => {
+	for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+});
+
+function bytes(hex: string): Uint8Array {
+	return new Uint8Array(Buffer.from(hex, "hex"));
+}
+
+function createArtifact(filePath: string, rows: readonly FixtureRow[], expanded = false): void {
+	const db = new DatabaseSync(filePath);
+	try {
+		db.exec(`CREATE TABLE index_rows (
+			file_path TEXT NOT NULL,
+			label TEXT NOT NULL DEFAULT '',
+			model TEXT NOT NULL DEFAULT '',
+			vector TEXT NOT NULL,
+			embedding_input_hash TEXT,
+			${expanded ? "vector_blob BLOB," : ""}
+			PRIMARY KEY (file_path, label, model)
+		);
+		CREATE TABLE import_marker (
+			id INTEGER PRIMARY KEY CHECK (id = 1),
+			imported_at TEXT NOT NULL,
+			legacy_name TEXT
+		);
+		INSERT INTO import_marker(id, imported_at, legacy_name)
+		VALUES (1, '2026-01-01T00:00:00Z', 'legacy.csv');`);
+		const columns = ["file_path", "label", "model", "vector", "embedding_input_hash"];
+		if (expanded) columns.push("vector_blob");
+		const insert = db.prepare(
+			`INSERT INTO index_rows (${columns.join(", ")}) VALUES (${columns.map(() => "?").join(", ")})`,
+		);
+		for (const row of rows) {
+			const values: Array<string | null | Uint8Array> = [
+				row.filePath,
+				row.label ?? "",
+				row.model ?? "",
+				row.vector,
+				row.hash ?? null,
+			];
+			if (expanded) values.push(row.blob ?? null);
+			insert.run(...values);
+		}
+	} finally {
+		db.close();
+	}
+}
+
+function withDb<T>(filePath: string, read: (db: DatabaseSync) => T): T {
+	const db = new DatabaseSync(filePath, { readOnly: true });
+	try {
+		return read(db);
+	} finally {
+		db.close();
+	}
+}
+
+function originalRows(filePath: string): Record<string, unknown>[] {
+	return withDb(
+		filePath,
+		(db) =>
+			db
+				.prepare(
+					"SELECT file_path, label, model, vector, embedding_input_hash FROM index_rows ORDER BY file_path, label, model",
+				)
+				.all() as Record<string, unknown>[],
+	);
+}
+
+function blobColumn(filePath: string): Record<string, unknown> | undefined {
+	return withDb(filePath, (db) =>
+		(db.prepare("PRAGMA table_info(index_rows)").all() as Record<string, unknown>[]).find(
+			(column) => column.name === "vector_blob",
+		),
+	);
+}
+
+function blobHex(filePath: string, rowPath: string): string | null {
+	return withDb(filePath, (db) => {
+		const row = db.prepare("SELECT vector_blob FROM index_rows WHERE file_path = ?").get(rowPath) as {
+			vector_blob: unknown;
+		};
+		if (row.vector_blob === null || row.vector_blob === undefined) return null;
+		return Buffer.from(row.vector_blob as Uint8Array).toString("hex");
+	});
+}
+
+function importMarker(filePath: string): Record<string, unknown> | undefined {
+	return withDb(
+		filePath,
+		(db) => db.prepare("SELECT * FROM import_marker WHERE id = 1").get() as Record<string, unknown> | undefined,
+	);
+}
+
+describe("compatible SQLite BLOB expansion", () => {
+	// claim: issue-181-SC-2/2/transactional-additive-backfill-preserves-originals
+	// claim text: expansion is transactional, additive, preserving, and backfilling without losing original rows, vectors, or metadata
+	// claim: issue-181-EXT-5/E2d/empty-vector-remains-zero-length
+	// claim text: an empty vector remains present with a zero-length derived value and no malformed-nonempty error
+	// claim: issue-181-BR-1/BVR-1/retention-metadata-markers-and-idempotence
+	// claim text: current values are untouched, missing or stale values are rebuilt, and originals, metadata, and import markers are preserved
+	it("adds nullable BLOB storage and backfills without changing originals or markers", () => {
+		const filePath = path.join(tempDir(), "derivative.sqlite");
+		createArtifact(filePath, [
+			{ filePath: "a", label: "prompt", model: "m", vector: "[1,-2.5,0.5]", hash: "hash-a" },
+			{ filePath: "b", label: "response", model: "m", vector: "[]" },
+			{ filePath: "c", label: "round", model: "other", vector: "[0.1]" },
+		]);
+		const beforeRows = originalRows(filePath);
+		const beforeMarker = importMarker(filePath);
+
+		const result = expandIndexSqliteArtifact(filePath);
+
+		expect(result).toMatchObject({ expanded: true, schemaAdded: true, updatedRows: 3 });
+		expect(blobColumn(filePath)).toMatchObject({ name: "vector_blob", type: "BLOB", notnull: 0 });
+		expect(originalRows(filePath)).toEqual(beforeRows);
+		expect(importMarker(filePath)).toEqual(beforeMarker);
+		expect(blobHex(filePath, "a")).toBe("0000803f000020c00000003f");
+		expect(blobHex(filePath, "b")).toBe("");
+		expect(decodeVectorBlob(bytes("cdcccc3d"))).toEqual([0.10000000149011612]);
+		expect(() => decodeVectorBlob(new Uint8Array([0, 0, 0]))).toThrow(/divisible by four/);
+		expect(Buffer.from(encodeVectorBlob([1, -2.5, 0.5])).toString("hex")).toBe("0000803f000020c00000003f");
+	});
+
+	// claim: issue-181-EXT-3/E2b/current-blobs-are-a-byte-identical-no-op
+	// claim text: a re-run with current derived values performs no work and leaves the artifact byte-identical
+	it("leaves a current expanded artifact byte-identical on a second run", () => {
+		const filePath = path.join(tempDir(), "current.sqlite");
+		createArtifact(
+			filePath,
+			[
+				{ filePath: "a", vector: "[1]", blob: bytes("0000803f") },
+				{ filePath: "b", vector: "[]", blob: new Uint8Array() },
+			],
+			true,
+		);
+		const before = fs.readFileSync(filePath);
+
+		const result = expandIndexSqliteArtifact(filePath);
+
+		expect(result).toMatchObject({ expanded: false, schemaAdded: false, updatedRows: 0 });
+		expect(fs.readFileSync(filePath)).toEqual(before);
+	});
+
+	// claim: issue-181-EXT-4/E2c/missing-and-stale-blobs-resynchronize-from-current-json
+	// claim text: missing and stale derived values are rebuilt from current JSON while current rows remain untouched
+	it("rebuilds missing and stale derived values while retaining current rows", () => {
+		const filePath = path.join(tempDir(), "resync.sqlite");
+		createArtifact(
+			filePath,
+			[
+				{ filePath: "a", vector: "[1,2]", blob: bytes("0000103f") },
+				{ filePath: "b", vector: "[3]", blob: null },
+				{ filePath: "c", vector: "[]", blob: bytes("00004040") },
+				{ filePath: "d", vector: "[1]", blob: bytes("0000803f") },
+			],
+			true,
+		);
+		const beforeRows = originalRows(filePath);
+		const currentBefore = blobHex(filePath, "d");
+
+		const result = expandIndexSqliteArtifact(filePath);
+
+		expect(result).toMatchObject({ expanded: true, schemaAdded: false, updatedRows: 3 });
+		expect(blobHex(filePath, "a")).toBe("0000803f00000040");
+		expect(blobHex(filePath, "b")).toBe("00004040");
+		expect(blobHex(filePath, "c")).toBe("");
+		expect(blobHex(filePath, "d")).toBe(currentBefore);
+		expect(originalRows(filePath)).toEqual(beforeRows);
+	});
+
+	// claim: issue-181-EXT-2/E2a/malformed-nonempty-vector-rolls-back-completely
+	// claim text: a malformed nonempty vector rolls back the schema and every derived update without changing the source
+	it("rolls back the schema and every derived update for a malformed nonempty vector", () => {
+		const filePath = path.join(tempDir(), "malformed.sqlite");
+		createArtifact(filePath, [
+			{ filePath: "a", vector: "[1]" },
+			{ filePath: "b", vector: "[1, not-json]" },
+		]);
+		const before = fs.readFileSync(filePath);
+		const beforeRows = originalRows(filePath);
+
+		expect(() => expandIndexSqliteArtifact(filePath)).toThrow(/malformed nonempty vector/);
+
+		expect(fs.readFileSync(filePath)).toEqual(before);
+		expect(originalRows(filePath)).toEqual(beforeRows);
+		expect(blobColumn(filePath)).toBeUndefined();
+	});
+
+	// claim: issue-181-EXT-11/E4c/concurrent-commit-is-preserved-and-retried
+	// claim text: a writer committed during expansion is preserved and expansion retries against the current state
+	it("re-reads and retries when a writer commits during expansion", () => {
+		const filePath = path.join(tempDir(), "concurrent.sqlite");
+		createArtifact(filePath, [
+			{ filePath: "a", label: "prompt", model: "m", vector: "[1]" },
+			{ filePath: "b", label: "response", model: "m", vector: "[]" },
+		]);
+		const writer = new DatabaseSync(filePath);
+		try {
+			const result = expandIndexSqliteArtifact(filePath, {
+				beforeWrite: () => {
+					writer.exec("UPDATE index_rows SET vector = '[9,8]' WHERE file_path = 'a'");
+					writer.exec(
+						"INSERT INTO index_rows (file_path, label, model, vector, embedding_input_hash) VALUES ('c', 'prompt', 'm', '[4]', NULL)",
+					);
+				},
+			});
+
+			expect(result.retries).toBeGreaterThan(0);
+			expect(originalRows(filePath)).toEqual(
+				expect.arrayContaining([
+					expect.objectContaining({ file_path: "a", vector: "[9,8]" }),
+					expect.objectContaining({ file_path: "c", vector: "[4]" }),
+				]),
+			);
+			expect(blobHex(filePath, "a")).toBe("0000104100000041");
+			expect(blobHex(filePath, "b")).toBe("");
+			expect(blobHex(filePath, "c")).toBe("00008040");
+		} finally {
+			writer.close();
+		}
+	});
+});
