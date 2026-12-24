@@ -51,6 +51,24 @@ export function assertSqliteDerivativeDisjoint(derivativePath: string, artifactP
 	}
 }
 
+const FINGERPRINT_CHUNK_BYTES = 8 * 1024 * 1024;
+
+function fileDigest(filePath: string, fsImpl: typeof fs): string {
+	const fd = fsImpl.openSync(filePath, "r");
+	try {
+		const hash = createHash("sha256");
+		const chunk = Buffer.allocUnsafe(FINGERPRINT_CHUNK_BYTES);
+		for (;;) {
+			const bytesRead = fsImpl.readSync(fd, chunk, 0, chunk.length, null);
+			if (bytesRead <= 0) break;
+			hash.update(chunk.subarray(0, bytesRead));
+		}
+		return hash.digest("hex");
+	} finally {
+		fsImpl.closeSync(fd);
+	}
+}
+
 /**
  * Hash the source data files, not the shared-memory file: opening a WAL
  * database read-only may update SHM without changing any committed row.
@@ -60,8 +78,7 @@ function sourceFingerprint(sourcePath: string, fsImpl: typeof fs): string {
 		.map((suffix) => {
 			const filePath = `${sourcePath}${suffix}`;
 			if (!fsImpl.existsSync(filePath)) return `${suffix}:missing`;
-			const digest = createHash("sha256").update(fsImpl.readFileSync(filePath)).digest("hex");
-			return `${suffix}:${digest}`;
+			return `${suffix}:${fileDigest(filePath, fsImpl)}`;
 		})
 		.join("|");
 }
