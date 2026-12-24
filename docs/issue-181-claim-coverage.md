@@ -7,8 +7,14 @@ non-behavioral claims. The focused executable audits full `scenario:`
 continuation blocks against the realizing test title, scenario name, and
 falsifier/assertion anchors. Legacy blocks are reported separately as
 `INSPECTION_ONLY_LEGACY_BLOCKS`; semantic Given/When/Then-to-assertion walks
-are inspection evidence, not automated proof. The staging feature remains in
-`.todo/specs/issue-181.feature` and is not a committed claim record.
+are inspection evidence, not automated proof. The committed claim blocks below
+are the durable claim record.
+
+A repository-wide claim grep also resolves five remediation claim families
+added after the groomed traceability: EXT-13 (derivative aliases), EXT-14
+(rowid-aware revalidation), EXT-15 (backlog outcomes), EXT-16 (atomic
+migration reports), and EXT-17 (atomic acceptance reports). They are additional
+remediation evidence, not silently reclassified as groomed claims.
 
 | Claim | Committed claim block |
 |---|---|
@@ -36,6 +42,16 @@ are inspection evidence, not automated proof. The staging feature remains in
 | issue-181-BR-3 | `scripts/issue-181-acceptance.test.ts` — `issue-181-BR-3/BVR-3/concurrency-failure-and-rollback` |
 | issue-181-BR-4 | `scripts/issue-181-acceptance.test.ts` — `issue-181-BR-4/BVR-4/q4b-and-frozen-eval` |
 
+### Additional remediation claim blocks
+
+| Claim | Committed claim block |
+|---|---|
+| issue-181-EXT-13 | `lib/index-sqlite-copy.test.ts` — `issue-181-EXT-13/E4/copy-rejects-artifact-aliases`; `scripts/migrate.test.ts` — `issue-181-EXT-13/E4/cli-rejects-own-foreign-artifact-aliases` |
+| issue-181-EXT-14 | `lib/index-sqlite-migrate.test.ts` — `issue-181-EXT-14/E4d/rowid-reordering-triggers-expansion-retry`; `scripts/migrate.test.ts` — `issue-181-EXT-14/E4d/cli-rowid-reordering-revalidates-source` |
+| issue-181-EXT-15 | `lib/foreign-backlog.test.ts` — `issue-181-EXT-15/E4a/clear-only-completed-own-entry`; `lib/script-config.test.ts` — `issue-181-EXT-15/E4b/transient-report-preserves-backlog`; `scripts/migrate.test.ts` — `issue-181-EXT-15/E4c/rehearsal-preserves-backlog`, `issue-181-EXT-15/E4d/invalid-apply-preserves-backlog`, `issue-181-EXT-15/E4e/failed-verification-preserves-backlog`, and `issue-181-EXT-15/E4f/successful-apply-clears-own-only` |
+| issue-181-EXT-16 | `scripts/migrate.test.ts` — `issue-181-EXT-16/E3b/post-commit-report-and-cleanup-failure` |
+| issue-181-EXT-17 | `scripts/issue-181-acceptance.test.ts` — `issue-181-EXT-17/E5b/atomic-report-snapshots` |
+
 ## Evidence boundaries
 
 - The executable audit checks the declared full-scenario rules and their
@@ -53,7 +69,7 @@ are inspection evidence, not automated proof. The staging feature remains in
 | Claim | Disposition |
 |---|---|
 | issue-181-BR-5 | Process gate, not runtime behavior: neither a PR merge nor this change approves live apply; the tail account must state that explicitly. |
-| issue-181-BR-6 | Developer quality gate: the required final `npm run verify` and diff checks are run for unit-008. |
+| issue-181-BR-6 | Developer quality gate: the required final `npm run verify && git diff --check && git diff --cached --check` is run for unit-007. |
 | issue-181-DATA-1 | Internal codec contract, not an operator behavior claim: unit-002's committed migration tests check nullable BLOB storage, zero-length empty values, little-endian float32 lanes, and malformed-byte rejection. |
 | issue-181-GUAR | Value statement rather than a separate runtime claim: its observable components are SC-6 JSON-authoritative mixed reads and SC-7 separately approved expansion. |
 
@@ -62,11 +78,12 @@ are inspection evidence, not automated proof. The staging feature remains in
 - Decision 033 receives only the temporary Issue #181 dual-format,
   JSON-authoritative amendment; its ownership, discovery, recovery, and
   scoring invariants remain unchanged.
-- The durable unit-001/003/006/007 findings are promoted as proposed decision
-  035: consistent derivatives, rehearsal-first approval, mixed-schema dual
-  writes and resynchronization, foreign read-only behavior, and offline
-  acceptance gating.
-- The unit-004/005/006 decisions preserve decisions 005/006/007/013/015/023/
+- The durable remediation findings are promoted as proposed decision 035:
+  consistent and alias-safe derivatives, bounded and rowid-aware revalidation,
+  rehearsal-first approval, mixed-schema dual writes and resynchronization,
+  outcome-correct backlog handling, atomic reports, foreign read-only behavior,
+  and offline acceptance gating.
+- The unit-004/006/009 decisions preserve decisions 005/006/007/013/015/023/
   024/025/032; no scope-lock invariant is changed.
 - The unit-007 fixture name `issue-181-parity-v1` and base revision
   `763ae0bc71169f51ede7b4dc601c303fb6bade43` are recorded in the committed
@@ -75,8 +92,10 @@ are inspection evidence, not automated proof. The staging feature remains in
 ## Accepted risks and tail-account inputs
 
 - No live database apply, BLOB-authoritative production read path, JSON
-  retirement, Issue #182 implementation, push, PR, or merge is performed by
-  unit-008. A rehearsal or merge is not live approval.
+  retirement, or Issue #182 implementation is performed or approved by unit-007.
+  Unit-008 remains a separately gated remote-transition unit; unit-007 performs
+  no push, PR comment, or other remote transition. A rehearsal, push, PR comment,
+  or merge is not live apply approval.
 - The committed acceptance evidence is an offline named-fixture probe, not a
   live production-corpus or live-database certification. Its maximum decoded
   BLOB paired cosine drift is `9.536742839877377e-9`; Q4-B admission changed
@@ -92,10 +111,17 @@ are inspection evidence, not automated proof. The staging feature remains in
 
 ## Estimate versus actual
 
-The planning estimate was approximately 16 files and 800–1,200 changed lines.
-The implementation before this documentation unit had 18 files, 3,196
-insertions, and 26 deletions. Including unit-008, the complete branch-to-index
-diff is 23 files, 3,425 insertions, and 31 deletions. The estimate was therefore
-exceeded in both file count and changed-line count, with the additional surface
-confined to the approved migration, compatibility, acceptance, and documentation
-work. The required final gate is `npm run verify && git diff --check`.
+The plan's recorded estimate was 19 existing files and approximately 1,300
+changed lines. At the unit-007 starting commit `0149a8f6c28db91432840937ffc2c73b4795c625`,
+the external `git diff --shortstat 763ae0bc71169f51ede7b4dc601c303fb6bade43..0149a8f6c28db91432840937ffc2c73b4795c625`
+reported `30 files changed, 5007 insertions(+), 46 deletions(-)`; excluding the
+script-owned plan file, it reported `29 files changed, 4846 insertions(+), 46
+deletions(-)`. The actual starting diff therefore exceeded the estimate in both
+file count and changed-line count. The earlier draft's 16-file/800–1,200-line
+and 23-file/3,425-line figures did not describe this starting diff and are
+superseded by these measurements.
+
+Unit-007 is limited to documentation and generated-report reconciliation. Its
+final tracked diff, including the script-owned completion mark, is measured at
+the unit commit. The required final gate is
+`npm run verify && git diff --check && git diff --cached --check`.
