@@ -77,8 +77,13 @@ function measurePeakRss(source: string, derivative: string): number {
 }
 
 describe("consistent SQLite derivative copying", () => {
-	// claim: issue-181-EXT-1/E1a/consistent-copy-includes-committed-wal-and-aborts-unsafe-source
-	// claim text: a derivative contains every committed source row including WAL-only commits, while copy failure, a busy source, or a source change aborts without leaving a derivative or modifying the source
+	// claim: issue-181-EXT-1/E1a/includes-committed-wal-rows-and-leaves-the-source-bytes-unchanged
+	// claim text: a derivative includes every committed source row, including WAL-only commits, without changing the source
+	// scenario: Scenario: Copy a consistent derivative with committed WAL rows
+	//   Given an own artifact with committed rows in its WAL
+	//   When derivative creation is attempted
+	//   Then the derivative contains every committed source row
+	//   And the source artifact remains unchanged
 	it("includes committed WAL rows and leaves the source bytes unchanged", () => {
 		const dir = tempDir();
 		const source = path.join(dir, "source.sqlite");
@@ -106,6 +111,13 @@ describe("consistent SQLite derivative copying", () => {
 		}
 	});
 
+	// claim: issue-181-EXT-1/E1a/aborts-and-removes-the-derivative-when-the-source-changes-during-copying
+	// claim text: a source change during copying aborts without leaving a derivative or modifying the source
+	// scenario: Scenario: Abort when derivative copying is unsafe
+	//   Given a source change during copying
+	//   When derivative creation is attempted
+	//   Then the attempt aborts and requests a fresh derivative
+	//   And the source artifact remains unchanged
 	it("aborts and removes the derivative when the source changes during copying", () => {
 		const dir = tempDir();
 		const source = path.join(dir, "source.sqlite");
@@ -131,6 +143,13 @@ describe("consistent SQLite derivative copying", () => {
 		}
 	});
 
+	// claim: issue-181-EXT-1/E1a/aborts-a-busy-source-without-leaving-a-derivative
+	// claim text: a busy source aborts without leaving a derivative or modifying the source
+	// scenario: Scenario: Abort when derivative copying is unsafe
+	//   Given a busy source
+	//   When derivative creation is attempted
+	//   Then the attempt aborts and requests a fresh derivative
+	//   And the source artifact remains unchanged
 	it("aborts a busy source without leaving a derivative", () => {
 		const dir = tempDir();
 		const source = path.join(dir, "source.sqlite");
@@ -150,6 +169,13 @@ describe("consistent SQLite derivative copying", () => {
 		}
 	});
 
+	// claim: issue-181-EXT-1/E1a/aborts-a-copy-failure-and-requests-a-fresh-derivative
+	// claim text: a copy failure aborts and requests a fresh derivative without modifying the source
+	// scenario: Scenario: Abort when derivative copying is unsafe
+	//   Given a copy failure
+	//   When derivative creation is attempted
+	//   Then the attempt aborts and requests a fresh derivative
+	//   And the source artifact remains unchanged
 	it("aborts a copy failure and requests a fresh derivative", () => {
 		const dir = tempDir();
 		const source = path.join(dir, "source.sqlite");

@@ -161,8 +161,13 @@ describe("compatible SQLite BLOB expansion", () => {
 	// claim text: expansion is transactional, additive, preserving, and backfilling without losing original rows, vectors, or metadata
 	// claim: issue-181-EXT-5/E2d/empty-vector-remains-zero-length
 	// claim text: an empty vector remains present with a zero-length derived value and no malformed-nonempty error
-	// claim: issue-181-BR-1/BVR-1/retention-metadata-markers-and-idempotence
-	// claim text: current values are untouched, missing or stale values are rebuilt, and originals, metadata, and import markers are preserved
+	// claim: issue-181-BR-1/BVR-1/adds-nullable-blob-storage-and-backfills-without-changing-originals-or-markers
+	// claim text: initial backfill preserves every original row, vector, metadata field, and import marker
+	// scenario: Scenario: Expand a derivative without losing source data
+	//   Given a derivative containing healthy historical rows and metadata
+	//   When transactional expansion runs
+	//   Then verification reports complete retention of every original row and vector
+	//   And the original payloads and metadata remain unchanged
 	it("adds nullable BLOB storage and backfills without changing originals or markers", () => {
 		const filePath = path.join(tempDir(), "derivative.sqlite");
 		createArtifact(filePath, [
@@ -188,6 +193,13 @@ describe("compatible SQLite BLOB expansion", () => {
 
 	// claim: issue-181-EXT-3/E2b/current-blobs-are-a-byte-identical-no-op
 	// claim text: a re-run with current derived values performs no work and leaves the artifact byte-identical
+	// claim: issue-181-BR-1/BVR-1/leaves-a-current-expanded-artifact-byte-identical-on-a-second-run
+	// claim text: current derived values are untouched and a repeated expansion performs no work or byte change
+	// scenario: Scenario: No-op when an expansion is already current
+	//   Given an artifact whose derived representations are all current
+	//   When the approved expansion runs again
+	//   Then the run reports no work
+	//   And the artifact remains byte-identical
 	it("leaves a current expanded artifact byte-identical on a second run", () => {
 		const filePath = path.join(tempDir(), "current.sqlite");
 		createArtifact(
@@ -208,6 +220,13 @@ describe("compatible SQLite BLOB expansion", () => {
 
 	// claim: issue-181-EXT-4/E2c/missing-and-stale-blobs-resynchronize-from-current-json
 	// claim text: missing and stale derived values are rebuilt from current JSON while current rows remain untouched
+	// claim: issue-181-BR-1/BVR-1/rebuilds-missing-and-stale-derived-values-while-retaining-current-rows
+	// claim text: missing and stale values are rebuilt from current originals while original rows and metadata remain intact
+	// scenario: Scenario: Resynchronize missing or stale derived values
+	//   Given missing or stale derived values and current original payloads
+	//   When the separately approved migration path runs
+	//   Then the derived values are rebuilt from the current originals
+	//   And verification reports the artifact current
 	it("rebuilds missing and stale derived values while retaining current rows", () => {
 		const filePath = path.join(tempDir(), "resync.sqlite");
 		createArtifact(

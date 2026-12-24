@@ -237,6 +237,12 @@ describe("standing migration rehearsal and approval gate", () => {
 		}
 	});
 
+	// claim: issue-181-SC-7/5/refuses-live-apply-without-separate-explicit-approval
+	// claim text: live expansion requires separate explicit approval and leaves the source unchanged when approval is missing
+	// scenario: Scenario: Apply a separately approved expansion - unapproved attempt
+	//   Given a passing rehearsal and an own artifact
+	//   When live apply is requested without explicit approval
+	//   Then apply is blocked and the source artifact remains unchanged
 	it("refuses live apply without separate explicit approval", async () => {
 		const config = testConfig(tempDir());
 		createOwnArtifact(config);
@@ -252,9 +258,14 @@ describe("standing migration rehearsal and approval gate", () => {
 		expect(fs.readFileSync(source)).toEqual(before);
 	});
 
-	// claim: issue-181-EXT-7/E2e/foreign-artifact-read-only-and-advisory-backlog
-	// claim text: migration leaves a foreign artifact byte-identical, reports its owner and row count, records advisory backlog work, and never lets backlog failure fail the own-artifact operation
-	// scenario: migration runs with a foreign artifact and an unusable advisory backlog
+	// claim: issue-181-EXT-7/E2e/reports-foreign-ownership-and-rows-without-modifying-the-foreign-artifact
+	// claim text: migration leaves a foreign artifact byte-identical and reports its owner, row count, and advisory backlog work
+	// scenario: Scenario: Leave a foreign artifact unchanged during migration
+	//   Given an artifact owned by another host and a usable advisory backlog
+	//   When migration runs
+	//   Then the foreign artifact remains byte-identical
+	//   And its owner and row count are reported
+	//   And outstanding work is recorded through the advisory backlog
 	it("reports foreign ownership and rows without modifying the foreign artifact", async () => {
 		const config = testConfig(tempDir());
 		createOwnArtifact(config);
@@ -275,6 +286,13 @@ describe("standing migration rehearsal and approval gate", () => {
 		);
 	});
 
+	// claim: issue-181-EXT-7/E2e/keeps-backlog-failures-advisory
+	// claim text: an unusable advisory backlog does not fail the own-artifact operation or approved apply
+	// scenario: Scenario: Leave a foreign artifact unchanged during migration
+	//   Given an artifact owned by another host and an unusable advisory backlog
+	//   When migration and an approved apply run
+	//   Then a backlog failure does not fail the own-artifact operation
+	//   And only the owner can apply expansion to that artifact
 	it("keeps backlog failures advisory", async () => {
 		const config = testConfig(tempDir());
 		createOwnArtifact(config);
@@ -340,6 +358,13 @@ describe("standing migration rehearsal and approval gate", () => {
 	// claim: issue-181-EXT-15/E4f/successful-apply-clears-own-only
 	// claim text: only a successful approved live apply clears the completed own backlog entry and preserves unrelated pending entries
 	// scenario: an approved live expansion completes with own and unrelated pending entries
+	// claim: issue-181-SC-7/5/clears-only-the-completed-own-backlog-entry-after-successful-approved-apply
+	// claim text: an approved live expansion changes only the approved own artifact and preserves unrelated pending work
+	// scenario: Scenario: Apply a separately approved expansion - approved artifact
+	//   Given a passing rehearsal and explicit operator approval for one own artifact
+	//   When the live-apply path runs against that approved artifact
+	//   Then only the approved artifact changes
+	//   And unrelated pending work remains intact
 	it("clears only the completed own backlog entry after successful approved apply", async () => {
 		const config = testConfig(tempDir());
 		createOwnArtifact(config);

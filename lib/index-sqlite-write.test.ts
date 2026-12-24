@@ -328,10 +328,12 @@ describe("compatible expanded own-artifact writes (issue #181)", () => {
 		}
 	}
 
-	// claim: issue-181-SC-4/4/expanded-own-artifact-append-upsert-dual-write
+	// claim: issue-181-SC-4/4/writes-original-and-derived-values-for-expanded-appends-and-upserts
 	// claim text: append and upsert through an expanded own artifact commit the original JSON and its derived BLOB together
-	// claim: issue-181-EXT-9/E4a/old-schema-and-atomic-dual-write-compatibility
-	// claim text: old own artifacts remain JSON-only and a failed derived write leaves the prior committed state intact
+	// scenario: Scenario: Append or upsert through an expanded own artifact
+	//   Given deployed code and an expanded own artifact
+	//   When a round embedding is appended or upserted
+	//   Then subsequent reads and expansion verification observe the same committed vector
 	it("writes original and derived values for expanded appends and upserts", () => {
 		expandWithInitialRow();
 
@@ -352,6 +354,13 @@ describe("compatible expanded own-artifact writes (issue #181)", () => {
 		expect(countIndexSqliteRows(artifact())).toBe(2);
 	});
 
+	// claim: issue-181-EXT-9/E4a/keeps-an-old-schema-own-artifact-json-only-without-implicit-alter
+	// claim text: an old own artifact remains JSON-only without an implicit schema alteration
+	// scenario: Scenario: Continue using an unexpanded own artifact after deployment
+	//   Given deployed code and an own artifact that has not been expanded
+	//   When reads and writes run
+	//   Then existing behavior continues without automatic expansion
+	//   And no format error is produced
 	it("keeps an old-schema own artifact JSON-only without implicit ALTER", () => {
 		appendIndexRowToSqlite(tempDir, { filePath: "old.json:prompt", vector: [1, 2], model: "m1" }, opts);
 
@@ -359,6 +368,12 @@ describe("compatible expanded own-artifact writes (issue #181)", () => {
 		expect(readIndexSqliteRows(artifact())).toEqual([{ filePath: "old.json:prompt", vector: [1, 2], model: "m1" }]);
 	});
 
+	// claim: issue-181-EXT-9/E4a/rolls-back-the-original-payload-when-the-derived-write-fails
+	// claim text: a failed derived write leaves the prior committed original payload intact
+	// scenario: Scenario: Append or upsert through an expanded own artifact
+	//   Given deployed code and an expanded own artifact
+	//   When a derived write fails during an upsert
+	//   Then the previous committed state remains intact
 	it("rolls back the original payload when the derived write fails", () => {
 		expandWithInitialRow();
 		const before = storedRow();
