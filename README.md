@@ -274,7 +274,7 @@ Semblr stores conversation data in two areas, both outside the project tree so t
 | File | Purpose |
 |---|---|
 | `<id>.json` | A single round: user prompt, full assistant response, tool call metadata |
-| `index.<hostId>.sqlite` | This host's own SQLite embedding-index artifact — one row per embedding: round file path, label (`prompt`/`response`/`round`/`summary`), embedding model, vector (JSON text), and embedding-input hash |
+| `index.<hostId>.sqlite` | This host's own SQLite embedding-index artifact — one row per embedding: round file path, label (`prompt`/`response`/`round`/`summary`), embedding model, authoritative vector (JSON text), optional derived `vector_blob`, and embedding-input hash |
 | `index.csv` | Legacy single-file CSV index — imported and converted into `index.<hostId>.sqlite` on the first write by a host that has no SQLite artifact of its own, then renamed to `index.csv.converted`; until then it is invisible to SQLite-era reads (the importer is the only CSV reader) |
 
 Round IDs are content-addressed (MD5 of `userPrompt + responseSequence`), so re-indexing is idempotent — same content produces the same file.
@@ -283,8 +283,8 @@ Round IDs are content-addressed (MD5 of `userPrompt + responseSequence`), so re-
 
 The vector index is a **set of per-host SQLite artifacts**, not one shared file, so a rounds directory shared (or synced) across hosts never has two writers fighting over one artifact:
 
-- **Layout:** one artifact per host — `index.<hostId>.sqlite` sits next to the round files in the rounds directory. The host id lives in the filename. Each artifact is a SQLite database with an `index_rows` table (primary key: file path + label + model) and the `sqlite-vec` extension loaded at open time; vectors are stored as JSON text.
-- **Writes stay on the host's own artifact.** Live appends, the `just index` sweep/compaction, and the index-rewriting maintenance scripts all write to `index.<hostId>.sqlite` only. A foreign artifact is never rewritten — it is opened read-only (SQLite `?mode=ro`), and its rows are reported rather than touched.
+- **Layout:** one artifact per host — `index.<hostId>.sqlite` sits next to the round files in the rounds directory. The host id lives in the filename. Each artifact is a SQLite database with an `index_rows` table (primary key: file path + label + model) and the `sqlite-vec` extension loaded at open time; authoritative vectors are stored as JSON text. The temporary Issue #181 stage may add a nullable derived `vector_blob BLOB` column to expanded artifacts.
+- **Writes stay on the host's own artifact.** Live appends, the `just index` sweep/compaction, and the index-rewriting maintenance scripts all write to `index.<hostId>.sqlite` only. Expanded own artifacts dual-write the original JSON vector and its derived BLOB on append/upsert, rewrite, adoption, and recovery; unexpanded artifacts remain JSON-only and are not implicitly altered. A foreign artifact is never rewritten — it is opened read-only (SQLite `?mode=ro`), and its rows are reported rather than touched.
 - **The host id is env-var only.** The artifact name comes from the resolved host id: the `SEMBLR_HOST_ID` env var when set, otherwise `os.hostname()`. Nothing is persisted on disk (PR!151 F2): the id is recomputed on every run, so it always tracks the machine's current identity — set `SEMBLR_HOST_ID` explicitly if a host's artifact must survive a machine rename or container recreation.
 - **Reads use the merged artifact set.** Startup loading, the TUI round count, search retrieval, the pending-embedding predicate, the sweep's "already indexed" checks, and the read-only scripts iterate every SQLite artifact in the directory, sorted for deterministic merge order. An empty artifact set is an empty index, not an error.
 - **Migration from legacy CSV — import-on-first-write:** on the first write by a host that has no SQLite artifact of its own, a legacy `index.csv` (or the CSV-format `index.<hostId>` shard) is imported row-for-row into the new artifact — exactly once, race-safe (an `import_marker` row written in the same transaction; concurrent writers serialize and the loser skips once the winner commits within the loser's 30 s busy timeout — beyond that bound the loser's write fails with SQLITE_BUSY after the stall, still exactly once) — and the CSV is then renamed out of the read path (`index.csv` → `index.csv.converted`). The CSV stays byte-identical until the import commits. Once the host's SQLite artifact exists and carries its `import_marker` row it wins; a healthy but unmarked artifact falls through to the import path so a stranded legacy corpus is recovered (PR-174 R2.F1). No code path reads the CSV again in steady state (the importer is the only surviving CSV parser).
@@ -294,6 +294,26 @@ The vector index is a **set of per-host SQLite artifacts**, not one shared file,
 - **Staleness is decided per artifact on the write side.** The `just index` sweep replaces a stale row in the host's *own* artifact even when another artifact holds a current-model row for the same suffix: a foreign artifact is read-only for this host, so nobody else would ever replace that row. The start-up pending predicate keeps its cross-artifact meaning (a round covered by current-model rows anywhere is not pending), so startup never re-embeds in a loop. A stale row in a *foreign* artifact stays there until the host that owns it runs the sweep.
 - **The outstanding foreign-artifact backlog is recorded.** A rewrite script rewrites the host's own artifact only, so the rows a foreign artifact holds are updated when that host runs the same script. The one-line notice printed at the end of the rewrite is transient, so the outstanding work is also recorded in `index.backlog.json` next to the artifacts: one entry per (script, foreign artifact) with the artifact name, its row count and the round files it references. The host that owns an artifact clears its own entry by running the script it was waiting for; the backlog file is advisory state — a failed write never breaks the rewrite.
 - **Caveats:** the first-write import of a legacy CSV is a race between hosts, but it is serialized by the database — one host wins the claim, the other skips the import and starts with its own artifact. A legacy CSV that no host has converted yet is invisible to SQLite-era reads until its owning host's first write converts it.
+
+### Compatible BLOB expansion and `just migrate`
+
+Issue #181 temporarily supports additive BLOB expansion while JSON remains authoritative. This is a compatibility stage, not a BLOB-authoritative format switch.
+
+```bash
+# Default: create a consistent derivative, expand and verify it, and report the result.
+just migrate
+
+# Separate explicit live approval for exactly one own artifact.
+just migrate --apply --approve /path/to/rounds/index.<hostId>.sqlite
+```
+
+- **Derivative creation:** migration copies the own artifact with SQLite's consistent derivative mechanism, including committed WAL rows. A busy source, a source change during copying, or a copy failure aborts the attempt, removes the partial derivative, and requests a fresh derivative; the source is not modified. `just snapshot` uses the same derivative copying for SQLite artifacts in evaluation snapshots.
+- **Rehearsal:** the default `just migrate` run expands and verifies only a run-local derivative. Verification covers original-row retention, dimensions, metadata/import markers, empty and malformed vectors, and production-query parity; the JSON report names the derivative and report paths. A failed verification discards the derivative and blocks live apply and the later format switch.
+- **Separate live approval:** a passing rehearsal, a PR merge, or this documentation change does not approve a live write. Live apply requires the separate `--apply --approve <own-artifact>` invocation above, and approval must name exactly the current host's own artifact. No live apply is performed by this change.
+- **Mixed deployment:** old and expanded artifacts can be read together. Production row, round, merged full-row, ranking, and filtering paths use the current original JSON `vector`; derived BLOBs are used only by migration verification and offline parity probes. Expanded own artifacts dual-write both representations, while unexpanded artifacts continue without implicit `ALTER TABLE`.
+- **Stale resynchronization:** a pre-expand JSON-only writer can leave a derived value missing or stale. Reads still use the latest committed JSON; an approved migration rebuilds missing/stale derived values from that JSON, leaves current values untouched, and makes an already-current run a byte-identical no-op.
+- **Foreign owners:** migration and own-artifact writes never modify another host's artifact. Foreign artifacts are read-only, their owner and row count are reported, and outstanding work is recorded in the advisory `index.backlog.json`; a backlog failure does not fail the own-artifact operation. Only the owning host can approve and apply expansion to its artifact.
+- **Later switch:** BLOB-authoritative production reads, JSON removal, and Issue #182 remain out of scope. The offline named-fixture acceptance report in `docs/eval/issue-181-acceptance.md` records the parity, Q4-B boundary, failure-atomicity, and frozen-eval evidence required before any later switch.
 
 ### Recovery lifecycle (backfill)
 
@@ -406,6 +426,11 @@ Pi stores session data as JSONL files in its session directory. Each line is a J
 # Bulk-index all historical sessions
 just index
 
+# Rehearse compatible SQLite BLOB expansion on a consistent derivative
+just migrate
+# Live apply requires separate exact per-artifact approval (not granted by a rehearsal)
+just migrate --apply --approve /path/to/rounds/index.<hostId>.sqlite
+
 # Index a single session file
 just digest-session path/to/session.jsonl
 
@@ -438,6 +463,8 @@ CREATE TABLE index_rows (
 );
 ```
 
+Unexpanded artifacts use the schema above. During the temporary Issue #181 stage, expanded artifacts add a nullable `vector_blob BLOB`: `NULL` means not backfilled, an empty JSON vector has a zero-length derived value, and each nonempty vector is encoded as consecutive little-endian float32 lanes. Production reads, ranking, and full-row paths continue to use the authoritative JSON `vector`; the derived BLOB is for migration verification and offline parity probes.
+
 The `sqlite-vec` extension is loaded at open time, and retrieval pushes vector distance into SQL (`vec_distance_cosine`, filter-then-rank: model, dimension, and dedupe filters run in SQL, ranking and `LIMIT` in SQL). The primary key is the idempotency guard: a re-append of the same file path, label, and model upserts the existing row instead of creating a duplicate. Each round produces two rows: one for the prompt embedding and one for the clipped-response embedding. The combined prompt+response embedding is stored in the round JSON file for grouping, not in the index artifact. The vector dimensions match the configured embedding model (1536 for the default `openai/text-embedding-3-small`). Legacy two-column rows without a model column are imported as model-less rows and are assumed to use the current configured embedding model. `just index` rewrites the `:prompt`/`:response` rows of rounds that were explicitly embedded with a different model so the index converges to the configured model. A row it cannot reproduce — a legacy `:round` row, or a `:summary` row whose summary is no longer derivable — is reported and preserved with its original model rather than re-stamped, because a vector computed by one model must never be relabelled as another and scored against a current-model query. Such a row does not force a reindex: the round is left alone if its forcing rows (`:prompt` where the prompt survives the short-prompt drop, and `:response`) are already current. The same forcing-row rule drives the start-up pending count, so the sweep and startup classify a round alike. A short-prompt round produces no `:prompt` row, so an old-model `:prompt` row on such a round is preserved as an orphan and never re-flags it (except when the artifact is discarded as corrupt — orphan rows are then forfeited, the accepted R1.F1 exception). Cosine similarity is used for retrieval. Writes are transactional: an interrupted write leaves the store at the last committed state, and a corrupt or unreadable artifact is discarded and rebuilt forward from the scan register — the artifact is never treated as truth.
 
 Semblr also maintains `index.bm25.<hostId>.json` beside the index artifacts. It stores a local BM25 keyword index over each round's prompt, response, and tool text. Retrieval fuses semantic cosine score with normalized BM25 score using `SEMBLR_HYBRID_SEMANTIC_WEIGHT` / `hybridSemanticWeight` (default `0.7`). Run `just rebuild-bm25` to recreate it from existing round files without calling the embedding API.
@@ -465,6 +492,7 @@ Semblr currently sends OpenAI-compatible embedding requests to a configured HTTP
 The multi-host artifact layout (see [Multi-host artifact layout](#multi-host-artifact-layout)) has boundaries that are not bugs to be fixed in place — they are the current edges of the model. The still-open limitations are listed below; issue-tracked limitations link to the [project issue tracker](https://github.com/vhallac/semblr/issues). This section is the single in-repository reference.
 
 - **Unconverted legacy `index.csv`.** A host that already owns a SQLite artifact never looks at legacy CSV files, so a rounds directory whose only index is a legacy `index.csv` presents an empty index until a first write imports and converts it (the importer is the only surviving CSV reader). The converted file (`index.csv.converted`) stays on disk as a post-conversion marker; it is no longer readable as an index.
+- **Temporary dual-format stage (Issue #181).** Expanded artifacts may contain derived BLOBs, but production reads remain JSON-authoritative and old artifacts remain supported. A pre-expand writer can leave stale or missing derived values; an approved migration must resynchronize them before any later format switch. No live apply, BLOB-authoritative read path, JSON retirement, or Issue #182 implementation is approved by this stage.
 - **Foreign query embeddings in injection.** When the merged artifact set contains rows from a host configured with a different embedding model, the automatic injection path embeds its derived query text once per foreign model per prompt (the configured model's query vector is cached regardless) and reuses the cached vectors for the rest of the prompt cycle; a foreign model whose query embedding is rejected is retried on the next pass for the same prompt. Rows whose vector dimension does not match the query vector are skipped, never scored in an incompatible space. The residual cost is bounded API calls per prompt, not per row.
 
 ## Quick Start
@@ -504,6 +532,8 @@ just query "what did we discuss about caching"
 │   ├── embedding-client.ts        # Provider-aware embedding client
 │   ├── index-shards.ts             # Index shard naming vocabulary (legacy + per-host names)
 │   ├── index-sqlite.ts             # Per-host SQLite artifact discovery and own-artifact resolution
+│   ├── index-sqlite-copy.ts        # Consistent SQLite derivative copying, including committed WAL
+│   ├── index-sqlite-migrate.ts     # BLOB codec, schema detection, and transactional expansion
 │   ├── index-sqlite-write.ts       # SQLite write path: upserts, wholesale rewrites, model-migration UPDATE
 │   ├── index-sqlite-query.ts       # SQLite read/query surfaces: merged read, push-down scoring, round grouping
 │   ├── index-sqlite-adopt.ts       # Legacy CSV adopt-and-convert importer (the sole surviving CSV parser)
@@ -526,8 +556,10 @@ just query "what did we discuss about caching"
 │   ├── prune-recovery-duplicates.ts # Prune duplicates from recovered rounds
 │   ├── rebuild-bm25.ts             # Rebuild the BM25 keyword index
 │   ├── snapshot.ts                 # Freeze rounds, index, and sessions for evaluation
+│   ├── migrate.ts                  # Derivative rehearsal and separately approved live expansion
+│   ├── issue-181-acceptance.ts     # Offline parity, Q4-B, and frozen-eval acceptance probes
 │   └── test-register-tool.ts       # Tool registration test harness
-├── docs/                         # (empty — extended docs not yet written)
+├── docs/                         # Evaluation and issue acceptance documentation
 ├── VISION.md                     # Full project vision, architecture, roadmap
 ├── AGENTS.md                     # Project context for AI agents
 ├── README.md                     # This file

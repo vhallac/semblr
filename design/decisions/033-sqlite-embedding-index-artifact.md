@@ -139,3 +139,35 @@ eval, import, and maintenance full-row paths are deferred for individual later
 treatment, while legacy adoption and BM25 remain out of scope. R9.F2 makes the
 inline own-artifact label guard metadata-only, removing the resolved inline
 full-row exception described above.
+
+## Temporary amendment (Issue #181 — dual-format JSON-authoritative stage)
+
+For Issue #181, an own SQLite artifact may additionally have a nullable
+`vector_blob BLOB` column. This supplements the schema above; it does not
+replace the authoritative JSON `vector` column or approve a later format
+switch.
+
+- **JSON remains authoritative.** Production reads, ranking, filtering, and
+  full-row paths use the current original JSON `vector` for both old and
+  expanded artifacts. BLOB ranking is confined to offline parity probes.
+- **Expanded own artifacts dual-write.** Append/upsert, wholesale rewrite,
+  legacy adoption, and recovery rebuild write the original JSON and derived
+  little-endian float32 BLOB together in the existing transaction. Unexpanded
+  artifacts remain JSON-only and are never implicitly altered by reads or
+  writes.
+- **Migration is rehearsal-first.** `just migrate` defaults to a consistent
+  derivative, including committed WAL rows, followed by expansion and
+  retention/dimension/metadata/empty/malformed/retrieval verification. Live
+  apply requires a separate exact `--apply --approve <own-artifact>` approval;
+  a rehearsal or PR merge is not approval.
+- **Foreign artifacts stay read-only.** Another host's artifact is never
+  rewritten; owner/row-count reporting and advisory backlog behavior remain
+  unchanged, and only the owner can approve its expansion.
+- **Derived values can be resynchronized.** Missing or stale BLOBs are rebuilt
+  from current JSON through approved migration. Current values are untouched,
+  an already-current run is a byte-identical no-op, and malformed or failed
+  expansion rolls back without changing the source.
+
+This is a temporary compatibility stage for #181. BLOB-authoritative
+production reads, JSON removal, and Issue #182 remain out of scope; the
+proposed compatible-expansion decision is recorded in decision 035.
