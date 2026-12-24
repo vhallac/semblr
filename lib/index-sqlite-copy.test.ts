@@ -125,3 +125,35 @@ describe("consistent SQLite derivative copying", () => {
 		expect(fs.readFileSync(source)).toEqual(beforeCopy);
 	});
 });
+
+describe("derivative alias isolation", () => {
+	const aliasCases = ["index.host-a.sqlite", "index.host-b.sqlite"].flatMap((sourceName) =>
+		[
+			["main", ""],
+			["WAL sidecar", "-wal"],
+			["SHM sidecar", "-shm"],
+			["journal sidecar", "-journal"],
+			["lock", ".lock"],
+			["atomic temp", ".tmp.123"],
+		].map(([label, suffix]) => ({ sourceName, label, derivativeName: `${sourceName}${suffix}` })),
+	);
+
+	// claim: issue-181-EXT-13/E4/copy-rejects-artifact-aliases
+	// claim text: the copy surface rejects main, WAL/SHM/journal, lock, and atomic-temp derivative aliases of its source without creating derivative files or changing source bytes
+	// scenario: own- and foreign-named source artifacts use every protected alias form
+	it.each(aliasCases)("rejects $sourceName $label derivative alias", ({ sourceName, derivativeName }) => {
+		const dir = tempDir();
+		const source = path.join(dir, sourceName);
+		const derivative = `${dir}/./${derivativeName}`;
+		createSource(source);
+		const sourceBefore = fs.readFileSync(source);
+		const mainAlias = path.resolve(derivative) === path.resolve(source);
+
+		expect(() => copySqliteArtifact(source, derivative)).toThrow(/alias.*fresh derivative/);
+
+		for (const suffix of ["", "-wal", "-shm", "-journal"]) {
+			expect(fs.existsSync(`${derivative}${suffix}`)).toBe(mainAlias && suffix === "");
+		}
+		expect(fs.readFileSync(source)).toEqual(sourceBefore);
+	});
+});
