@@ -1,7 +1,9 @@
+import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { copySqliteArtifact } from "./index-sqlite-copy.ts";
 
@@ -37,6 +39,41 @@ function readDocuments(filePath: string): Array<{ id: number; body: string }> {
 	} finally {
 		db.close();
 	}
+}
+
+const MIB = 1024 * 1024;
+const copyModuleUrl = new URL("./index-sqlite-copy.ts", import.meta.url).href;
+const projectRoot = fileURLToPath(new URL("..", import.meta.url));
+const rssProbeScript = `
+const { copySqliteArtifact } = await import(process.env.SEMBLR_COPY_MODULE);
+let copyError;
+try {
+	copySqliteArtifact(process.env.SEMBLR_PROBE_SOURCE, process.env.SEMBLR_PROBE_DERIVATIVE);
+} catch (error) {
+	copyError = error;
+}
+if (!copyError || !String(copyError).includes("SQLite derivative copy aborted")) {
+	throw copyError || new Error("copy unexpectedly succeeded");
+}
+process.stdout.write(String(process.resourceUsage().maxRSS));
+`;
+
+function measurePeakRss(source: string, derivative: string): number {
+	const result = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", rssProbeScript], {
+		cwd: projectRoot,
+		env: {
+			...process.env,
+			SEMBLR_COPY_MODULE: copyModuleUrl,
+			SEMBLR_PROBE_SOURCE: source,
+			SEMBLR_PROBE_DERIVATIVE: derivative,
+		},
+		encoding: "utf8",
+	});
+	if (result.status !== 0) {
+		const detail = result.error?.message || result.stderr || result.stdout;
+		throw new Error(`RSS probe failed: ${detail}`);
+	}
+	return Number(result.stdout) * 1024;
 }
 
 describe("consistent SQLite derivative copying", () => {
@@ -123,6 +160,29 @@ describe("consistent SQLite derivative copying", () => {
 			/fresh derivative/,
 		);
 		expect(fs.readFileSync(source)).toEqual(beforeCopy);
+	});
+});
+
+describe("bounded fingerprint memory", () => {
+	// claim: issue-181-EXT-1/E1b/bounded-fingerprint-memory
+	// claim text: SQLite source fingerprints use fixed-size descriptor reads, so peak-RSS growth remains differentially bounded between 64 MiB and 585 MiB inputs
+	// scenario: isolated child processes fingerprint sparse inputs and compare peak RSS without an absolute ceiling
+	it("keeps peak-RSS growth differentially bounded for large artifacts", { timeout: 120_000 }, () => {
+		const dir = tempDir();
+		const smallSource = path.join(dir, "small.sqlite");
+		const largeSource = path.join(dir, "large.sqlite");
+		fs.writeFileSync(smallSource, "");
+		fs.writeFileSync(largeSource, "");
+		fs.truncateSync(smallSource, 64 * MIB);
+		fs.truncateSync(largeSource, 585 * MIB);
+
+		const smallPeak = measurePeakRss(smallSource, path.join(dir, "small-derivative.sqlite"));
+		const largePeak = measurePeakRss(largeSource, path.join(dir, "large-derivative.sqlite"));
+		const differential = largePeak - smallPeak;
+		expect(
+			differential,
+			`peak RSS differential ${differential} bytes (small ${smallPeak}, large ${largePeak}); approved bound is 64 MiB`,
+		).toBeLessThan(64 * MIB);
 	});
 });
 
