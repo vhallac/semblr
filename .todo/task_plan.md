@@ -145,13 +145,21 @@ Verification per unit: run the contract verify command from /home/vedat/work/per
     Functions    : 93.21% ( 921/988 )
     Lines        : 92.81% ( 4884/5262 )
     falsify-outcome: invalid claim mapping: legacy EXT-12 mapping failed with the named legacy scenario error (exit 1); restored declared verify passed
-- [ ] unit-007 — Documentation and final gate
+- [x] unit-007 — Documentation and final gate
   - input: Working directory: /home/vedat/work/personal/semblr-wt/issue-181-compatible-blob. Inputs: README.md, design/decisions/035-compatible-sqlite-blob-expansion.md, docs/issue-181-claim-coverage.md, docs/eval/issue-181-acceptance.json, docs/eval/issue-181-acceptance.md, .todo/findings.md, .todo/progress.md.
   - scope: Reconcile README, decision 035, claim-coverage documentation, and generated acceptance reports with the implemented behavior. Record estimate-versus-actual and promote only durable findings before the tail; do not make remote transitions.
   - output: Reconciled durable documentation and acceptance artifacts, estimate-versus-actual and claim-grep records, full verification evidence, and one coherent unit commit.
   - verify: npm run verify && git diff --check && git diff --cached --check
   - falsify: none: documentation and final-gate unit; the declared repository gate and diff checks are the external verification.
   - added 2026-12-24T21:42:25Z: appended at tail
+  - done 2026-12-24T23:38:43Z: npm run verify && git diff --check && git diff --cached --check
+    Checked 141 files in 392ms. No fixes applied.
+     Test Files  72 passed (72)
+          Tests  1140 passed (1140)
+    Statements   : 91.33% ( 5442/5958 )
+    Branches     : 83.78% ( 3384/4039 )
+    Functions    : 93.21% ( 921/988 )
+    Lines        : 92.81% ( 4884/5262 )
 - [ ] unit-008 — Tail: push and PR account
   - input: Working directory: /home/vedat/work/personal/semblr-wt/issue-181-compatible-blob. Inputs: all completed unit evidence in .todo/progress.md, .todo/findings.md#extra-information, and explicit user approval for this remote transition.
   - scope: Execute only after units 001-007 are done and the user separately approves this unit. Push feature/181-compatible-blob and comment on PR #184 with one short entry per finding F1-F6; make no other remote transition.
