@@ -3,6 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { expandIndexSqliteArtifact } from "./index-sqlite-migrate.ts";
 import {
 	appendIndexRowsToSqlite,
 	appendIndexRowToSqlite,
@@ -291,6 +292,89 @@ describe("read surface", () => {
 		const rows = readIndexSqliteRows(foreignPath);
 		expect(rows).toEqual([{ filePath: "f1.json:prompt", vector: [0.1], model: "m1" }]);
 		expect(readBytes(foreignPath)).toEqual(before);
+	});
+});
+
+describe("compatible expanded own-artifact writes (issue #181)", () => {
+	const opts = { configuredHostId: "cowork" };
+	const artifact = () => path.join(tempDir, "index.cowork.sqlite");
+
+	function expandWithInitialRow(): void {
+		appendIndexRowToSqlite(tempDir, { filePath: "committed.json:prompt", vector: [1], model: "m1" }, opts);
+		expect(expandIndexSqliteArtifact(artifact()).schemaAdded).toBe(true);
+	}
+
+	function storedRow(filePath = "committed.json:prompt"): Record<string, unknown> {
+		const db = new DatabaseSync(artifact(), { readOnly: true });
+		try {
+			return db
+				.prepare(
+					"SELECT file_path, label, model, vector, embedding_input_hash, vector_blob FROM index_rows WHERE file_path = ?",
+				)
+				.get(filePath) as Record<string, unknown>;
+		} finally {
+			db.close();
+		}
+	}
+
+	function blobColumn(): Record<string, unknown> | undefined {
+		const db = new DatabaseSync(artifact(), { readOnly: true });
+		try {
+			return (db.prepare("PRAGMA table_info(index_rows)").all() as Record<string, unknown>[]).find(
+				(column) => column.name === "vector_blob",
+			);
+		} finally {
+			db.close();
+		}
+	}
+
+	// claim: issue-181-SC-4/4/expanded-own-artifact-append-upsert-dual-write
+	// claim text: append and upsert through an expanded own artifact commit the original JSON and its derived BLOB together
+	// claim: issue-181-EXT-9/E4a/old-schema-and-atomic-dual-write-compatibility
+	// claim text: old own artifacts remain JSON-only and a failed derived write leaves the prior committed state intact
+	it("writes original and derived values for expanded appends and upserts", () => {
+		expandWithInitialRow();
+
+		appendIndexRowToSqlite(tempDir, { filePath: "appended.json:response", vector: [1, 2], model: "m1" }, opts);
+		const appended = storedRow("appended.json:response");
+		expect(appended.vector).toBe("[1,2]");
+		expect(Buffer.from(appended.vector_blob as Uint8Array).toString("hex")).toBe("0000803f00000040");
+
+		appendIndexRowToSqlite(
+			tempDir,
+			{ filePath: "committed.json:prompt", vector: [3, 4], model: "m1", embeddingInputHash: "new" },
+			opts,
+		);
+		const updated = storedRow();
+		expect(updated.vector).toBe("[3,4]");
+		expect(updated.embedding_input_hash).toBe("new");
+		expect(Buffer.from(updated.vector_blob as Uint8Array).toString("hex")).toBe("0000404000008040");
+		expect(countIndexSqliteRows(artifact())).toBe(2);
+	});
+
+	it("keeps an old-schema own artifact JSON-only without implicit ALTER", () => {
+		appendIndexRowToSqlite(tempDir, { filePath: "old.json:prompt", vector: [1, 2], model: "m1" }, opts);
+
+		expect(blobColumn()).toBeUndefined();
+		expect(readIndexSqliteRows(artifact())).toEqual([{ filePath: "old.json:prompt", vector: [1, 2], model: "m1" }]);
+	});
+
+	it("rolls back the original payload when the derived write fails", () => {
+		expandWithInitialRow();
+		const before = storedRow();
+		const db = new DatabaseSync(artifact());
+		try {
+			db.exec(`CREATE TRIGGER reject_derived_write
+				BEFORE UPDATE OF vector_blob ON index_rows
+				BEGIN SELECT RAISE(ABORT, 'derived write failed'); END;`);
+		} finally {
+			db.close();
+		}
+
+		expect(() =>
+			appendIndexRowToSqlite(tempDir, { filePath: "committed.json:prompt", vector: [3, 4], model: "m1" }, opts),
+		).toThrow(/derived write failed/);
+		expect(storedRow()).toEqual(before);
 	});
 });
 
