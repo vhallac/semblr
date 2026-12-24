@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { atomicWriteFileSync } from "../lib/atomic-write.ts";
 import { readCorpusRounds } from "../lib/eval-corpus.ts";
 import { isSqliteArtifactFilename } from "../lib/index-sqlite.ts";
 import { decodeVectorBlob, expandIndexSqliteArtifact } from "../lib/index-sqlite-migrate.ts";
@@ -743,15 +744,24 @@ function isMainModule(metaUrl: string, argv1 = process.argv[1]): boolean {
 	return argv1 ? pathToFileURL(argv1).href === metaUrl : false;
 }
 
+export function writeAcceptanceReports(
+	report: AcceptanceReport,
+	outFile: string,
+	markdownFile: string,
+	fsImpl: typeof fs = fs,
+): void {
+	fsImpl.mkdirSync(path.dirname(outFile), { recursive: true });
+	fsImpl.mkdirSync(path.dirname(markdownFile), { recursive: true });
+	atomicWriteFileSync(outFile, `${JSON.stringify(report, null, 2)}\n`, fsImpl);
+	atomicWriteFileSync(markdownFile, renderAcceptanceReport(report), fsImpl);
+}
+
 async function main(): Promise<void> {
 	const args = process.argv.slice(2);
 	const outFile = path.resolve(parseArgValue(args, "--out") ?? "docs/eval/issue-181-acceptance.json");
 	const markdownFile = path.resolve(parseArgValue(args, "--markdown-out") ?? outFile.replace(/\.json$/, ".md"));
 	const report = await runIssue181Acceptance();
-	fs.mkdirSync(path.dirname(outFile), { recursive: true });
-	fs.mkdirSync(path.dirname(markdownFile), { recursive: true });
-	fs.writeFileSync(outFile, `${JSON.stringify(report, null, 2)}\n`);
-	fs.writeFileSync(markdownFile, renderAcceptanceReport(report));
+	writeAcceptanceReports(report, outFile, markdownFile);
 	if (report.cutover !== "accepted") process.exitCode = 1;
 }
 

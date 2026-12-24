@@ -477,4 +477,76 @@ describe("standing migration rehearsal and approval gate", () => {
 		expect(after.rows).toEqual(before.rows);
 		expect(after.rowids).not.toEqual(before.rowids);
 	});
+
+	// claim: issue-181-EXT-16/E3b/post-commit-report-and-cleanup-failure
+	// claim text: an approved live apply remains applied when post-commit report publication or cleanup fails, and atomic publication preserves the prior complete report
+	// scenario: a committed apply encounters both an injected report-write failure and a baseline-cleanup failure with an existing report
+	it("preserves the prior report and applied status after post-commit failures", async () => {
+		const root = tempDir();
+		const config = testConfig(root);
+		createOwnArtifact(config);
+		const source = ownPath(config);
+		const runDir = path.join(root, "fixed-run");
+		fs.mkdirSync(runDir);
+		const priorReportPath = path.join(runDir, "report.json");
+		const priorReport: MigrationReport = {
+			mode: "apply",
+			status: "passed",
+			artifactPath: source,
+			derivativeDiscarded: false,
+			applyAllowed: true,
+			formatSwitchBlocked: false,
+		};
+		const priorBytes = `${JSON.stringify(priorReport, null, 2)}\n`;
+		fs.writeFileSync(priorReportPath, priorBytes);
+		const baselinePath = path.join(runDir, "baseline.sqlite");
+		const reportTmpPath = `${priorReportPath}.tmp.${process.pid}`;
+		const failingFs = new Proxy(fs, {
+			get(target, property, receiver) {
+				if (property === "mkdtempSync") return () => runDir;
+				if (property === "writeFileSync") {
+					return (...args: unknown[]) => {
+						const filePath = args[0];
+						if (filePath === priorReportPath || filePath === reportTmpPath) {
+							fs.writeFileSync(filePath as string, "partial");
+							throw new Error("injected post-commit report failure");
+						}
+						return Reflect.apply(Reflect.get(target, property, receiver), target, args);
+					};
+				}
+				if (property === "rmSync") {
+					return (...args: unknown[]) => {
+						const filePath = args[0];
+						if (
+							filePath === baselinePath ||
+							filePath === `${baselinePath}-wal` ||
+							filePath === `${baselinePath}-shm` ||
+							filePath === `${baselinePath}-journal`
+						) {
+							throw new Error("injected post-commit cleanup failure");
+						}
+						return Reflect.apply(Reflect.get(target, property, receiver), target, args);
+					};
+				}
+				const value = Reflect.get(target, property, receiver);
+				return typeof value === "function" ? (...args: unknown[]) => Reflect.apply(value, target, args) : value;
+			},
+		}) as typeof fs;
+
+		const { code, report, stderr } = await invoke(config, ["--apply", "--approve", source], {
+			fsImpl: failingFs,
+		});
+
+		expect(code).toBe(1);
+		expect(report.status).toBe("passed");
+		expect(report.liveExpansion).toMatchObject({ expanded: true, schemaAdded: true });
+		expect(report.applyAllowed).toBe(true);
+		expect(report.formatSwitchBlocked).toBe(false);
+		expect(report.error).toContain("injected post-commit cleanup failure");
+		expect(report.error).toContain("injected post-commit report failure");
+		expect(stderr.join("\n")).toContain("injected post-commit report failure");
+		expect(fs.readFileSync(priorReportPath, "utf8")).toBe(priorBytes);
+		expect(fs.readdirSync(runDir).filter((file) => file.includes(".tmp."))).toEqual([]);
+		expect(blobColumn(source)).toMatchObject({ type: "BLOB", notnull: 0 });
+	});
 });

@@ -3,6 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
+import { atomicWriteFileSync } from "../lib/atomic-write.ts";
 import { clearForeignBacklog } from "../lib/foreign-backlog.ts";
 import { ownSqliteArtifactPath, resolveIndexArtifacts } from "../lib/index-sqlite.ts";
 import { assertSqliteDerivativeDisjoint, copySqliteArtifact } from "../lib/index-sqlite-copy.ts";
@@ -350,19 +351,32 @@ export async function runMigrate(options: RunMigrateOptions = {}): Promise<numbe
 	let derivativePath: string | undefined;
 	let baselinePath: string | undefined;
 	let derivativeCreated = false;
+	let expansion: ExpandIndexSqliteResult | undefined;
+	let verification: MigrationVerification | undefined;
+	let liveExpansion: ExpandIndexSqliteResult | undefined;
 
 	const complete = (report: MigrationReport, exitCode: number): number => {
 		let finalCode = exitCode;
+		// Once the live expansion returns, its commit is the outcome to report.
+		// Report and cleanup failures must not turn that applied state into a failure.
+		if (liveExpansion) {
+			report.status = "passed";
+			report.applyAllowed = true;
+			report.formatSwitchBlocked = false;
+		}
 		if (runDir) {
 			report.reportPath = path.join(runDir, "report.json");
 			try {
-				fsImpl.writeFileSync(report.reportPath, `${JSON.stringify(report, null, 2)}\n`);
+				atomicWriteFileSync(report.reportPath, `${JSON.stringify(report, null, 2)}\n`, fsImpl);
 			} catch (error) {
 				finalCode = 1;
-				report.status = "failed";
-				report.applyAllowed = false;
-				report.formatSwitchBlocked = true;
-				report.error = `could not write migration report: ${errorMessage(error)}`;
+				const reportError = `could not write migration report: ${errorMessage(error)}`;
+				report.error = report.error ? `${report.error}; ${reportError}` : reportError;
+				if (!liveExpansion) {
+					report.status = "failed";
+					report.applyAllowed = false;
+					report.formatSwitchBlocked = true;
+				}
 			}
 		}
 		out.log(JSON.stringify(report));
@@ -421,15 +435,14 @@ export async function runMigrate(options: RunMigrateOptions = {}): Promise<numbe
 		copySqliteArtifact(ownArtifact, derivativePath, { fsImpl });
 		derivativeCreated = true;
 		copySqliteArtifact(derivativePath, baselinePath, { fsImpl });
-		const expansion = expandIndexSqliteArtifact(derivativePath);
-		const verification = (options.verifyExpansion ?? verifyMigration)(baselinePath, derivativePath);
+		expansion = expandIndexSqliteArtifact(derivativePath);
+		verification = (options.verifyExpansion ?? verifyMigration)(baselinePath, derivativePath);
 		const sourceAfter = readArtifactSnapshot(ownArtifact);
 		if (sourceBefore.fingerprint !== sourceAfter.fingerprint) {
 			throw new Error("source changed during rehearsal; request a fresh derivative");
 		}
 		if (!verification.passed) throw new Error(`derivative verification failed: ${verification.errors.join("; ")}`);
 
-		let liveExpansion: ExpandIndexSqliteResult | undefined;
 		if (apply) {
 			const beforeApply = readArtifactSnapshot(ownArtifact);
 			if (beforeApply.fingerprint !== sourceBefore.fingerprint) {
@@ -443,7 +456,13 @@ export async function runMigrate(options: RunMigrateOptions = {}): Promise<numbe
 				// Advisory state.
 			}
 		}
-		removeArtifactFiles(baselinePath, fsImpl);
+		let cleanupError: string | undefined;
+		try {
+			removeArtifactFiles(baselinePath, fsImpl);
+		} catch (error) {
+			if (!liveExpansion) throw error;
+			cleanupError = `could not clean up migration files: ${errorMessage(error)}`;
+		}
 		return complete(
 			{
 				mode,
@@ -456,22 +475,34 @@ export async function runMigrate(options: RunMigrateOptions = {}): Promise<numbe
 				expansion,
 				liveExpansion,
 				verification,
+				error: cleanupError,
 			},
-			0,
+			cleanupError ? 1 : 0,
 		);
 	} catch (error) {
-		if (derivativeCreated && derivativePath) removeArtifactFiles(derivativePath, fsImpl);
-		if (baselinePath) removeArtifactFiles(baselinePath, fsImpl);
+		const applied = liveExpansion !== undefined;
+		let cleanupError = "";
+		try {
+			if (applied) {
+				if (baselinePath) removeArtifactFiles(baselinePath, fsImpl);
+			} else {
+				if (derivativeCreated && derivativePath) removeArtifactFiles(derivativePath, fsImpl);
+				if (baselinePath) removeArtifactFiles(baselinePath, fsImpl);
+			}
+		} catch (cleanupFailure) {
+			cleanupError = `; cleanup failed: ${errorMessage(cleanupFailure)}`;
+		}
 		return complete(
 			{
 				mode,
-				status: "failed",
+				status: applied ? "passed" : "failed",
 				artifactPath: ownArtifact,
 				derivativePath,
-				derivativeDiscarded: derivativeCreated,
-				applyAllowed: false,
-				formatSwitchBlocked: true,
-				error: errorMessage(error),
+				derivativeDiscarded: applied ? false : derivativeCreated,
+				applyAllowed: applied,
+				formatSwitchBlocked: !applied,
+				...(applied ? { expansion, liveExpansion, verification } : {}),
+				error: `${errorMessage(error)}${cleanupError}`,
 			},
 			1,
 		);
