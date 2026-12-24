@@ -1,0 +1,127 @@
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { afterEach, describe, expect, it } from "vitest";
+import { copySqliteArtifact } from "./index-sqlite-copy.ts";
+
+const dirs: string[] = [];
+
+function tempDir(): string {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "semblr-sqlite-copy-"));
+	dirs.push(dir);
+	return dir;
+}
+
+afterEach(() => {
+	for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+});
+
+function createSource(filePath: string): void {
+	const db = new DatabaseSync(filePath);
+	db.exec("CREATE TABLE documents (id INTEGER PRIMARY KEY, body TEXT NOT NULL)");
+	db.exec("INSERT INTO documents(id, body) VALUES (1, 'main')");
+	db.close();
+}
+
+function openWalWriter(filePath: string): DatabaseSync {
+	const db = new DatabaseSync(filePath);
+	db.exec("PRAGMA journal_mode=WAL");
+	return db;
+}
+
+function readDocuments(filePath: string): Array<{ id: number; body: string }> {
+	const db = new DatabaseSync(filePath, { readOnly: true });
+	try {
+		return db.prepare("SELECT id, body FROM documents ORDER BY id").all() as Array<{ id: number; body: string }>;
+	} finally {
+		db.close();
+	}
+}
+
+describe("consistent SQLite derivative copying", () => {
+	// claim: issue-181-EXT-1/E1a/consistent-copy-includes-committed-wal-and-aborts-unsafe-source
+	// claim text: a derivative contains every committed source row including WAL-only commits, while copy failure, a busy source, or a source change aborts without leaving a derivative or modifying the source
+	it("includes committed WAL rows and leaves the source bytes unchanged", () => {
+		const dir = tempDir();
+		const source = path.join(dir, "source.sqlite");
+		const derivative = path.join(dir, "derivative.sqlite");
+		createSource(source);
+		const writer = openWalWriter(source);
+		writer.exec("INSERT INTO documents(id, body) VALUES (2, 'wal')");
+		const sourceBefore = fs.readFileSync(source);
+		const walBefore = fs.readFileSync(`${source}-wal`);
+		const mainOnly = path.join(dir, "main-only.sqlite");
+		fs.copyFileSync(source, mainOnly);
+		expect(readDocuments(mainOnly)).toEqual([{ id: 1, body: "main" }]);
+
+		try {
+			copySqliteArtifact(source, derivative);
+
+			expect(readDocuments(derivative)).toEqual([
+				{ id: 1, body: "main" },
+				{ id: 2, body: "wal" },
+			]);
+			expect(fs.readFileSync(source)).toEqual(sourceBefore);
+			expect(fs.readFileSync(`${source}-wal`)).toEqual(walBefore);
+		} finally {
+			writer.close();
+		}
+	});
+
+	it("aborts and removes the derivative when the source changes during copying", () => {
+		const dir = tempDir();
+		const source = path.join(dir, "source.sqlite");
+		const derivative = path.join(dir, "derivative.sqlite");
+		createSource(source);
+		const writer = openWalWriter(source);
+		let expectedSource: Buffer[] = [];
+
+		try {
+			expect(() =>
+				copySqliteArtifact(source, derivative, {
+					beforeCopy: () => {
+						writer.exec("INSERT INTO documents(id, body) VALUES (2, 'concurrent')");
+						expectedSource = [fs.readFileSync(source), fs.readFileSync(`${source}-wal`)];
+					},
+				}),
+			).toThrow(/source changed|fresh derivative/);
+
+			expect(fs.existsSync(derivative)).toBe(false);
+			expect([fs.readFileSync(source), fs.readFileSync(`${source}-wal`)]).toEqual(expectedSource);
+		} finally {
+			writer.close();
+		}
+	});
+
+	it("aborts a busy source without leaving a derivative", () => {
+		const dir = tempDir();
+		const source = path.join(dir, "source.sqlite");
+		const derivative = path.join(dir, "derivative.sqlite");
+		createSource(source);
+		const sourceBefore = fs.readFileSync(source);
+		const locker = new DatabaseSync(source);
+		locker.exec("BEGIN EXCLUSIVE");
+
+		try {
+			expect(() => copySqliteArtifact(source, derivative)).toThrow(/fresh derivative/);
+			expect(fs.existsSync(derivative)).toBe(false);
+			expect(fs.readFileSync(source)).toEqual(sourceBefore);
+		} finally {
+			locker.exec("ROLLBACK");
+			locker.close();
+		}
+	});
+
+	it("aborts a copy failure and requests a fresh derivative", () => {
+		const dir = tempDir();
+		const source = path.join(dir, "source.sqlite");
+		createSource(source);
+		const beforeCopy = fs.readFileSync(source);
+
+		expect(() => copySqliteArtifact(source, path.join(dir, "missing", "derivative.sqlite"))).toThrow(
+			/fresh derivative/,
+		);
+		expect(fs.readFileSync(source)).toEqual(beforeCopy);
+	});
+});

@@ -3,7 +3,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import { LEGACY_INDEX_FILENAME } from "../lib/index-shards.ts";
-import { discoverIndexArtifacts } from "../lib/index-sqlite.ts";
+import { discoverIndexArtifacts, isSqliteArtifactFilename } from "../lib/index-sqlite.ts";
+import { copySqliteArtifact } from "../lib/index-sqlite-copy.ts";
 import { resolveScriptConfig, type ScriptConfigOptions } from "../lib/script-config.ts";
 import { createDefaultStatsState } from "../lib/stats.ts";
 
@@ -18,6 +19,17 @@ function expandHome(value: string, homedir: () => string): string {
 
 function timestampForPath(now: Date): string {
 	return now.toISOString().replace(/[:.]/g, "-");
+}
+
+function errorMessage(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
+
+function isSqliteArtifactOrSidecar(filename: string): boolean {
+	return (
+		isSqliteArtifactFilename(filename) ||
+		/^index\..+\.sqlite(?:-(?:wal|shm|journal)|\.lock|\.tmp\..+)$/.test(filename)
+	);
 }
 
 export interface RunSnapshotOptions extends ScriptConfigOptions {
@@ -77,7 +89,26 @@ export async function runSnapshot(options: RunSnapshotOptions = {}): Promise<num
 
 	fsImpl.mkdirSync(path.dirname(snapshotDir), { recursive: true });
 	fsImpl.mkdirSync(snapshotDir, { recursive: true });
-	fsImpl.cpSync(roundsDir, path.join(snapshotDir, "rounds"), { recursive: true });
+	const snapshotRoundsDir = path.join(snapshotDir, "rounds");
+	const roundsRoot = path.resolve(roundsDir);
+	try {
+		fsImpl.cpSync(roundsDir, snapshotRoundsDir, {
+			recursive: true,
+			filter: (source) => {
+				const absoluteSource = path.resolve(source);
+				return (
+					path.dirname(absoluteSource) !== roundsRoot || !isSqliteArtifactOrSidecar(path.basename(absoluteSource))
+				);
+			},
+		});
+		for (const artifact of artifacts) {
+			copySqliteArtifact(artifact.path, path.join(snapshotRoundsDir, artifact.name), { fsImpl });
+		}
+	} catch (error) {
+		fsImpl.rmSync(snapshotDir, { recursive: true, force: true });
+		err.error(`Snapshot aborted; request a fresh derivative: ${errorMessage(error)}`);
+		return 1;
+	}
 
 	const snapshotStatsPath = path.join(snapshotDir, "chain-read-stats.json");
 	if (fsImpl.existsSync(statsPath)) {
