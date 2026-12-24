@@ -5,7 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { appendIndexRowsToSqlite, readIndexSqliteRows } from "../lib/index-sqlite-write.ts";
 import type { SemblrConfig } from "../lib/semblr-config.ts";
-import { type MigrationReport, type RunMigrateOptions, runMigrate } from "./migrate.ts";
+import { type MigrationReport, type RunMigrateOptions, runMigrate, verifyMigration } from "./migrate.ts";
 
 const dirs: string[] = [];
 
@@ -95,6 +95,56 @@ function blobColumn(artifactPath: string): Record<string, unknown> | undefined {
 		return (db.prepare("PRAGMA table_info(index_rows)").all() as Record<string, unknown>[]).find(
 			(column) => column.name === "vector_blob",
 		);
+	} finally {
+		db.close();
+	}
+}
+
+function rowSnapshot(artifactPath: string): { rows: Record<string, unknown>[]; rowids: Record<string, unknown>[] } {
+	const db = new DatabaseSync(artifactPath, { readOnly: true });
+	try {
+		return {
+			rows: db
+				.prepare(
+					"SELECT file_path, label, model, vector, embedding_input_hash FROM index_rows ORDER BY file_path, label, model",
+				)
+				.all() as Record<string, unknown>[],
+			rowids: db.prepare("SELECT file_path, rowid FROM index_rows ORDER BY file_path, label, model").all() as Record<
+				string,
+				unknown
+			>[],
+		};
+	} finally {
+		db.close();
+	}
+}
+
+function reverseRowidOrder(artifactPath: string): void {
+	const db = new DatabaseSync(artifactPath);
+	try {
+		db.exec("BEGIN IMMEDIATE");
+		try {
+			const rows = db
+				.prepare("SELECT file_path, label, model, vector, embedding_input_hash FROM index_rows ORDER BY rowid DESC")
+				.all() as Array<{
+				file_path: string;
+				label: string;
+				model: string;
+				vector: string;
+				embedding_input_hash: string | null;
+			}>;
+			db.exec("DELETE FROM index_rows");
+			const insert = db.prepare(
+				"INSERT INTO index_rows (file_path, label, model, vector, embedding_input_hash) VALUES (?, ?, ?, ?, ?)",
+			);
+			for (const row of rows) {
+				insert.run(row.file_path, row.label, row.model, row.vector, row.embedding_input_hash);
+			}
+			db.exec("COMMIT");
+		} catch (error) {
+			db.exec("ROLLBACK");
+			throw error;
+		}
 	} finally {
 		db.close();
 	}
@@ -308,5 +358,28 @@ describe("standing migration rehearsal and approval gate", () => {
 		}
 		expect(fs.readFileSync(ownPath(config))).toEqual(ownBefore);
 		expect(fs.readFileSync(foreignPath(config))).toEqual(foreignBefore);
+	});
+
+	// claim: issue-181-EXT-14/E4d/cli-rowid-reordering-revalidates-source
+	// claim text: the CLI fingerprint includes retrieval rowids, so a content-identical source rewrite during rehearsal blocks stale derivative use
+	// scenario: a public rewrite reverses rowids while preserving every indexed JSON field
+	it("rejects a content-identical rowid reordering during rehearsal", async () => {
+		const config = testConfig(tempDir());
+		createOwnArtifact(config);
+		const source = ownPath(config);
+		const before = rowSnapshot(source);
+
+		const { code, report } = await invoke(config, [], {
+			verifyExpansion: (baselinePath, expandedPath) => {
+				reverseRowidOrder(source);
+				return verifyMigration(baselinePath, expandedPath);
+			},
+		});
+
+		expect(code).toBe(1);
+		expect(report.error).toContain("source changed during rehearsal");
+		const after = rowSnapshot(source);
+		expect(after.rows).toEqual(before.rows);
+		expect(after.rowids).not.toEqual(before.rowids);
 	});
 });

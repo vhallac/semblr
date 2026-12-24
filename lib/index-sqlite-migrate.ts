@@ -111,7 +111,10 @@ function normalizedObject(value: Record<string, unknown>): Record<string, unknow
 	);
 }
 
-/** Read the complete schema and every row, so revalidation covers all inputs. */
+/**
+ * Read the complete schema and every row, including the rowid used by retrieval
+ * as a deterministic tie-break, so revalidation covers all retrieval inputs.
+ */
 function readSnapshot(db: DatabaseSync): ArtifactSnapshot {
 	const columns = db.prepare("PRAGMA table_info(index_rows)").all() as SnapshotRow[];
 	if (columns.length === 0) throw new Error("SQLite index_rows table is missing");
@@ -121,7 +124,9 @@ function readSnapshot(db: DatabaseSync): ArtifactSnapshot {
 			throw new Error("vector_blob must be a nullable BLOB column");
 		}
 	}
-	const rows = db.prepare("SELECT * FROM index_rows ORDER BY file_path, label, model").all() as SnapshotRow[];
+	const rows = db
+		.prepare("SELECT rowid, * FROM index_rows ORDER BY file_path, label, model, rowid")
+		.all() as SnapshotRow[];
 	const normalizedColumns = columns.map((column) => normalizedObject(column));
 	const normalizedRows = rows.map((row) => normalizedObject(row));
 	return {

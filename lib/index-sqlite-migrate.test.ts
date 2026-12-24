@@ -91,6 +91,46 @@ function originalRows(filePath: string): Record<string, unknown>[] {
 	);
 }
 
+function rowSnapshot(filePath: string): { rows: Record<string, unknown>[]; rowids: Record<string, unknown>[] } {
+	return withDb(filePath, (db) => ({
+		rows: db
+			.prepare(
+				"SELECT file_path, label, model, vector, embedding_input_hash FROM index_rows ORDER BY file_path, label, model",
+			)
+			.all() as Record<string, unknown>[],
+		rowids: db.prepare("SELECT file_path, rowid FROM index_rows ORDER BY file_path, label, model").all() as Record<
+			string,
+			unknown
+		>[],
+	}));
+}
+
+function reverseRowidOrder(db: DatabaseSync): void {
+	db.exec("BEGIN IMMEDIATE");
+	try {
+		const rows = db
+			.prepare("SELECT file_path, label, model, vector, embedding_input_hash FROM index_rows ORDER BY rowid DESC")
+			.all() as Array<{
+			file_path: string;
+			label: string;
+			model: string;
+			vector: string;
+			embedding_input_hash: string | null;
+		}>;
+		db.exec("DELETE FROM index_rows");
+		const insert = db.prepare(
+			"INSERT INTO index_rows (file_path, label, model, vector, embedding_input_hash) VALUES (?, ?, ?, ?, ?)",
+		);
+		for (const row of rows) {
+			insert.run(row.file_path, row.label, row.model, row.vector, row.embedding_input_hash);
+		}
+		db.exec("COMMIT");
+	} catch (error) {
+		db.exec("ROLLBACK");
+		throw error;
+	}
+}
+
 function blobColumn(filePath: string): Record<string, unknown> | undefined {
 	return withDb(filePath, (db) =>
 		(db.prepare("PRAGMA table_info(index_rows)").all() as Record<string, unknown>[]).find(
@@ -240,6 +280,33 @@ describe("compatible SQLite BLOB expansion", () => {
 			expect(blobHex(filePath, "a")).toBe("0000104100000041");
 			expect(blobHex(filePath, "b")).toBe("");
 			expect(blobHex(filePath, "c")).toBe("00008040");
+		} finally {
+			writer.close();
+		}
+	});
+
+	// claim: issue-181-EXT-14/E4d/rowid-reordering-triggers-expansion-retry
+	// claim text: a content-identical delete/reinsert rewrite that changes rowids changes the expansion fingerprint and forces a retry without changing JSON rows
+	// scenario: a concurrent public rewrite reverses rowid order while preserving every logical row
+	it("retries when a content-identical rewrite changes rowids", () => {
+		const filePath = path.join(tempDir(), "rowid-reorder.sqlite");
+		createArtifact(filePath, [
+			{ filePath: "a", label: "prompt", model: "m", vector: "[1]", hash: "hash-a" },
+			{ filePath: "b", label: "response", model: "m", vector: "[]" },
+		]);
+		const before = rowSnapshot(filePath);
+		const writer = new DatabaseSync(filePath);
+		try {
+			const result = expandIndexSqliteArtifact(filePath, {
+				beforeWrite: () => reverseRowidOrder(writer),
+			});
+
+			expect(result.retries).toBeGreaterThan(0);
+			const after = rowSnapshot(filePath);
+			expect(after.rows).toEqual(before.rows);
+			expect(after.rowids).not.toEqual(before.rowids);
+			expect(blobHex(filePath, "a")).toBe("0000803f");
+			expect(blobHex(filePath, "b")).toBe("");
 		} finally {
 			writer.close();
 		}
