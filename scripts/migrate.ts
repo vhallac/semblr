@@ -115,10 +115,16 @@ function normalizedRow(row: ArtifactRow): ArtifactRow {
 	);
 }
 
-function readTable(db: DatabaseSync, table: "index_rows" | "import_marker", orderBy: string): ArtifactRow[] {
+function readTable(
+	db: DatabaseSync,
+	table: "index_rows" | "import_marker",
+	orderBy: string,
+	includeRowid = false,
+): ArtifactRow[] {
 	const exists = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table);
 	if (!exists) return [];
-	return db.prepare(`SELECT * FROM ${table} ORDER BY ${orderBy}`).all() as ArtifactRow[];
+	const rowId = includeRowid ? "rowid, " : "";
+	return db.prepare(`SELECT ${rowId}* FROM ${table} ORDER BY ${orderBy}`).all() as ArtifactRow[];
 }
 
 /** Read the complete original/schema state used for source revalidation. */
@@ -127,7 +133,8 @@ function readArtifactSnapshot(artifactPath: string): ArtifactSnapshot {
 	try {
 		const columns = db.prepare("PRAGMA table_info(index_rows)").all() as ArtifactRow[];
 		if (columns.length === 0) throw new Error(`SQLite index_rows table is missing: ${artifactPath}`);
-		const rows = readTable(db, "index_rows", "file_path, label, model");
+		// Retrieval tie-breaks on rowid, so include it in the source fingerprint.
+		const rows = readTable(db, "index_rows", "file_path, label, model, rowid", true);
 		const markers = readTable(db, "import_marker", "id");
 		return {
 			fingerprint: JSON.stringify({
