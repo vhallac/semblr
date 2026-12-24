@@ -378,8 +378,9 @@ export function appendToIndex(filePath: string, vector: number[], model?: string
 // SQLite store. PR-177 F1 (opener separation): the read path and the write
 // path use SEPARATE openers —
 // - reads open through the read/rebuild opener: an absent, empty, or corrupt
-//   store rebuilds from the round files; the legacy JSON is never parsed on
-//   the read path, and a healthy artifact is never rewritten here;
+//   store rebuilds from the round files; incomplete non-empty coverage is
+//   reconciled from readable round files; the legacy JSON is never parsed on
+//   the read path, and a complete healthy artifact is never rewritten here;
 // - writes open through the write/import opener: the host's first write runs
 //   the one-time legacy-JSON import (the import marker makes later calls a
 //   no-op).
@@ -392,7 +393,10 @@ function getBm25Store(): Bm25Store {
 	return bm25Store;
 }
 
-/** The read/rebuild opener — rebuilds from rounds when absent/empty/corrupt; never imports legacy JSON. */
+/**
+ * The read/rebuild opener — rebuilds absent/empty/corrupt stores and reconciles
+ * incomplete coverage; never imports legacy JSON.
+ */
 function getBm25ReadStore(): Bm25Store {
 	bm25ReadStore ??= loadBm25ReadStore();
 	return bm25ReadStore;
@@ -400,8 +404,9 @@ function getBm25ReadStore(): Bm25Store {
 
 /**
  * Exported test seam (PR-177 F1): the extension's read-path BM25 opener for
- * a rounds directory — the absent/empty/corrupt rebuild semantics the
- * context hook and the search tool read through, and nothing else: the
+ * a rounds directory — the absent/empty/corrupt rebuild and incomplete-coverage
+ * reconciliation semantics the context hook and the search tool read through,
+ * and nothing else: the
  * legacy JSON is never parsed here. Mirrors `loadMergedIndex`: the rounds
  * directory and host id are parameters; the defaults are production.
  */

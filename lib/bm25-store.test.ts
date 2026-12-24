@@ -449,6 +449,195 @@ it("preserves history and writer through the write recovery opener", () => {
 	expect(reopened.document("writer.json")).toBeDefined();
 });
 
+describe("PR-177 R4.F1: exact round coverage reconciliation", () => {
+	type OpenerFs = Pick<typeof fs, "existsSync" | "mkdirSync" | "readdirSync" | "readFileSync">;
+	type Opener = (fsImpl?: OpenerFs) => Bm25Store;
+
+	const readOpener: Opener = (fsImpl) =>
+		loadOrRebuildBm25StoreForRead(tempDir, { configuredHostId: "cowork", fsImpl });
+	const writeOpener: Opener = (fsImpl) => openBm25StoreWithImport(tempDir, { configuredHostId: "cowork", fsImpl });
+
+	function seedHealthyPartialStore(): void {
+		writeRound("historical.json", {
+			userPrompt: "historicalpartialmarker",
+			responseSequence: "historical response",
+		});
+		writeRound("covered.json", { userPrompt: "covered round file", responseSequence: "covered response" });
+		const store = openStore();
+		store.upsert("covered.json", "covered existing row");
+		store.upsert("extra.json", "extra row survives reconciliation");
+	}
+
+	function expectPartialStoreRecovered(store: Bm25Store): void {
+		expect(store.document("historical.json")).toBeDefined();
+		expect(store.score("historicalpartialmarker").get("historical.json")).toBeGreaterThan(0);
+		expect(store.document("covered.json")).toBeDefined();
+		expect(store.document("extra.json")).toBeDefined();
+		expect(store.document("writer.json")).toBeDefined();
+		expect(store.score("concurrentwriter").get("writer.json")).toBeGreaterThan(0);
+	}
+
+	function seedFailedPostWriteStore(): void {
+		writeRound("failed-write.json", {
+			userPrompt: "failedpostwritemarker",
+			responseSequence: "failed post-write response",
+		});
+		openStore().upsert("existing.json", "existing row survives failed post-write recovery");
+	}
+
+	function expectFailedPostWriteRecovered(store: Bm25Store): void {
+		expect(store.document("failed-write.json")).toBeDefined();
+		expect(store.score("failedpostwritemarker").get("failed-write.json")).toBeGreaterThan(0);
+		expect(store.document("existing.json")).toBeDefined();
+	}
+
+	function seedCompleteStore(): void {
+		writeRound("covered.json", { userPrompt: "round file version", responseSequence: "round file response" });
+		const store = openStore();
+		store.upsert("covered.json", "custom existing terms");
+		store.upsert("extra.json", "extra terms");
+	}
+
+	function expectCompleteStoreUntouched(store: Bm25Store): void {
+		expect(store.documentCount).toBe(2);
+		expect(store.document("covered.json")?.termFrequencies.custom).toBe(1);
+		expect(store.document("covered.json")?.termFrequencies.round).toBeUndefined();
+		expect(store.document("extra.json")?.termFrequencies.extra).toBe(1);
+	}
+
+	function hookWriterDuringEveryRoundScan() {
+		let commits = 0;
+		const hookedReadFileSync = ((
+			filePath: fs.PathOrFileDescriptor,
+			options?: Parameters<typeof fs.readFileSync>[1],
+		) => {
+			if (commits < 2) {
+				commits += 1;
+				openBm25Store(tempDir, { configuredHostId: "cowork" }).upsert(
+					`writer-${commits}.json`,
+					`concurrentwriter${commits} survives repeated recovery`,
+				);
+			}
+			return fs.readFileSync(filePath, options);
+		}) as typeof fs.readFileSync;
+		return {
+			fsImpl: { ...fs, readFileSync: hookedReadFileSync },
+			commits: () => commits,
+		};
+	}
+
+	function expectDoubleChurnRecovery(open: Opener): void {
+		writeRound("historical.json", { userPrompt: "doublechurnmarker", responseSequence: "double churn response" });
+		openStore().upsert("extra.json", "extra row survives double churn");
+		const { fsImpl, commits } = hookWriterDuringEveryRoundScan();
+		let firstError: unknown;
+		try {
+			open(fsImpl);
+		} catch (error) {
+			firstError = error;
+		}
+
+		// The historical assertion deliberately comes first: on the unfixed
+		// openers this is the observed missing-round failure.
+		const reopened = open();
+		expect(reopened.document("historical.json")).toBeDefined();
+		expect(reopened.score("doublechurnmarker").get("historical.json")).toBeGreaterThan(0);
+		expect(reopened.document("extra.json")).toBeDefined();
+		expect(reopened.document("writer-1.json")).toBeDefined();
+		expect(reopened.document("writer-2.json")).toBeDefined();
+		expect(reopened.score("concurrentwriter1").get("writer-1.json")).toBeGreaterThan(0);
+		expect(reopened.score("concurrentwriter2").get("writer-2.json")).toBeGreaterThan(0);
+		expect(commits()).toBe(2);
+		expect(firstError).toBeInstanceOf(Error);
+		expect((firstError as Error).message).toBe("BM25 recovery generation changed repeatedly; re-run the recovery");
+	}
+
+	// claim: bm25-review-round4-SC-5/PR177:R4.F1/read-opener-heals-healthy-partial-store-and-preserves-concurrent-rows
+	// claim text: the read opener restores a missing readable round while existing and concurrent documents remain searchable
+	// scenario: Scenario: The read opener heals a healthy partial store
+	//   Given a healthy non-empty BM25 artifact missing an existing readable round file
+	//   And existing and concurrently committed documents are present
+	//   When the production read opener runs
+	//   Then the missing round is restored through the generation-checked merge
+	//   And existing and concurrently committed documents remain searchable
+	it("read opener heals a healthy partial store and preserves concurrent rows", () => {
+		seedHealthyPartialStore();
+		const { fsImpl, writerCommitted } = hookWriterDuringRoundScan();
+		const store = readOpener(fsImpl);
+		expectPartialStoreRecovered(store);
+		expect(writerCommitted()).toBe(true);
+	});
+
+	// claim: bm25-review-round4-SC-6/PR177:R4.F1/write-opener-heals-healthy-partial-store-and-preserves-concurrent-rows
+	// claim text: the write opener restores a missing readable round before writing while existing and concurrent documents remain searchable
+	// scenario: Scenario: The write opener heals a healthy partial store
+	//   Given a healthy non-empty BM25 artifact missing an existing readable round file
+	//   And existing and concurrently committed documents are present
+	//   When the production write opener runs
+	//   Then the missing round is restored before the incremental write
+	//   And existing and concurrently committed documents remain searchable
+	it("write opener heals a healthy partial store and preserves concurrent rows", () => {
+		seedHealthyPartialStore();
+		const { fsImpl, writerCommitted } = hookWriterDuringRoundScan();
+		const store = writeOpener(fsImpl);
+		expectPartialStoreRecovered(store);
+		expect(writerCommitted()).toBe(true);
+	});
+
+	// claim: bm25-review-round4-SC-9/PR177:R4.F1/either-opener-restores-a-round-whose-incremental-write-did-not-commit
+	// claim text: either production opener restores a readable round whose incremental BM25 write did not commit
+	// scenario: Scenario: A failed post-write path does not strand a round on reopen
+	//   Given a round file exists but its incremental BM25 write did not commit
+	//   When either production opener runs afterward
+	//   Then filename coverage reconciliation restores the missing round
+	//   And the next keyword search returns it
+	it("either opener restores a round whose incremental write did not commit", () => {
+		seedFailedPostWriteStore();
+		const readStore = readOpener();
+		expectFailedPostWriteRecovered(readStore);
+
+		// Simulate another failed incremental write, then exercise the write opener.
+		readStore.delete("failed-write.json");
+		const writeStore = writeOpener();
+		expectFailedPostWriteRecovered(writeStore);
+	});
+
+	// claim: bm25-review-round4-SC-7/PR177:R4.F1/read-opener-retries-recovery-after-double-churn-on-reopen
+	// claim text: the read opener retries after repeated generation churn and restores all historical and concurrent documents on reopen
+	// scenario: Scenario: Repeated recovery churn is retried by the read opener
+	//   Given two writers commit during two consecutive recovery scans
+	//   And the first read opener reports repeated generation change
+	//   When the read opener runs again after the churn stops
+	//   Then all readable historical rounds and both writer documents are searchable
+	it("read opener retries recovery after double churn on reopen", () => {
+		expectDoubleChurnRecovery(readOpener);
+	});
+
+	// claim: bm25-review-round4-SC-8/PR177:R4.F1/write-opener-retries-recovery-after-double-churn-on-reopen
+	// claim text: the write opener retries after repeated generation churn and restores all historical and concurrent documents on reopen
+	// scenario: Scenario: Repeated recovery churn is retried by the write opener
+	//   Given two writers commit during two consecutive recovery scans
+	//   And the first write opener reports repeated generation change
+	//   When the write opener runs again after the churn stops
+	//   Then all readable historical rounds and both writer documents are searchable
+	it("write opener retries recovery after double churn on reopen", () => {
+		expectDoubleChurnRecovery(writeOpener);
+	});
+
+	// claim: bm25-review-round4-SC-10/PR177:R4.F1/complete-healthy-store-remains-untouched-through-both-openers
+	// claim text: a complete healthy store is not rewritten by either opener and all existing and extra documents remain searchable
+	// scenario: Scenario: A complete healthy store is not rewritten by coverage reconciliation
+	//   Given a healthy BM25 artifact covering every readable round file
+	//   When either production opener runs
+	//   Then no document rows are replaced or deleted
+	//   And all existing and extra documents remain searchable
+	it("complete healthy store remains untouched through both openers", () => {
+		seedCompleteStore();
+		expectCompleteStoreUntouched(readOpener());
+		expectCompleteStoreUntouched(writeOpener());
+	});
+});
+
 // claim: bm25-review-round3-SC-3/PR177:R3.F3/rebuilds-wrong-schema-artifact-through-read-opener
 // claim text: a valid SQLite artifact with an incompatible BM25 schema is discarded and rebuilt from rounds by the read opener
 // scenario: Scenario: Wrong-schema artifact recovered by a reader

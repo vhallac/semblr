@@ -260,22 +260,51 @@ export class Bm25Store {
 		for (let attempt = 0; attempt < 2; attempt++) {
 			const generation = this.#generation();
 			const docs = scan();
-			let committed = false;
-			this.#runInTransaction(() => {
-				if (this.#generation() !== generation) return;
-				if (this.documentCount === 0) {
-					this.#replaceAllDocuments(docs);
-				} else {
-					for (const doc of docs) {
-						const { termFrequencies, length } = documentFromText(doc.text);
-						this.#insertDocumentRow(doc.fileName, length, termFrequencies);
-					}
-				}
-				committed = true;
-			});
-			if (committed) return docs.length;
+			if (this.#mergeScan(generation, docs)) return docs.length;
 		}
 		throw new Error("BM25 recovery generation changed repeatedly; re-run the recovery");
+	}
+
+	/**
+	 * Reconcile exact readable round-filename coverage without rewriting a
+	 * complete store. Each attempt scans outside the write transaction; an
+	 * incomplete store uses the same generation-checked merge as recovery.
+	 * Returns true when a merge committed and false when coverage was complete.
+	 */
+	reconcileFromScan(scan: () => ReadonlyArray<{ fileName: string; text: string }>): boolean {
+		for (let attempt = 0; attempt < 2; attempt++) {
+			const generation = this.#generation();
+			const docs = scan();
+			if (this.#coversAllRounds(docs)) return false;
+			if (this.#mergeScan(generation, docs)) return true;
+		}
+		throw new Error("BM25 recovery generation changed repeatedly; re-run the recovery");
+	}
+
+	#mergeScan(generation: number, docs: ReadonlyArray<{ fileName: string; text: string }>): boolean {
+		let committed = false;
+		this.#runInTransaction(() => {
+			if (this.#generation() !== generation) return;
+			if (this.documentCount === 0) {
+				this.#replaceAllDocuments(docs);
+			} else {
+				for (const doc of docs) {
+					const { termFrequencies, length } = documentFromText(doc.text);
+					this.#insertDocumentRow(doc.fileName, length, termFrequencies);
+				}
+			}
+			committed = true;
+		});
+		return committed;
+	}
+
+	#coversAllRounds(docs: ReadonlyArray<{ fileName: string; text: string }>): boolean {
+		const covered = new Set(
+			(this.#db.prepare("SELECT file_name FROM docs").all() as Array<{ file_name: string }>).map(
+				(row) => row.file_name,
+			),
+		);
+		return docs.every((doc) => covered.has(doc.fileName));
 	}
 
 	#generation(): number {
@@ -630,29 +659,51 @@ export function rebuildBm25StoreFromRounds(
 	} = {},
 ): number {
 	const fsImpl = opts.fsImpl ?? fs;
-	const scan = (): Array<{ fileName: string; text: string }> => {
-		if (!fsImpl.existsSync(roundsDir)) return [];
-		const roundFileNames = fsImpl
-			.readdirSync(roundsDir)
-			.filter((file) => file.endsWith(".json") && !file.startsWith("index"));
-		const docs: Array<{ fileName: string; text: string }> = [];
-		for (const fileName of roundFileNames) {
-			try {
-				const round = JSON.parse(fsImpl.readFileSync(path.join(roundsDir, fileName), "utf-8")) as RoundData;
-				docs.push({ fileName, text: roundTextForBm25(round) });
-			} catch (error) {
-				// The unreadable round is skipped — the rebuild proceeds with the
-				// remaining rounds — and reported when the caller passes a warning
-				// seam (PR-177 F7).
-				opts.onUnreadableRound?.(fileName, error instanceof Error ? error.message : String(error));
-			}
-		}
-		return docs;
-	};
+	const scan = (): Array<{ fileName: string; text: string }> =>
+		scanBm25RoundFiles(fsImpl, roundsDir, opts.onUnreadableRound);
 	if (opts.emptyGuarded) return store.rebuildFromScan(scan);
 	const docs = scan();
 	store.rebuild(docs);
 	return docs.length;
+}
+
+type Bm25RoundScanOptions = {
+	fsImpl?: Bm25MigrationFs;
+	onUnreadableRound?: (fileName: string, reason: string) => void;
+};
+
+function scanBm25RoundFiles(
+	fsImpl: Bm25MigrationFs,
+	roundsDir: string,
+	onUnreadableRound?: (fileName: string, reason: string) => void,
+): Array<{ fileName: string; text: string }> {
+	if (!fsImpl.existsSync(roundsDir)) return [];
+	const roundFileNames = fsImpl
+		.readdirSync(roundsDir)
+		.filter((file) => file.endsWith(".json") && !file.startsWith("index"));
+	const docs: Array<{ fileName: string; text: string }> = [];
+	for (const fileName of roundFileNames) {
+		try {
+			const round = JSON.parse(fsImpl.readFileSync(path.join(roundsDir, fileName), "utf-8")) as RoundData;
+			docs.push({ fileName, text: roundTextForBm25(round) });
+		} catch (error) {
+			// The unreadable round is skipped — the rebuild proceeds with the
+			// remaining rounds — and reported when the caller passes a warning
+			// seam (PR-177 F7).
+			onUnreadableRound?.(fileName, error instanceof Error ? error.message : String(error));
+		}
+	}
+	return docs;
+}
+
+/** Shared opener reconciliation: empty stores use recovery; non-empty stores merge only missing coverage. */
+function reconcileBm25RoundCoverage(store: Bm25Store, roundsDir: string, opts: Bm25RoundScanOptions = {}): void {
+	const fsImpl = opts.fsImpl ?? fs;
+	if (store.documentCount === 0) {
+		rebuildBm25StoreFromRounds(store, roundsDir, { ...opts, fsImpl, emptyGuarded: true });
+		return;
+	}
+	store.reconcileFromScan(() => scanBm25RoundFiles(fsImpl, roundsDir, opts.onUnreadableRound));
 }
 
 /**
@@ -666,7 +717,8 @@ export function rebuildBm25StoreFromRounds(
  * - corrupt artifact → `openBm25Store` discards it under the recovery lock
  *   and retries empty; the read load rebuilds from rounds and queries
  *   immediately work;
- * - a healthy artifact serves as-is; it is never rewritten here.
+ * - a complete healthy artifact serves as-is; incomplete non-empty coverage is
+ *   reconciled from readable round files through the generation-checked merge.
  */
 export function loadOrRebuildBm25StoreForRead(
 	roundsDir: string,
@@ -676,12 +728,7 @@ export function loadOrRebuildBm25StoreForRead(
 ): Bm25Store {
 	const fsImpl = opts.fsImpl ?? fs;
 	const store = openBm25Store(roundsDir, opts);
-	const artifactExists = fsImpl.existsSync(ownBm25SqlitePath(roundsDir, opts));
-	if (!artifactExists || store.documentCount === 0) {
-		// Recovery scans outside the write transaction and uses generation
-		// checks to rescan/merge if a concurrent writer commits.
-		rebuildBm25StoreFromRounds(store, roundsDir, { ...opts, emptyGuarded: true });
-	}
+	reconcileBm25RoundCoverage(store, roundsDir, { ...opts, fsImpl });
 	return store;
 }
 
@@ -701,8 +748,8 @@ export function loadOrRebuildBm25StoreForRead(
  * a concurrent writer's committed rows survive while historical rows are
  * restored. Round-derived rows replace matching filenames; other concurrent
  * writer rows are preserved. The legacy import then runs insert-if-absent —
- * it fills only filenames with no round-derived row. A healthy, non-empty
- * artifact skips recovery entirely.
+ * it fills only filenames with no round-derived row. A complete, healthy,
+ * non-empty artifact skips recovery; incomplete coverage is reconciled first.
  */
 export function openBm25StoreWithImport(
 	roundsDir: string,
@@ -712,14 +759,7 @@ export function openBm25StoreWithImport(
 ): Bm25Store {
 	const fsImpl = opts.fsImpl ?? fs;
 	const store = openBm25Store(roundsDir, opts);
-	const artifactExists = fsImpl.existsSync(ownBm25SqlitePath(roundsDir, opts));
-	if (!artifactExists || store.documentCount === 0) {
-		// Pass the full scan seam so recovery can rescan after a generation
-		// change; the merge transaction remains short.
-		rebuildBm25StoreFromRounds(store, roundsDir, { ...opts, fsImpl, emptyGuarded: true });
-		importLegacyBm25Json(store, roundsDir, { ...opts, fsImpl });
-		return store;
-	}
+	reconcileBm25RoundCoverage(store, roundsDir, { ...opts, fsImpl });
 	importLegacyBm25Json(store, roundsDir, { ...opts, fsImpl });
 	return store;
 }
