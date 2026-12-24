@@ -23,23 +23,32 @@ afterEach(() => {
 });
 
 describe("Issue #181 offline acceptance", () => {
-	// claim: issue-181-SC-3/3/named-verification-and-retrieval-parity
-	// claim text: retention, dimensions, metadata, empty/malformed handling, and retrieval parity are verified
-	// claim: issue-181-SC-7/5/separate-approval-preserves-parity-and-q4b
-	// claim text: separately approved expansion preserves the named parity and Q4-B acceptance checks
-	// claim: issue-181-EXT-12/E5a/ordered-difference-blocks-cutover
-	// claim text: an ordered result difference outside Q4-B blocks the later format switch
 	// claim: issue-181-BR-2/BVR-2/exact-ids-and-bounded-cosine
 	// claim text: ordered IDs match exactly and paired nonempty cosine drift is at most 0.00001
 	// claim: issue-181-BR-3/BVR-3/concurrency-failure-and-rollback
 	// claim text: concurrency, failure, and rollback probes preserve committed state
 	// claim: issue-181-BR-4/BVR-4/q4b-and-frozen-eval
 	// claim text: boundary drift is explicit and frozen golden selection and budget diffs are zero
+	// claim: issue-181-SC-3/3/runs-the-named-fixture-a-b-atomicity-q4-b-and-frozen-golden-acceptance-probes
+	// claim text: the acceptance driver directly verifies retention, dimensions, metadata, empty and malformed handling, and retrieval parity
+	// scenario: Scenario: Verify an expanded derivative against named anchors
+	//   Given an expanded derivative and its source comparison fixture
+	//   When verification runs
+	//   Then retention, dimensions, metadata, empty and malformed handling, and retrieval parity are reported
+	//   And any failed check prevents live apply
 	it("runs the named fixture A/B, atomicity, Q4-B, and frozen golden acceptance probes", async () => {
 		const report = await runIssue181Acceptance({ workRoot: tempDir() });
 
 		expect(report.fixture).toBe("issue-181-parity-v1");
 		expect(report.cutover).toBe("accepted");
+		expect(report.verification.passed).toBe(true);
+		expect(report.verification.retention).toBe(true);
+		expect(report.verification.dimensions).toBe(true);
+		expect(report.verification.metadata).toBe(true);
+		expect(report.verification.emptyAndMalformed).toBe(true);
+		expect(report.verification.retrieval.checked).toBe(true);
+		expect(report.verification.retrieval.orderedIdsEqual).toBe(true);
+		expect(report.verification.errors).toEqual([]);
 		for (const comparison of [
 			report.parity.full,
 			report.parity.limited,
@@ -81,6 +90,13 @@ describe("Issue #181 offline acceptance", () => {
 		expect(aboveBoundary.differences).toContain("cosine drift 0.000011 exceeds 0.00001 for a");
 	});
 
+	// claim: issue-181-EXT-12/E5a/blocks-cutover-for-any-ordered-id-difference
+	// claim text: an ordered result difference blocks cutover and is reported
+	// scenario: Scenario: Block the later switch for unacceptable retrieval drift
+	//   Given an ordered result difference outside Q4-B's accepted admission and budget boundary behavior
+	//   When the A/B acceptance check runs
+	//   Then the later format switch is blocked
+	//   And the report identifies the differing result
 	it("blocks cutover for any ordered-ID difference", () => {
 		const comparison = compareParity({
 			baseIds: ["a", "b"],

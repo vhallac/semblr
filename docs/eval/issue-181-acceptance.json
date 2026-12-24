@@ -43,6 +43,19 @@
     "rowCount": 9,
     "roundCount": 7
   },
+  "verification": {
+    "passed": true,
+    "retention": true,
+    "dimensions": true,
+    "metadata": true,
+    "emptyAndMalformed": true,
+    "retrieval": {
+      "checked": true,
+      "orderedIdsEqual": true,
+      "maxCosineDrift": 0
+    },
+    "errors": []
+  },
   "q4b": {
     "admission": {
       "kind": "admission",

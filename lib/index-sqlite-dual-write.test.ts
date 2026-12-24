@@ -95,7 +95,7 @@ function writeImportMarker(root: string): void {
 }
 
 describe("issue-181 compatible dual-write paths", () => {
-	// claim: issue-181-SC-5/4/expanded-own-artifact-rewrite-adoption-recovery-dual-write
+	// claim: issue-181-SC-5/4/dual-writes-rewrite-adoption-and-recovery-through-an-expanded-own-artifact
 	// claim text: Expanded own artifacts retain original payloads, metadata, import markers, and required preserved rows while every affected row has its derived representation.
 	// scenario: Scenario: Rewrite, adopt, or recover through an expanded own artifact
 	//   Given deployed code and an expanded own artifact

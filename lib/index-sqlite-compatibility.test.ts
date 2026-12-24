@@ -138,8 +138,13 @@ describe("Issue #181 mixed-schema JSON-authoritative compatibility", () => {
 		expect(rounds.map((round) => round.roundFile)).toEqual(["rounds/nonempty.json"]);
 	});
 
-	// claim: issue-181-EXT-9/E4a/unexpanded-own-artifact-stays-json-only
-	// claim text: an unexpanded own artifact continues JSON-only reads without implicit ALTER
+	// claim: issue-181-EXT-9/E4a/keeps-an-unexpanded-own-artifact-json-only-without-implicit-alter
+	// claim text: an unexpanded own artifact continues JSON-only reads and writes without implicit ALTER
+	// scenario: Scenario: Continue using an unexpanded own artifact after deployment
+	//   Given deployed code and an own artifact that has not been expanded
+	//   When reads and writes run
+	//   Then existing behavior continues without automatic expansion
+	//   And no format error is produced
 	it("keeps an unexpanded own artifact JSON-only without implicit ALTER", () => {
 		appendHost(HOST, [{ filePath: "rounds/old.json:prompt", vector: [1, 0], model: "m" }]);
 		expect(hasBlobColumn(HOST)).toBe(false);

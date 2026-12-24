@@ -111,13 +111,40 @@ Verification per unit: run the contract verify command from /home/vedat/work/per
   - falsify: input: post-commit report failure: injected report/cleanup failure after commit preserves the prior complete report and reports the committed state accurately.
   - added 2026-12-24T21:42:25Z: appended at tail
   - cancelled 2026-12-24T21:42:43Z: Mechanical plan-creation correction before execution: the nested claim/file grep required both EXT-16 and EXT-17 in both test files, exceeding the approved requirement that each claim be present in its realizing test. Output and scope are unchanged.
-- [ ] unit-006 — F2 claim fidelity
+- [x] unit-006 — F2 claim fidelity
   - input: Working directory: /home/vedat/work/personal/semblr-wt/issue-181-compatible-blob. Inputs: .todo/specs/issue-181.feature, scripts/issue-181-acceptance.ts, scripts/issue-181-acceptance.test.ts, scripts/audit-issue-181-claims.ts, scripts/audit-issue-181-claims.test.ts, docs/issue-181-claim-coverage.md, docs/eval/issue-181-acceptance.json, docs/eval/issue-181-acceptance.md.
   - scope: Stage derived scenarios in .todo/specs/issue-181.feature; correct EXT-1, BR-1, SC-4/EXT-9, EXT-7, and SC-3/SC-7/EXT-12 mappings; add direct SC-3 retention/metadata evidence; replace presence counting with scenario-step/falsifier auditing. Label semantic Given/When/Then-to-assertion walks as inspection evidence, not automated proof.
   - output: Claim-to-scenario fidelity, direct SC-3 evidence, focused claim-audit executable and tests, and corrected claim mappings; one coherent unit commit.
   - verify: npm test -- scripts/audit-issue-181-claims.test.ts scripts/issue-181-acceptance.test.ts && ./node_modules/.bin/tsx scripts/audit-issue-181-claims.ts
   - falsify: input: invalid claim mapping: a legacy or sibling-test claim mapping fails the audit.
   - added 2026-12-24T21:42:25Z: appended at tail
+  - done 2026-12-24T23:34:46Z: Declared verify (restored implementation):
+    npm test -- scripts/audit-issue-181-claims.test.ts scripts/issue-181-acceptance.test.ts && ./node_modules/.bin/tsx scripts/audit-issue-181-claims.ts
+     Test Files  2 passed (2)
+          Tests  9 passed (9)
+    FULL_SCENARIO_BLOCKS=18
+    INSPECTION_ONLY_LEGACY_BLOCKS=27
+    SCENARIO_RULES=18
+    SEMANTIC_GIVEN_WHEN_THEN_WALKS=inspection-evidence-not-automated-proof
+    CLAIM_FIDELITY_AUDIT=PASS
+    
+    Declared falsifier (invalid legacy EXT-12 claim mapping):
+    FULL_SCENARIO_BLOCKS=17
+    INSPECTION_ONLY_LEGACY_BLOCKS=28
+    SCENARIO_RULES=18
+    SEMANTIC_GIVEN_WHEN_THEN_WALKS=inspection-evidence-not-automated-proof
+    ERROR: issue-181-EXT-12/E5a/blocks-cutover-for-any-ordered-id-difference: legacy scenario record; full Given/When/Then steps are required
+    falsifier exit: 1
+    
+    Repository gate:
+    npm run verify
+     Test Files  72 passed (72)
+          Tests  1140 passed (1140)
+    Statements   : 91.33% ( 5442/5958 )
+    Branches     : 83.78% ( 3384/4039 )
+    Functions    : 93.21% ( 921/988 )
+    Lines        : 92.81% ( 4884/5262 )
+    falsify-outcome: invalid claim mapping: legacy EXT-12 mapping failed with the named legacy scenario error (exit 1); restored declared verify passed
 - [ ] unit-007 — Documentation and final gate
   - input: Working directory: /home/vedat/work/personal/semblr-wt/issue-181-compatible-blob. Inputs: README.md, design/decisions/035-compatible-sqlite-blob-expansion.md, docs/issue-181-claim-coverage.md, docs/eval/issue-181-acceptance.json, docs/eval/issue-181-acceptance.md, .todo/findings.md, .todo/progress.md.
   - scope: Reconcile README, decision 035, claim-coverage documentation, and generated acceptance reports with the implemented behavior. Record estimate-versus-actual and promote only durable findings before the tail; do not make remote transitions.

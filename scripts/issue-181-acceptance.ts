@@ -23,6 +23,7 @@ import { createDefaultStatsState } from "../lib/stats.ts";
 import { cosineSimilarity, normalize } from "../lib/vector.ts";
 import { type EvalRetrievalResult, evaluateRetrieval } from "./eval-retrieval.ts";
 import type { GoldenLabelsFile } from "./ingest-golden-labels.ts";
+import { type MigrationVerification, verifyMigration } from "./migrate.ts";
 
 export const ISSUE_181_PARITY_FIXTURE = "issue-181-parity-v1";
 export const ISSUE_181_BASE_REVISION = "763ae0bc71169f51ede7b4dc601c303fb6bade43";
@@ -86,6 +87,7 @@ export interface AcceptanceReport {
 		rowCount: number;
 		roundCount: number;
 	};
+	verification: MigrationVerification;
 	q4b: {
 		admission: BoundaryResult;
 		budget: BoundaryResult;
@@ -654,12 +656,16 @@ export async function runIssue181Acceptance(
 		const reverseLimited = parityBetween(baseOldLimited, prExpandedLimited);
 		const blobCosine = blobCosineComparison(prOldFull, readDerivedVectors(fixture.prExpandedRounds));
 		const q4b = probeQ4b();
+		const verification = verifyMigration(
+			path.join(fixture.oldRounds, `index.${HOST}.sqlite`),
+			path.join(fixture.prExpandedRounds, `index.${HOST}.sqlite`),
+		);
 		const failureAtomicity = probeFailureAtomicity(runRoot);
 		const frozenGoldenEval = probeFrozenGoldenEval(runRoot);
 		const parityAccepted = [full, limited, reverseFull, reverseLimited, blobCosine].every(
 			(result) => result.accepted,
 		);
-		const accepted = parityAccepted && q4b.accepted && frozenGoldenEval.accepted;
+		const accepted = parityAccepted && verification.passed && q4b.accepted && frozenGoldenEval.accepted;
 		return {
 			fixture: ISSUE_181_PARITY_FIXTURE,
 			baseRevision,
@@ -680,6 +686,7 @@ export async function runIssue181Acceptance(
 				rowCount: prOldFull.rows.length,
 				roundCount: prOldFull.rounds.length,
 			},
+			verification,
 			q4b,
 			failureAtomicity,
 			frozenGoldenEval,
@@ -704,6 +711,15 @@ export function renderAcceptanceReport(report: AcceptanceReport): string {
 		`- Ordered IDs and paired nonempty cosine bound: ${[report.parity.full, report.parity.limited, report.parity.reverseFull, report.parity.reverseLimited, report.parity.blobCosine].every((result) => result.accepted) ? "accepted" : "blocked"}`,
 		`- Maximum derived-BLOB cosine drift: ${report.parity.blobCosine.maxCosineDrift}`,
 		`- Retrieval rules: ${report.parity.rules.join("; ")}`,
+		"",
+		"## Migration verification",
+		"",
+		`- Passed: ${report.verification.passed}`,
+		`- Retention: ${report.verification.retention}`,
+		`- Dimensions: ${report.verification.dimensions}`,
+		`- Metadata and import markers: ${report.verification.metadata}`,
+		`- Empty and malformed handling: ${report.verification.emptyAndMalformed}`,
+		`- Retrieval: ${JSON.stringify(report.verification.retrieval)}`,
 		"",
 		"## Q4-B",
 		"",
