@@ -68,6 +68,14 @@ erase-short-embeddings *args:
 query query *args:
     echo "search interactions for '{{query}}'" | pi --print --no-builtin-tools -e ./src/semblr.ts
 
+# Rehearse compatible SQLite BLOB expansion on a consistent derivative.
+# Default is check/rehearse; live apply requires separate per-artifact approval.
+# Usage: just migrate
+#        just migrate --apply --approve /path/to/rounds/index.<hostId>.sqlite
+migrate *args:
+    SEMBLR_ROUNDS_DIR="{{SEMBLR_ROUNDS_DIR}}" \
+        npx tsx scripts/migrate.ts {{args}}
+
 # Create a frozen local corpus snapshot for retrieval evaluation
 # Usage: just snapshot
 #        just snapshot --out /tmp/semblr-snapshot
