@@ -5,6 +5,7 @@ import { load } from "sqlite-vec";
 import { splitVectorIndexMetadata } from "./index-io.ts";
 import { LEGACY_INDEX_FILENAME } from "./index-shards.ts";
 import { metadataFromRow, ownSqliteArtifactPath } from "./index-sqlite.ts";
+import { encodeVectorBlob } from "./index-sqlite-migrate.ts";
 import type { RecoveryLockAcquire } from "./index-sqlite-recovery.ts";
 import { discardCorruptArtifactGuarded, isOwnArtifactHealthy } from "./index-sqlite-recovery.ts";
 import type { IndexEntry } from "./index-storage.ts";
@@ -394,22 +395,32 @@ export function ensureOwnIndexArtifact(
 			// is now visible, and this process skips the import (exactly once).
 			const raceMarker = db.prepare("SELECT 1 AS present FROM import_marker WHERE id = 1").get();
 			if (raceMarker === undefined) {
+				const columns = db.prepare("PRAGMA table_info(index_rows)").all() as Array<{ name: unknown }>;
+				const hasVectorBlob = columns.some((column) => column.name === "vector_blob");
 				for (const csvPath of csvCandidates) {
 					for (const row of readLegacyCsvRows(csvPath, fsImpl, warn)) {
 						const label = splitLabel(row.filePath);
-						db.prepare(
-							`INSERT INTO index_rows (file_path, label, model, vector, embedding_input_hash)
-							 VALUES (?, ?, ?, ?, ?)
-							 ON CONFLICT (file_path, label, model) DO UPDATE SET
-								vector = excluded.vector,
-								embedding_input_hash = excluded.embedding_input_hash`,
-						).run(
-							row.filePath,
-							label,
-							row.model ?? "",
-							JSON.stringify(row.vector),
-							row.embeddingInputHash ?? null,
+						const vector = JSON.stringify(row.vector);
+						const hash = row.embeddingInputHash ?? null;
+						const upsert = db.prepare(
+							hasVectorBlob
+								? `INSERT INTO index_rows (file_path, label, model, vector, embedding_input_hash, vector_blob)
+								 VALUES (?, ?, ?, ?, ?, ?)
+								 ON CONFLICT (file_path, label, model) DO UPDATE SET
+									vector = excluded.vector,
+									embedding_input_hash = excluded.embedding_input_hash,
+									vector_blob = excluded.vector_blob`
+								: `INSERT INTO index_rows (file_path, label, model, vector, embedding_input_hash)
+								 VALUES (?, ?, ?, ?, ?)
+								 ON CONFLICT (file_path, label, model) DO UPDATE SET
+									vector = excluded.vector,
+									embedding_input_hash = excluded.embedding_input_hash`,
 						);
+						if (hasVectorBlob) {
+							upsert.run(row.filePath, label, row.model ?? "", vector, hash, encodeVectorBlob(row.vector));
+						} else {
+							upsert.run(row.filePath, label, row.model ?? "", vector, hash);
+						}
 						importedRows++;
 					}
 					convertedName =

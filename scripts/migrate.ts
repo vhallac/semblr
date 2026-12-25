@@ -1,0 +1,526 @@
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { pathToFileURL } from "node:url";
+import { atomicWriteFileSync } from "../lib/atomic-write.ts";
+import { clearForeignBacklog } from "../lib/foreign-backlog.ts";
+import { ownSqliteArtifactPath, resolveIndexArtifacts } from "../lib/index-sqlite.ts";
+import { assertSqliteDerivativeDisjoint, copySqliteArtifact } from "../lib/index-sqlite-copy.ts";
+import {
+	decodeVectorBlob,
+	type ExpandIndexSqliteResult,
+	encodeVectorBlob,
+	expandIndexSqliteArtifact,
+} from "../lib/index-sqlite-migrate.ts";
+import { queryIndexSqlite } from "../lib/index-sqlite-query.ts";
+import { readIndexSqliteRows } from "../lib/index-sqlite-write.ts";
+import type { IndexEntry } from "../lib/index-storage.ts";
+import { reportForeignArtifacts, resolveScriptConfig, type ScriptConfigOptions } from "../lib/script-config.ts";
+
+interface ArtifactRow {
+	[key: string]: unknown;
+}
+
+interface ArtifactSnapshot {
+	fingerprint: string;
+	columns: ArtifactRow[];
+	rows: ArtifactRow[];
+	markers: ArtifactRow[];
+}
+
+export interface RetrievalVerification {
+	checked: boolean;
+	orderedIdsEqual: boolean;
+	maxCosineDrift: number | null;
+	error?: string;
+}
+
+export interface MigrationVerification {
+	passed: boolean;
+	retention: boolean;
+	dimensions: boolean;
+	metadata: boolean;
+	emptyAndMalformed: boolean;
+	retrieval: RetrievalVerification;
+	errors: string[];
+}
+
+export interface MigrationReport {
+	mode: "rehearse" | "apply";
+	status: "passed" | "failed";
+	artifactPath: string;
+	derivativePath?: string;
+	reportPath?: string;
+	derivativeDiscarded: boolean;
+	applyAllowed: boolean;
+	formatSwitchBlocked: boolean;
+	expansion?: ExpandIndexSqliteResult;
+	liveExpansion?: ExpandIndexSqliteResult;
+	verification?: MigrationVerification;
+	error?: string;
+}
+
+export interface RunMigrateOptions extends ScriptConfigOptions {
+	args?: string[];
+	apply?: boolean;
+	approve?: string;
+	derivativePath?: string;
+	stdout?: Pick<typeof console, "log">;
+	stderr?: Pick<typeof console, "error">;
+	fsImpl?: typeof fs;
+	/** Test seam for forcing a verification failure without touching a live artifact. */
+	verifyExpansion?: (sourcePath: string, expandedPath: string) => MigrationVerification;
+}
+
+function errorMessage(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
+
+function expandHome(value: string): string {
+	return value.replace(/^~(?=$|\/)/, os.homedir());
+}
+
+function parseArgs(args: readonly string[]): { apply: boolean; approve: string | null; derivativePath: string | null } {
+	let apply = false;
+	let approve: string | null = null;
+	let derivativePath: string | null = null;
+	for (let index = 0; index < args.length; index++) {
+		const arg = args[index];
+		if (arg === "--apply") {
+			apply = true;
+		} else if (arg === "--approve" || arg === "--derivative") {
+			const value = args[index + 1];
+			if (!value) throw new Error(`${arg} requires a path`);
+			if (arg === "--approve") approve = value;
+			else derivativePath = value;
+			index++;
+		} else {
+			throw new Error(`unknown migration argument: ${arg}`);
+		}
+	}
+	return { apply, approve, derivativePath };
+}
+
+function normalizedValue(value: unknown): unknown {
+	if (value instanceof Uint8Array) return { $blob: Buffer.from(value).toString("hex") };
+	if (value instanceof ArrayBuffer) return { $blob: Buffer.from(value).toString("hex") };
+	if (typeof value === "bigint") return { $bigint: value.toString() };
+	return value;
+}
+
+function normalizedRow(row: ArtifactRow): ArtifactRow {
+	return Object.fromEntries(
+		Object.keys(row)
+			.sort()
+			.map((key) => [key, normalizedValue(row[key])]),
+	);
+}
+
+function readTable(
+	db: DatabaseSync,
+	table: "index_rows" | "import_marker",
+	orderBy: string,
+	includeRowid = false,
+): ArtifactRow[] {
+	const exists = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table);
+	if (!exists) return [];
+	const rowId = includeRowid ? "rowid, " : "";
+	return db.prepare(`SELECT ${rowId}* FROM ${table} ORDER BY ${orderBy}`).all() as ArtifactRow[];
+}
+
+/** Read the complete original/schema state used for source revalidation. */
+function readArtifactSnapshot(artifactPath: string): ArtifactSnapshot {
+	const db = new DatabaseSync(artifactPath, { readOnly: true });
+	try {
+		const columns = db.prepare("PRAGMA table_info(index_rows)").all() as ArtifactRow[];
+		if (columns.length === 0) throw new Error(`SQLite index_rows table is missing: ${artifactPath}`);
+		// Retrieval tie-breaks on rowid, so include it in the source fingerprint.
+		const rows = readTable(db, "index_rows", "file_path, label, model, rowid", true);
+		const markers = readTable(db, "import_marker", "id");
+		return {
+			fingerprint: JSON.stringify({
+				columns: columns.map(normalizedRow),
+				rows: rows.map(normalizedRow),
+				markers: markers.map(normalizedRow),
+			}),
+			columns,
+			rows,
+			markers,
+		};
+	} finally {
+		db.close();
+	}
+}
+
+function originalRow(row: ArtifactRow): ArtifactRow {
+	return Object.fromEntries(Object.entries(row).filter(([key]) => key !== "vector_blob"));
+}
+
+function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
+	return left.byteLength === right.byteLength && Buffer.from(left).equals(Buffer.from(right));
+}
+
+function asBlob(value: unknown): Uint8Array | null {
+	if (value === null || value === undefined) return null;
+	if (value instanceof Uint8Array) return value;
+	if (value instanceof ArrayBuffer) return new Uint8Array(value);
+	throw new Error("vector_blob is not bytes or NULL");
+}
+
+function retrievalId(entry: IndexEntry): string {
+	return JSON.stringify([entry.filePath, entry.model ?? "", entry.vector, entry.embeddingInputHash ?? null]);
+}
+
+/** Compare production retrieval on isolated copies of the old and expanded artifacts. */
+function verifyRetrievalParity(sourcePath: string, expandedPath: string): RetrievalVerification {
+	const temporaryRoot = fs.mkdtempSync(path.join(os.tmpdir(), "semblr-migrate-parity-"));
+	try {
+		const entries = readIndexSqliteRows(sourcePath);
+		const queryVectors = new Map<string, number[]>();
+		for (const entry of entries) {
+			const model = entry.model ?? "";
+			if (entry.vector.length > 0 && !queryVectors.has(model)) queryVectors.set(model, entry.vector);
+		}
+		if (queryVectors.size === 0) return { checked: true, orderedIdsEqual: true, maxCosineDrift: 0 };
+
+		const baselineDir = path.join(temporaryRoot, "baseline");
+		const expandedDir = path.join(temporaryRoot, "expanded");
+		fs.mkdirSync(baselineDir, { recursive: true });
+		fs.mkdirSync(expandedDir, { recursive: true });
+		const baselineArtifact = path.join(baselineDir, "index.verification.sqlite");
+		const expandedArtifact = path.join(expandedDir, "index.verification.sqlite");
+		copySqliteArtifact(sourcePath, baselineArtifact);
+		copySqliteArtifact(expandedPath, expandedArtifact);
+		const queryOptions = {
+			limit: Math.max(entries.length, 1),
+			hostname: "verification",
+			configuredHostId: "verification",
+		};
+		const baseline = queryIndexSqlite(baselineDir, queryVectors, queryOptions);
+		const expanded = queryIndexSqlite(expandedDir, queryVectors, queryOptions);
+		const orderedIdsEqual =
+			baseline.length === expanded.length &&
+			baseline.every((entry, index) => retrievalId(entry) === retrievalId(expanded[index]));
+		let maxCosineDrift = 0;
+		for (let index = 0; index < Math.min(baseline.length, expanded.length); index++) {
+			maxCosineDrift = Math.max(maxCosineDrift, Math.abs(baseline[index].similarity - expanded[index].similarity));
+		}
+		return { checked: true, orderedIdsEqual, maxCosineDrift };
+	} catch (error) {
+		return { checked: false, orderedIdsEqual: false, maxCosineDrift: null, error: errorMessage(error) };
+	} finally {
+		fs.rmSync(temporaryRoot, { recursive: true, force: true });
+	}
+}
+
+/**
+ * Verify retention, metadata, dimensions, empty/malformed handling, and retrieval
+ * parity. The source is a consistent pre-expansion derivative, never a live write.
+ */
+export function verifyMigration(sourcePath: string, expandedPath: string): MigrationVerification {
+	const errors: string[] = [];
+	let source: ArtifactSnapshot;
+	let expanded: ArtifactSnapshot;
+	try {
+		source = readArtifactSnapshot(sourcePath);
+		expanded = readArtifactSnapshot(expandedPath);
+	} catch (error) {
+		const message = errorMessage(error);
+		return {
+			passed: false,
+			retention: false,
+			dimensions: false,
+			metadata: false,
+			emptyAndMalformed: false,
+			retrieval: { checked: false, orderedIdsEqual: false, maxCosineDrift: null, error: message },
+			errors: [message],
+		};
+	}
+
+	const sourceRows = source.rows.map(originalRow).map(normalizedRow);
+	const expandedRows = expanded.rows.map(originalRow).map(normalizedRow);
+	let retention = JSON.stringify(sourceRows) === JSON.stringify(expandedRows);
+	const metadata =
+		JSON.stringify(source.markers.map(normalizedRow)) === JSON.stringify(expanded.markers.map(normalizedRow)) &&
+		JSON.stringify(source.rows.map((row) => normalizedRow(originalRow(row)))) ===
+			JSON.stringify(expanded.rows.map((row) => normalizedRow(originalRow(row))));
+	if (!retention) errors.push("original rows or vectors differ");
+	if (!metadata) errors.push("metadata or import markers differ");
+
+	const blobColumn = expanded.columns.find((column) => column.name === "vector_blob");
+	let dimensions = Boolean(
+		blobColumn && String(blobColumn.type).toUpperCase() === "BLOB" && Number(blobColumn.notnull) === 0,
+	);
+	let emptyAndMalformed = dimensions;
+	if (!dimensions) errors.push("vector_blob must be a nullable BLOB column");
+	const sourceByKey = new Map(
+		source.rows.map((row) => [JSON.stringify([row.file_path, row.label, row.model]), row] as const),
+	);
+	for (const row of expanded.rows) {
+		const key = JSON.stringify([row.file_path, row.label, row.model]);
+		const sourceRow = sourceByKey.get(key);
+		if (!sourceRow) {
+			retention = false;
+			errors.push(`unexpected expanded row: ${key}`);
+			continue;
+		}
+		try {
+			const vector = JSON.parse(String(row.vector)) as unknown;
+			if (!Array.isArray(vector)) throw new Error("vector is not a JSON array");
+			const expected = encodeVectorBlob(vector as number[]);
+			const actual = asBlob(row.vector_blob);
+			if (actual === null) throw new Error("vector_blob was not backfilled");
+			if (actual.byteLength !== vector.length * 4 || decodeVectorBlob(actual).length !== vector.length) {
+				dimensions = false;
+				errors.push(`dimension mismatch: ${key}`);
+			}
+			if (!bytesEqual(actual, expected)) {
+				emptyAndMalformed = false;
+				errors.push(`derived vector differs from JSON: ${key}`);
+			}
+			if (vector.length === 0 && actual.byteLength !== 0) {
+				emptyAndMalformed = false;
+				errors.push(`empty vector is not zero-length: ${key}`);
+			}
+		} catch (error) {
+			dimensions = false;
+			emptyAndMalformed = false;
+			errors.push(`${key}: ${errorMessage(error)}`);
+		}
+	}
+	if (source.rows.length !== expanded.rows.length) {
+		retention = false;
+		errors.push("row count differs");
+	}
+
+	const retrieval = verifyRetrievalParity(sourcePath, expandedPath);
+	if (
+		!retrieval.checked ||
+		!retrieval.orderedIdsEqual ||
+		retrieval.maxCosineDrift === null ||
+		retrieval.maxCosineDrift > 0.00001
+	) {
+		errors.push("retrieval parity check failed");
+	}
+	return {
+		passed:
+			retention &&
+			dimensions &&
+			metadata &&
+			emptyAndMalformed &&
+			retrieval.checked &&
+			retrieval.orderedIdsEqual &&
+			retrieval.maxCosineDrift !== null &&
+			retrieval.maxCosineDrift <= 0.00001,
+		retention,
+		dimensions,
+		metadata,
+		emptyAndMalformed,
+		retrieval,
+		errors,
+	};
+}
+
+function removeArtifactFiles(artifactPath: string, fsImpl: typeof fs): void {
+	for (const suffix of ["", "-wal", "-shm", "-journal"]) fsImpl.rmSync(`${artifactPath}${suffix}`, { force: true });
+}
+
+function emptyVerification(): MigrationVerification {
+	return {
+		passed: true,
+		retention: true,
+		dimensions: true,
+		metadata: true,
+		emptyAndMalformed: true,
+		retrieval: { checked: true, orderedIdsEqual: true, maxCosineDrift: 0 },
+		errors: [],
+	};
+}
+
+export async function runMigrate(options: RunMigrateOptions = {}): Promise<number> {
+	const config = resolveScriptConfig(options);
+	const fsImpl = options.fsImpl ?? fs;
+	const out = options.stdout ?? console;
+	const err = options.stderr ?? console;
+	const args = options.args ?? process.argv.slice(2);
+	const roundsDir = path.resolve(config.roundsDir);
+	const ownArtifact = ownSqliteArtifactPath(roundsDir, { configuredHostId: config.hostId });
+	const mode = options.apply || args.includes("--apply") ? "apply" : "rehearse";
+	let runDir: string | undefined;
+	let derivativePath: string | undefined;
+	let baselinePath: string | undefined;
+	let derivativeCreated = false;
+	let expansion: ExpandIndexSqliteResult | undefined;
+	let verification: MigrationVerification | undefined;
+	let liveExpansion: ExpandIndexSqliteResult | undefined;
+
+	const complete = (report: MigrationReport, exitCode: number): number => {
+		let finalCode = exitCode;
+		// Once the live expansion returns, its commit is the outcome to report.
+		// Report and cleanup failures must not turn that applied state into a failure.
+		if (liveExpansion) {
+			report.status = "passed";
+			report.applyAllowed = true;
+			report.formatSwitchBlocked = false;
+		}
+		if (runDir) {
+			report.reportPath = path.join(runDir, "report.json");
+			try {
+				atomicWriteFileSync(report.reportPath, `${JSON.stringify(report, null, 2)}\n`, fsImpl);
+			} catch (error) {
+				finalCode = 1;
+				const reportError = `could not write migration report: ${errorMessage(error)}`;
+				report.error = report.error ? `${report.error}; ${reportError}` : reportError;
+				if (!liveExpansion) {
+					report.status = "failed";
+					report.applyAllowed = false;
+					report.formatSwitchBlocked = true;
+				}
+			}
+		}
+		out.log(JSON.stringify(report));
+		if (finalCode !== 0) err.error(report.error ?? "migration failed");
+		return finalCode;
+	};
+
+	try {
+		// This is the common decision-025 surface. Its backlog writes are advisory;
+		// migration preserves pending entries until the approved live apply completes.
+		reportForeignArtifacts(roundsDir, "migrate", path.basename(ownArtifact), config.hostId, out, {
+			preserveBacklog: true,
+		});
+		const parsed = parseArgs(args);
+		const apply = options.apply ?? parsed.apply;
+		const approve = options.approve ?? parsed.approve;
+		const requestedDerivative = options.derivativePath ?? parsed.derivativePath;
+		if (approve && !apply) throw new Error("--approve requires --apply");
+		if (apply && !approve) throw new Error("live apply requires separate explicit --approve <own-artifact> approval");
+		if (approve && path.resolve(expandHome(approve)) !== ownArtifact) {
+			throw new Error(`approval must name exactly the own artifact: ${ownArtifact}`);
+		}
+		if (!fsImpl.existsSync(ownArtifact)) {
+			if (apply) throw new Error(`own artifact does not exist: ${ownArtifact}`);
+			return complete(
+				{
+					mode,
+					status: "passed",
+					artifactPath: ownArtifact,
+					derivativeDiscarded: false,
+					applyAllowed: false,
+					formatSwitchBlocked: false,
+					verification: emptyVerification(),
+				},
+				0,
+			);
+		}
+
+		runDir = fsImpl.mkdtempSync(path.join(path.dirname(roundsDir), ".migrate-"));
+		derivativePath = requestedDerivative
+			? path.resolve(expandHome(requestedDerivative))
+			: path.join(runDir, path.basename(ownArtifact));
+		baselinePath = path.join(runDir, "baseline.sqlite");
+		const discoveredArtifacts = resolveIndexArtifacts(roundsDir).artifacts;
+		assertSqliteDerivativeDisjoint(derivativePath, [
+			ownArtifact,
+			...discoveredArtifacts.filter((artifact) => artifact.ownership !== "legacy").map((artifact) => artifact.path),
+		]);
+		for (const artifact of discoveredArtifacts) {
+			if (path.resolve(artifact.path) === path.resolve(derivativePath)) {
+				throw new Error(`derivative must not overwrite a discovered artifact: ${derivativePath}`);
+			}
+		}
+
+		const sourceBefore = readArtifactSnapshot(ownArtifact);
+		copySqliteArtifact(ownArtifact, derivativePath, { fsImpl });
+		derivativeCreated = true;
+		copySqliteArtifact(derivativePath, baselinePath, { fsImpl });
+		expansion = expandIndexSqliteArtifact(derivativePath);
+		verification = (options.verifyExpansion ?? verifyMigration)(baselinePath, derivativePath);
+		const sourceAfter = readArtifactSnapshot(ownArtifact);
+		if (sourceBefore.fingerprint !== sourceAfter.fingerprint) {
+			throw new Error("source changed during rehearsal; request a fresh derivative");
+		}
+		if (!verification.passed) throw new Error(`derivative verification failed: ${verification.errors.join("; ")}`);
+
+		if (apply) {
+			const beforeApply = readArtifactSnapshot(ownArtifact);
+			if (beforeApply.fingerprint !== sourceBefore.fingerprint) {
+				throw new Error("source changed before live apply; request a fresh derivative");
+			}
+			liveExpansion = expandIndexSqliteArtifact(ownArtifact);
+			try {
+				// The live expansion committed; only now may the completed own entry clear.
+				clearForeignBacklog(roundsDir, "migrate", [path.basename(ownArtifact)], fsImpl);
+			} catch {
+				// Advisory state.
+			}
+		}
+		let cleanupError: string | undefined;
+		try {
+			removeArtifactFiles(baselinePath, fsImpl);
+		} catch (error) {
+			if (!liveExpansion) throw error;
+			cleanupError = `could not clean up migration files: ${errorMessage(error)}`;
+		}
+		return complete(
+			{
+				mode,
+				status: "passed",
+				artifactPath: ownArtifact,
+				derivativePath,
+				derivativeDiscarded: false,
+				applyAllowed: apply,
+				formatSwitchBlocked: false,
+				expansion,
+				liveExpansion,
+				verification,
+				error: cleanupError,
+			},
+			cleanupError ? 1 : 0,
+		);
+	} catch (error) {
+		const applied = liveExpansion !== undefined;
+		let cleanupError = "";
+		try {
+			if (applied) {
+				if (baselinePath) removeArtifactFiles(baselinePath, fsImpl);
+			} else {
+				if (derivativeCreated && derivativePath) removeArtifactFiles(derivativePath, fsImpl);
+				if (baselinePath) removeArtifactFiles(baselinePath, fsImpl);
+			}
+		} catch (cleanupFailure) {
+			cleanupError = `; cleanup failed: ${errorMessage(cleanupFailure)}`;
+		}
+		return complete(
+			{
+				mode,
+				status: applied ? "passed" : "failed",
+				artifactPath: ownArtifact,
+				derivativePath,
+				derivativeDiscarded: applied ? false : derivativeCreated,
+				applyAllowed: applied,
+				formatSwitchBlocked: !applied,
+				...(applied ? { expansion, liveExpansion, verification } : {}),
+				error: `${errorMessage(error)}${cleanupError}`,
+			},
+			1,
+		);
+	}
+}
+
+export function isMainModule(metaUrl: string, argv1 = process.argv[1]): boolean {
+	return argv1 ? pathToFileURL(argv1).href === metaUrl : false;
+}
+
+async function main() {
+	const exitCode = await runMigrate();
+	if (exitCode !== 0) process.exit(exitCode);
+}
+
+if (isMainModule(import.meta.url)) {
+	main().catch((error) => {
+		console.error("❌ Error:", error);
+		process.exit(1);
+	});
+}
