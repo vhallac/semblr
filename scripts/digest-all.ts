@@ -247,6 +247,8 @@ export interface DigestAllOptions extends ScriptConfigOptions {
 	stdout?: Pick<typeof console, "log">;
 	stderr?: Pick<typeof console, "error">;
 	fsImpl?: typeof fs;
+	/** Stop dequeuing new rounds when aborted; in-flight rounds still settle and flush. */
+	signal?: AbortSignal;
 	/** Rebuild the tool-call fulltext index from existing round files only — no re-embedding. */
 	toolsOnly?: boolean;
 	/**
@@ -635,10 +637,52 @@ export async function runDigestAll(options: DigestAllOptions = {}): Promise<numb
 		out.log("");
 	}
 
+	// One idempotent, single-flight cleanup path for normal completion, fatal
+	// errors, and interruption. Each durable flush is attempted independently.
+	let flushPromise: Promise<void> | undefined;
+	const flushCompletedWork = (): Promise<void> => {
+		flushPromise ??= (async () => {
+			const flushErrors: unknown[] = [];
+			if (indexDirty) {
+				try {
+					rewriteOwnIndexSqlite(shardRoot, ownEntries, {
+						configuredHostId: hostId,
+						baselineEntries: ownEntriesBaseline,
+					});
+				} catch (e) {
+					flushErrors.push(e);
+				}
+			}
+			if (bm25Dirty) {
+				try {
+					writeBm25Index(bm25IndexPath, bm25Index, f);
+				} catch (e) {
+					flushErrors.push(e);
+				}
+			}
+			if (indexDirty && flushErrors.length === 0) {
+				try {
+					recordForeignBacklog(
+						shardRoot,
+						"digest-all",
+						describeForeignIndexArtifacts(shardRoot, { configuredHostId: hostId, fsImpl: f }),
+						f,
+					);
+				} catch {
+					// The backlog is advisory state — a failed record must never
+					// break the sweep it describes.
+				}
+			}
+			if (flushErrors.length === 1) throw flushErrors[0];
+			if (flushErrors.length > 1) throw new AggregateError(flushErrors, "Vector and BM25 flushes failed");
+		})();
+		return flushPromise;
+	};
+
 	if (totalNew === 0) {
-		if (bm25Dirty) writeBm25Index(bm25IndexPath, bm25Index, f);
+		if (bm25Dirty) await flushCompletedWork();
 		out.log("✨ Nothing to do — all sessions already indexed!");
-		return 0;
+		return options.signal?.aborted ? 130 : 0;
 	}
 
 	// Parallel embedding with concurrency limit
@@ -696,6 +740,7 @@ export async function runDigestAll(options: DigestAllOptions = {}): Promise<numb
 		// the file is flushed exactly once after the batch (below), mirroring the
 		// flushBm25 seam of indexRecoveredRounds (lib/session-backfill.ts).
 		upsertBm25Round(bm25Index, roundFile, roundTextForBm25(round));
+		bm25Dirty = true;
 		for (const staleFile of staleFiles) {
 			deleteBm25Round(bm25Index, staleFile);
 		}
@@ -855,16 +900,29 @@ export async function runDigestAll(options: DigestAllOptions = {}): Promise<numb
 		}
 	}
 
-	// Run with concurrency limit
+	// Run with concurrency limit. Fatal errors and abort signals stop new
+	// dequeues; every worker finishes its current round before cleanup starts.
 	const queue = [...allRounds];
 	const workers: Promise<void>[] = [];
+	let fatalError: unknown;
+	let hasFatalError = false;
 
 	for (let i = 0; i < concurrency; i++) {
 		workers.push(
 			(async () => {
-				while (queue.length > 0) {
+				while (queue.length > 0 && !hasFatalError && !options.signal?.aborted) {
+					// Check and shift are synchronous: a signal handled between event
+					// loop turns either stops this dequeue or finds the round in flight.
 					const round = queue.shift();
-					if (round) await processRound(round);
+					if (!round) continue;
+					try {
+						await processRound(round);
+					} catch (e) {
+						if (!hasFatalError) {
+							hasFatalError = true;
+							fatalError = e;
+						}
+					}
 				}
 			})(),
 		);
@@ -874,46 +932,23 @@ export async function runDigestAll(options: DigestAllOptions = {}): Promise<numb
 	await Promise.all(workers);
 	const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
 
-	// Persist completed vector rows first and attempt both flushes independently:
-	// a derived BM25 failure must not strand expensive embedding work. The
-	// SQLite rewrite preserves concurrent appends through its baseline merge;
-	// foreign artifacts remain read-only. A no-op vector batch is not rewritten.
-	const flushErrors: unknown[] = [];
-	if (indexDirty) {
-		try {
-			rewriteOwnIndexSqlite(shardRoot, ownEntries, {
-				configuredHostId: hostId,
-				baselineEntries: ownEntriesBaseline,
-			});
-		} catch (e) {
-			flushErrors.push(e);
-		}
-	}
+	let flushError: unknown;
+	let hasFlushError = false;
 	try {
-		writeBm25Index(bm25IndexPath, bm25Index, f);
+		await flushCompletedWork();
 	} catch (e) {
-		flushErrors.push(e);
+		hasFlushError = true;
+		flushError = e;
 	}
-	if (flushErrors.length === 1) throw flushErrors[0];
-	if (flushErrors.length > 1) throw new AggregateError(flushErrors, "Vector and BM25 flushes failed");
-
-	// Issue #149 (OI-8) / #158: the sweep rewrote the host's own artifact; the
-	// foreign artifacts are still outstanding. The record replaces the entries
-	// of this script — including the entry the other host recorded for this
-	// host's artifact, which the sweep just resolved.
-	if (indexDirty) {
-		try {
-			recordForeignBacklog(
-				shardRoot,
-				"digest-all",
-				describeForeignIndexArtifacts(shardRoot, { configuredHostId: hostId, fsImpl: f }),
-				f,
-			);
-		} catch {
-			// The backlog is advisory state — a failed record must never
-			// break the sweep it describes.
-		}
+	if (hasFatalError) {
+		if (hasFlushError) err.error(`❌ Flush after fatal error: ${String(flushError)}`);
+		throw fatalError;
 	}
+	if (options.signal?.aborted) {
+		if (hasFlushError) err.error(`❌ Flush after SIGINT: ${String(flushError)}`);
+		return 130;
+	}
+	if (hasFlushError) throw flushError;
 
 	const finalCount = ownEntries.length + foreignEntries.length;
 
@@ -937,13 +972,26 @@ export function isMainModule(metaUrl: string, argv1 = process.argv[1]): boolean 
 
 async function main() {
 	const toolsOnly = process.argv.includes("--tools-only");
-	const exitCode = await runDigestAll({ toolsOnly });
-	if (exitCode !== 0) process.exit(exitCode);
+	const controller = new AbortController();
+	let sigintCount = 0;
+	const onSigint = () => {
+		sigintCount++;
+		if (sigintCount > 1) process.exit(130);
+		controller.abort();
+		console.error("⚠️ SIGINT received; flushing completed work after in-flight rounds settle");
+	};
+	process.on("SIGINT", onSigint);
+	try {
+		const exitCode = await runDigestAll({ toolsOnly, signal: controller.signal });
+		process.exitCode = exitCode === 0 && controller.signal.aborted ? 130 : exitCode;
+	} finally {
+		process.removeListener("SIGINT", onSigint);
+	}
 }
 
 if (isMainModule(import.meta.url)) {
 	main().catch((err) => {
 		console.error("❌ Fatal:", err);
-		process.exit(1);
+		process.exitCode = 1;
 	});
 }

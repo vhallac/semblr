@@ -1,4 +1,6 @@
+import { spawn } from "node:child_process";
 import * as fs from "node:fs";
+import { createServer } from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -2761,4 +2763,249 @@ describe("digest-all empty response recovery", () => {
 			else process.env.RELEVANCE_LIST_MIN_WORDS = previousMinWords;
 		}
 	});
+});
+
+describe("interrupted indexing", () => {
+	it("interrupted indexing: fatal round error flushes completed work and preserves the error", async () => {
+		const sessionsDir = tmpDir();
+		const sessionDir = path.join(sessionsDir, "--fatal-flush--");
+		const roundsDir = tmpDir();
+		fs.mkdirSync(sessionDir, { recursive: true });
+		const pairs = [
+			{ userPrompt: "first completed round before the fatal write", responseSequence: "first response" },
+			{ userPrompt: "second round throws during its initial write", responseSequence: "second response" },
+			{ userPrompt: "third round must not be dequeued after the fatal error", responseSequence: "third response" },
+		];
+		writeSession(path.join(sessionDir, "session.jsonl"), pairs);
+		const roundFiles = pairs.map((pair) => `${computeContentHash(pair.userPrompt, pair.responseSequence, [])}.json`);
+		const { fsImpl: baseFs } = spyFs();
+		const fatalTmpPath = `${path.resolve(roundsDir, roundFiles[1])}.tmp.${process.pid}`;
+		let failFatalWrite = true;
+		const fsImpl = {
+			...baseFs,
+			writeFileSync: ((p: fs.PathLike, data: unknown, opts?: unknown) => {
+				if (failFatalWrite && String(p) === fatalTmpPath) throw new Error("fatal round write");
+				return (baseFs.writeFileSync as (...args: unknown[]) => void)(p, data, opts);
+			}) as typeof fs.writeFileSync,
+		} as typeof fs;
+
+		await expect(
+			runDigestAll({
+				sessionsDir,
+				roundsDir,
+				hostname: "host-a",
+				apiKey: "key",
+				fetchImpl: embeddingFetch([]),
+				fsImpl,
+				stdout: logger().out,
+				stderr: logger().err,
+			}),
+		).rejects.toThrow("fatal round write");
+
+		const rows = readIndexSqliteRows(ownSqliteArtifactPath(roundsDir, { hostname: "host-a" }));
+		expect(rows.map((row) => row.filePath).sort()).toEqual(
+			[`${roundFiles[0]}:prompt`, `${roundFiles[0]}:response`].sort(),
+		);
+		expect(fs.existsSync(path.join(roundsDir, roundFiles[2]))).toBe(false);
+
+		failFatalWrite = false;
+		const secondRequests: unknown[] = [];
+		await expect(
+			runDigestAll({
+				sessionsDir,
+				roundsDir,
+				hostname: "host-a",
+				apiKey: "key",
+				fetchImpl: embeddingFetch([], secondRequests),
+				fsImpl,
+				stdout: logger().out,
+				stderr: logger().err,
+			}),
+		).resolves.toBe(0);
+		expect(secondRequests).toHaveLength(6);
+	});
+
+	async function startControlledServer(holdRequest: number) {
+		const requests: string[] = [];
+		let responseCount = 0;
+		let markHeldStarted: () => void = () => undefined;
+		const heldStarted = new Promise<void>((resolve) => {
+			markHeldStarted = resolve;
+		});
+		let releaseHeld: () => void = () => undefined;
+		const heldRelease = new Promise<void>((resolve) => {
+			releaseHeld = resolve;
+		});
+		const server = createServer((request, response) => {
+			let body = "";
+			request.on("data", (chunk: Buffer) => {
+				body += chunk.toString();
+			});
+			request.on("end", () => {
+				const { input } = JSON.parse(body) as { input: string };
+				requests.push(input);
+				const respond = () => {
+					responseCount++;
+					response.writeHead(200, { "content-type": "application/json" });
+					response.end(JSON.stringify({ data: [{ embedding: [input.length, 1] }] }));
+				};
+				if (requests.length === holdRequest) {
+					markHeldStarted();
+					void heldRelease.then(respond);
+				} else {
+					respond();
+				}
+			});
+		});
+		await new Promise<void>((resolve, reject) => {
+			server.once("error", reject);
+			server.listen(0, "127.0.0.1", () => {
+				server.removeListener("error", reject);
+				resolve();
+			});
+		});
+		const address = server.address();
+		if (address === null || typeof address === "string") throw new Error("embedding server has no port");
+		return {
+			server,
+			port: address.port,
+			requests,
+			heldStarted,
+			release: () => releaseHeld(),
+			responseCount: () => responseCount,
+		};
+	}
+
+	function startCli(agentDir: string, roundsDir: string, port: number) {
+		const child = spawn(process.execPath, ["--import", "tsx", "scripts/digest-all.ts"], {
+			cwd: process.cwd(),
+			env: {
+				...process.env,
+				PI_CODING_AGENT_DIR: agentDir,
+				SEMBLR_ROUNDS_DIR: roundsDir,
+				SEMBLR_HOST_ID: "host-a",
+				OPENROUTER_API_KEY: "key",
+				SEMBLR_EMBEDDING_API_URL: `http://127.0.0.1:${port}/embeddings`,
+				RELEVANCE_LIST_MIN_WORDS: "1",
+			},
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		let stdout = "";
+		let stderr = "";
+		child.stdout?.setEncoding("utf-8");
+		child.stderr?.setEncoding("utf-8");
+		child.stdout?.on("data", (chunk: string) => {
+			stdout += chunk;
+		});
+		child.stderr?.on("data", (chunk: string) => {
+			stderr += chunk;
+		});
+		const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+			child.once("close", (code, signal) => resolve({ code, signal }));
+		});
+		return { child, closed, stdout: () => stdout, stderr: () => stderr };
+	}
+
+	async function within<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+		let timer: NodeJS.Timeout | undefined;
+		try {
+			return await Promise.race([
+				promise,
+				new Promise<never>((_, reject) => {
+					timer = setTimeout(() => reject(new Error(`timed out after ${timeoutMs}ms`)), timeoutMs);
+				}),
+			]);
+		} finally {
+			if (timer) clearTimeout(timer);
+		}
+	}
+
+	function makeCliFixture(pairs: Array<{ userPrompt: string; responseSequence: string }>) {
+		const agentDir = tmpDir();
+		const sessionDir = path.join(agentDir, "sessions", "--signal-test--");
+		const roundsDir = path.join(agentDir, "rounds");
+		fs.mkdirSync(sessionDir, { recursive: true });
+		writeSession(path.join(sessionDir, "session.jsonl"), pairs);
+		return {
+			agentDir,
+			roundsDir,
+			roundFiles: pairs.map((pair) => `${computeContentHash(pair.userPrompt, pair.responseSequence, [])}.json`),
+		};
+	}
+
+	function killIfRunning(cli: ReturnType<typeof startCli> | undefined): void {
+		if (cli && cli.child.exitCode === null && cli.child.signalCode === null) cli.child.kill("SIGKILL");
+	}
+
+	async function stopServer(controlled: Awaited<ReturnType<typeof startControlledServer>>): Promise<void> {
+		controlled.server.closeAllConnections();
+		await new Promise<void>((resolve) => controlled.server.close(() => resolve()));
+	}
+
+	it("interrupted indexing: SIGINT flushes settled work and exits 130", async () => {
+		const fixture = makeCliFixture([
+			{ userPrompt: "first round completes before the interrupt", responseSequence: "first response" },
+			{ userPrompt: "second round is in flight when the interrupt arrives", responseSequence: "second response" },
+			{ userPrompt: "third round must remain queued during the interrupt", responseSequence: "third response" },
+		]);
+		const controlled = await startControlledServer(4);
+		let firstCli: ReturnType<typeof startCli> | undefined;
+		let secondCli: ReturnType<typeof startCli> | undefined;
+		try {
+			firstCli = startCli(fixture.agentDir, fixture.roundsDir, controlled.port);
+			await within(controlled.heldStarted, 10_000);
+			expect(controlled.requests).toHaveLength(4);
+			firstCli.child.kill("SIGINT");
+			await vi.waitFor(() => expect(firstCli?.stderr()).toContain("SIGINT received"), { timeout: 5_000 });
+			controlled.release();
+			const interrupted = await within(firstCli.closed, 10_000);
+			expect(interrupted.code).toBe(130);
+			expect(interrupted.signal).toBeNull();
+			expect(controlled.requests).toHaveLength(6);
+			expect(fs.existsSync(path.join(fixture.roundsDir, fixture.roundFiles[2]))).toBe(false);
+			const rows = readIndexSqliteRows(ownSqliteArtifactPath(fixture.roundsDir, { hostname: "host-a" }));
+			const expectedRows = fixture.roundFiles
+				.slice(0, 2)
+				.flatMap((file) => [`${file}:prompt`, `${file}:response`])
+				.sort();
+			expect(rows.map((row) => row.filePath).sort()).toEqual(expectedRows);
+
+			const firstRunRequests = controlled.requests.length;
+			secondCli = startCli(fixture.agentDir, fixture.roundsDir, controlled.port);
+			const rerun = await within(secondCli.closed, 15_000);
+			expect(rerun.code).toBe(0);
+			expect(controlled.requests.length - firstRunRequests).toBe(3);
+			expect(fs.existsSync(path.join(fixture.roundsDir, fixture.roundFiles[2]))).toBe(true);
+		} finally {
+			controlled.release();
+			killIfRunning(firstCli);
+			killIfRunning(secondCli);
+			await stopServer(controlled);
+		}
+	}, 30_000);
+
+	it("interrupted indexing: second SIGINT forces immediate exit", async () => {
+		const fixture = makeCliFixture([
+			{
+				userPrompt: "one round held in flight for the double interrupt",
+				responseSequence: "a sufficiently long response for the double interrupt fixture",
+			},
+		]);
+		const controlled = await startControlledServer(1);
+		let cli: ReturnType<typeof startCli> | undefined;
+		try {
+			cli = startCli(fixture.agentDir, fixture.roundsDir, controlled.port);
+			await within(controlled.heldStarted, 10_000);
+			cli.child.kill("SIGINT");
+			await vi.waitFor(() => expect(cli?.stderr()).toContain("SIGINT received"), { timeout: 5_000 });
+			cli.child.kill("SIGINT");
+			const interrupted = await within(cli.closed, 5_000);
+			expect(interrupted.code).toBe(130);
+			expect(controlled.responseCount()).toBe(0);
+		} finally {
+			controlled.release();
+			killIfRunning(cli);
+			await stopServer(controlled);
+		}
+	}, 15_000);
 });
