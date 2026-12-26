@@ -260,7 +260,7 @@ function adoptLegacyBm25Index(indexPath: string, fsImpl: Bm25WriteFs): boolean {
 export function writeBm25Index(indexPath: string, index: Bm25Index, fsImpl: Bm25WriteFs = fs): void {
 	fsImpl.mkdirSync(path.dirname(indexPath), { recursive: true });
 	adoptLegacyBm25Index(indexPath, fsImpl);
-	atomicWriteFileSync(indexPath, `${JSON.stringify(refreshStats(index), null, 2)}\n`, fsImpl);
+	atomicWriteFileSync(indexPath, `${JSON.stringify(refreshStats(index))}\n`, fsImpl);
 }
 
 export function scoreBm25Query(index: Bm25Index, query: string): Map<string, number> {

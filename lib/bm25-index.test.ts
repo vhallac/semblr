@@ -250,6 +250,22 @@ describe("per-host BM25 artifacts (issue #152, decision 024)", () => {
 		expect(loadBm25Index(ownPath).documents["a.json"]).toBeDefined();
 	});
 
+	it("writes compact JSON that remains loadable", () => {
+		const roundsDir = tmpDir();
+		const indexPath = ownBm25IndexPath(roundsDir, "host-a");
+		const index = buildBm25Index([
+			{ fileName: "a.json", text: "alpha beta beta" },
+			{ fileName: "b.json", text: "gamma delta" },
+		]);
+
+		writeBm25Index(indexPath, index);
+
+		const serialized = fs.readFileSync(indexPath, "utf-8");
+		expect(serialized.endsWith("\n")).toBe(true);
+		expect(serialized.slice(0, -1)).toBe(JSON.stringify(JSON.parse(serialized)));
+		expect(loadBm25Index(indexPath).documents).toEqual(index.documents);
+	});
+
 	it("writes the artifact atomically: staged tmp write, rename publish, never in-place (decision 015)", () => {
 		const roundsDir = tmpDir();
 		const indexPath = ownBm25IndexPath(roundsDir, "host-a");
