@@ -2613,3 +2613,59 @@ describe("digest-all per-shard staleness (issue #149 OI-5)", () => {
 		expect(fs.readFileSync(foreignShard)).toEqual(foreignBytes);
 	});
 });
+
+describe("digest-all flush recovery", () => {
+	it("persists completed vectors when BM25 flush fails", async () => {
+		const sessionsDir = tmpDir();
+		const sessionDir = path.join(sessionsDir, "--flush-recovery--");
+		const roundsDir = tmpDir();
+		fs.mkdirSync(sessionDir, { recursive: true });
+		const userPrompt = "A completed round whose vectors must survive a derived-index failure";
+		const responseSequence = "The vector rows are durable before the BM25 flush is attempted.";
+		writeSession(path.join(sessionDir, "session.jsonl"), [{ userPrompt, responseSequence }]);
+		const roundFile = `${computeContentHash(userPrompt, responseSequence, [])}.json`;
+		const bm25Path = ownBm25IndexPath(roundsDir, "host-a");
+		const { fsImpl: baseFs } = spyFs();
+		let failBm25 = true;
+		const fsImpl = {
+			...baseFs,
+			writeFileSync: ((p: fs.PathLike, data: unknown, opts?: unknown) => {
+				if (failBm25 && String(p).startsWith(`${bm25Path}.tmp.`)) throw new Error("BM25 flush failed");
+				return (baseFs.writeFileSync as (...args: unknown[]) => void)(p, data, opts);
+			}) as typeof fs.writeFileSync,
+		} as typeof fs;
+
+		await expect(
+			runDigestAll({
+				sessionsDir,
+				roundsDir,
+				hostname: "host-a",
+				apiKey: "key",
+				fetchImpl: embeddingFetch([]),
+				fsImpl,
+				stdout: logger().out,
+				stderr: logger().err,
+			}),
+		).rejects.toThrow("BM25 flush failed");
+
+		const persisted = readIndexSqliteRows(ownSqliteArtifactPath(roundsDir, { hostname: "host-a" }));
+		expect(persisted.map((row) => row.filePath).sort()).toEqual([`${roundFile}:prompt`, `${roundFile}:response`]);
+
+		failBm25 = false;
+		const secondRequests: unknown[] = [];
+		await expect(
+			runDigestAll({
+				sessionsDir,
+				roundsDir,
+				hostname: "host-a",
+				apiKey: "key",
+				fetchImpl: embeddingFetch([], secondRequests),
+				fsImpl,
+				stdout: logger().out,
+				stderr: logger().err,
+			}),
+		).resolves.toBe(0);
+		expect(secondRequests).toHaveLength(0);
+		expect(loadBm25Index(bm25Path).documents[roundFile]).toBeDefined();
+	});
+});

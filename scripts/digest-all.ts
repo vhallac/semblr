@@ -496,6 +496,23 @@ export async function runDigestAll(options: DigestAllOptions = {}): Promise<numb
 	if (!f.existsSync(bm25IndexPath) && f.existsSync(bm25LegacyPath)) {
 		bm25Index = loadBm25Index(bm25LegacyPath, f);
 	}
+	// A previous run may have persisted vector rows before a BM25 flush failed.
+	// Recover only missing documents for rounds those rows prove were processed;
+	// legacy superset entries and unreadable/non-convergent rounds stay untouched.
+	const roundFileNames = f
+		.readdirSync(roundsDir)
+		.filter((file) => file.endsWith(".json") && !file.startsWith("index"));
+	let bm25Dirty = false;
+	for (const fileName of roundFileNames) {
+		if (!existingRounds.has(fileName) || fileName in bm25Index.documents) continue;
+		try {
+			const round = JSON.parse(f.readFileSync(path.join(roundsDir, fileName), "utf-8")) as Round;
+			upsertBm25Round(bm25Index, fileName, roundTextForBm25(round));
+			bm25Dirty = true;
+		} catch {
+			// The sweep below reports unreadable rounds as non-convergent.
+		}
+	}
 	const toolIndexPath = ownToolIndexPath(roundsDir, hostId);
 	const toolIndexedRounds = loadToolIndexedRoundFiles(toolIndexPath, f);
 	// Seed the in-memory indexed/mismatched sets from the one index load and
@@ -516,8 +533,7 @@ export async function runDigestAll(options: DigestAllOptions = {}): Promise<numb
 	// nothing and spends no embedding call.
 	const nonConvergent: string[] = [];
 	if (f.existsSync(roundsDir)) {
-		for (const fileName of f.readdirSync(roundsDir)) {
-			if (!fileName.endsWith(".json") || fileName.startsWith("index")) continue;
+		for (const fileName of roundFileNames) {
 			if (queuedFiles.has(fileName)) continue;
 			if (staleFilesForQueued.has(fileName)) continue;
 			if (existingRounds.has(fileName) && !modelMismatchedRounds.has(fileName)) {
@@ -607,6 +623,7 @@ export async function runDigestAll(options: DigestAllOptions = {}): Promise<numb
 	}
 
 	if (totalNew === 0) {
+		if (bm25Dirty) writeBm25Index(bm25IndexPath, bm25Index, f);
 		out.log("✨ Nothing to do — all sessions already indexed!");
 		return 0;
 	}
@@ -844,28 +861,28 @@ export async function runDigestAll(options: DigestAllOptions = {}): Promise<numb
 	await Promise.all(workers);
 	const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
 
-	// Issue #139: flush the in-memory BM25 index once for the whole batch,
-	// mirroring the flushBm25 seam of indexRecoveredRounds (lib/session-backfill.ts).
-	// A crash before this write self-heals on the next run: the load path is
-	// non-writing (PR #138) and round files are the source of truth.
-	writeBm25Index(bm25IndexPath, bm25Index, f);
-
-	// Issue #158 (unit-018): flush the buffered rows once for the whole batch —
-	// one wholesale rewrite of the own SQLite artifact per run, mirroring the
-	// writeBm25Index seam. The rewrite re-reads under its write transaction and
-	// preserves rows the baseline does not hold, so an append that landed while
-	// the sweep worked is never dropped; SQLite's journal replaces the lockfile.
-	// A crash before this point self-heals: round files are durable and the
-	// next run re-derives the rows. Skipped when the batch mutated nothing
-	// (no-op run) so the on-disk bytes are left untouched. A foreign artifact
-	// is never rewritten by this host (D-005) and its bytes stay exactly as they
-	// were.
+	// Persist completed vector rows first and attempt both flushes independently:
+	// a derived BM25 failure must not strand expensive embedding work. The
+	// SQLite rewrite preserves concurrent appends through its baseline merge;
+	// foreign artifacts remain read-only. A no-op vector batch is not rewritten.
+	const flushErrors: unknown[] = [];
 	if (indexDirty) {
-		rewriteOwnIndexSqlite(shardRoot, ownEntries, {
-			configuredHostId: hostId,
-			baselineEntries: ownEntriesBaseline,
-		});
+		try {
+			rewriteOwnIndexSqlite(shardRoot, ownEntries, {
+				configuredHostId: hostId,
+				baselineEntries: ownEntriesBaseline,
+			});
+		} catch (e) {
+			flushErrors.push(e);
+		}
 	}
+	try {
+		writeBm25Index(bm25IndexPath, bm25Index, f);
+	} catch (e) {
+		flushErrors.push(e);
+	}
+	if (flushErrors.length === 1) throw flushErrors[0];
+	if (flushErrors.length > 1) throw new AggregateError(flushErrors, "Vector and BM25 flushes failed");
 
 	// Issue #149 (OI-8) / #158: the sweep rewrote the host's own artifact; the
 	// foreign artifacts are still outstanding. The record replaces the entries
