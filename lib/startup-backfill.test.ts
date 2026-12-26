@@ -284,6 +284,31 @@ describe("runStartupBackfill own-shard read cost (R2.F2, issue #136)", () => {
 		expect(probe.statuses.some((m) => m.includes("backfill failed"))).toBe(false);
 	});
 
+	it("empty response: a stale response row does not force startup reembedding", async () => {
+		const { sessionDir, recovered } = await seedStaleSession("sessions-empty-response", "u1", "original answer");
+		const roundPath = path.join(roundsDir, recovered);
+		const round = JSON.parse(fs.readFileSync(roundPath, "utf-8")) as { responseSequence: string };
+		round.responseSequence = "";
+		fs.writeFileSync(roundPath, JSON.stringify(round, null, 2));
+		appendIndexRowToSqlite(
+			roundsDir,
+			{ filePath: `${recovered}:prompt`, vector: [1, 2], model: "text-embedding-3-small" },
+			{ hostname: HOST_ID },
+		);
+		appendIndexRowToSqlite(
+			roundsDir,
+			{ filePath: `${recovered}:response`, vector: [3, 4], model: "old-model" },
+			{ hostname: HOST_ID },
+		);
+
+		const probe = newProbe();
+		await runStartup(probe, sessionDir);
+
+		expect(probe.embedTexts).toEqual([]);
+		expect(probe.ownShardReads).toBe(0);
+		expect(probe.statuses.some((message) => message.includes("pending embedding backfill"))).toBe(false);
+	});
+
 	it("one own-shard read when the inline embed pass runs", async () => {
 		// A closed previous session with a stranded round (file on disk, no
 		// rows, no marker): the scan counts it pending, the inline arm runs, and

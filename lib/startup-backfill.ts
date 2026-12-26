@@ -301,7 +301,11 @@ export async function runStartupBackfill(deps: StartupBackfillDeps): Promise<Sta
 				const round = readRoundMemo(fileName);
 				return round === null
 					? FORCING_INDEX_SUFFIXES
-					: forcingReproducibleSuffixes(String(round.userPrompt ?? ""), Boolean(round.summary));
+					: forcingReproducibleSuffixes(
+							String(round.userPrompt ?? ""),
+							Boolean(round.summary),
+							typeof round.responseSequence === "string" ? round.responseSequence.length > 0 : true,
+						);
 			};
 			const roundFileNames = fs
 				.readdirSync(roundsDir)

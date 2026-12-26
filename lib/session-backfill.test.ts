@@ -1022,6 +1022,22 @@ describe("forcing-suffix coverage agrees with the sweep (F2)", () => {
 		);
 		expect(hasRows("r.json")).toBe(true);
 	});
+
+	it("empty response: derives coverage for a current response-only row", () => {
+		const reads: string[] = [];
+		const spy = (file: string): ReadonlySet<string> => {
+			reads.push(file);
+			return forcingReproducibleSuffixes("hi", false, false);
+		};
+		const hasRows = buildCurrentModelRowPredicate(
+			[{ vector: [0.1], filePath: "r.json:response", model: "text-embedding-3-small" }],
+			"text-embedding-3-small",
+			spy,
+		);
+
+		expect(hasRows("r.json")).toBe(false);
+		expect(reads).toEqual(["r.json"]);
+	});
 });
 
 describe("listBackfillCandidates", () => {

@@ -357,8 +357,9 @@ export async function runDigestAll(options: DigestAllOptions = {}): Promise<numb
 	// index row a healed marker can reuse without an embedding call.
 	const responseVectorByRoundFile = new Map<string, number[]>();
 	// F1 (PR !141 review): which suffixes can force a reindex depends on the
-	// round, not on a static set — a short prompt yields no `:prompt` row, so a
-	// stale `:prompt` row on such a round can never be replaced and must be
+	// round, not on a static set — a short prompt with a nonempty response yields
+	// no `:prompt` row, so a stale `:prompt` row on such a round can never be
+	// replaced and must be
 	// treated as an orphan (see forcingReproducibleSuffixes). Derive the set per
 	// round from its round file. A missing/unreadable file keeps the conservative
 	// `:prompt`/`:response` set so the round stays flagged and the sweep can
@@ -372,7 +373,11 @@ export async function runDigestAll(options: DigestAllOptions = {}): Promise<numb
 		let suffixes: Set<string> = FORCING_INDEX_SUFFIXES as Set<string>;
 		try {
 			const data = JSON.parse(f.readFileSync(path.join(roundsDir, roundFile), "utf-8")) as RoundData;
-			suffixes = forcingReproducibleSuffixes(data.userPrompt ?? "", Boolean(data.summary));
+			suffixes = forcingReproducibleSuffixes(
+				data.userPrompt ?? "",
+				Boolean(data.summary),
+				data.responseSequence.length > 0,
+			);
 		} catch {
 			// Unreadable: keep the conservative default.
 		}
@@ -597,6 +602,14 @@ export async function runDigestAll(options: DigestAllOptions = {}): Promise<numb
 				!round.toolCalls.every((tc) => tc !== null && typeof tc === "object")
 			) {
 				err.error(`  ⚠️  Skipping invalid round file: ${fileName}`);
+				nonConvergent.push(fileName);
+				continue;
+			}
+			if (
+				forcingReproducibleSuffixes(round.userPrompt, Boolean(round.summary), round.responseSequence.length > 0)
+					.size === 0
+			) {
+				err.error(`  ⚠️  Skipping round file with no embedding input: ${fileName}`);
 				nonConvergent.push(fileName);
 				continue;
 			}

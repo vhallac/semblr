@@ -660,18 +660,18 @@ export interface StartupEmbedPlan {
  * `just index` sweep's enqueue condition, and both call sites now build it from
  * the shared `classifyRoundCoverage` rule. When
  * `forcingSuffixesFor` is supplied (the sweep derives it per round from the
- * round file's prompt length and summary presence), the two agree on rounds
+ * round file's prompt length, response presence, and summary presence), the two agree on rounds
  * the sweep treats as converged; with it omitted the static
  * `:prompt`/`:response` set is used, preserving behaviour for callers with no
  * round data.
  *
  * R1.F2 (PR !160 review): the derived set is consulted per round, not
  * eagerly. The derived set differs from the static set only when the prompt
- * is short (`:prompt` is dropped); a round whose rows answer the coverage
+ * is short or its response is empty; a round whose rows answer the coverage
  * question identically under both sets is classified without reading its
- * file. A round is read only when it has a `:prompt` row and does not have
- * both a current-model `:prompt` and a current-model `:response` row — the
- * healthy covered case (both forcing rows current) never triggers a read.
+ * file. A round is read when derived membership can change the verdict: a
+ * prompt row without both current forcing rows, or a current response-only row
+ * whose response may be non-forcing. Healthy both-current rows never trigger a read.
  *
  * Keyed by round-file basename so the start-up counter and the sweep agree on
  * what "this round is indexed" means: index rows, not the promptEmbedding
@@ -700,11 +700,12 @@ export function buildCurrentModelRowPredicate<T extends IndexEntryMetadata>(
 			(entry) => indexRowSuffix(entry.filePath) === ":response" && isCurrent(entry),
 		);
 		// R1.F2 (PR !160 review): read the round's derived suffix set only when
-		// the static classification could differ from it — a `:prompt` row whose
-		// forcing membership depends on the prompt length, and the healthy
-		// both-current case ruled out. Everything else classifies statically.
+		// the static classification could differ from it. Healthy both-current
+		// rows stay on the fast path; prompt gaps and current response-only rows
+		// need the round's prompt/response content to decide forcing membership.
 		const needsDerivedSuffixes =
-			forcingSuffixesFor !== undefined && hasPromptRow && !(hasCurrentPrompt && hasCurrentResponse);
+			forcingSuffixesFor !== undefined &&
+			((hasPromptRow && !(hasCurrentPrompt && hasCurrentResponse)) || (!hasPromptRow && hasCurrentResponse));
 		coverage.set(
 			roundFile,
 			classifyRoundCoverage(

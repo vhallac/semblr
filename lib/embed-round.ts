@@ -65,11 +65,14 @@ export interface EmbedRoundResult {
  * (F1, PR !141 review): a short prompt yields a `:response` row and no
  * `:prompt` row, so a stale `:prompt` row on such a round is an orphan —
  * treating it as reproducible would re-flag the round on every run forever,
- * because no reindex can ever replace it. `:response` is always reproduced;
- * `:summary` only when a summary text is present.
+ * because no reindex can ever replace it. `:response` is reproduced only for
+ * nonempty response text. A short prompt with an empty response has no
+ * policy-compliant vector input and remains explicitly non-convergent.
+ * `:summary` is reproduced only when a summary text is present.
  */
-export function reproducedIndexSuffixes(userPrompt: string, hasSummary: boolean): Set<string> {
-	const suffixes = new Set<string>([":response"]);
+export function reproducedIndexSuffixes(userPrompt: string, hasSummary: boolean, hasResponse = true): Set<string> {
+	const suffixes = new Set<string>();
+	if (hasResponse) suffixes.add(":response");
 	if (!shouldDropEmbedding(countWordsInMessageContent(userPrompt))) suffixes.add(":prompt");
 	if (hasSummary) suffixes.add(":summary");
 	return suffixes;
@@ -92,8 +95,10 @@ export const FORCING_INDEX_SUFFIXES: ReadonlySet<string> = new Set([":prompt", "
  * `FORCING_INDEX_SUFFIXES`. A short prompt's `:prompt` row is non-reproducible
  * (F1), so a stale one is an orphan rather than a reindex trigger.
  */
-export function forcingReproducibleSuffixes(userPrompt: string, hasSummary: boolean): Set<string> {
-	return new Set([...reproducedIndexSuffixes(userPrompt, hasSummary)].filter((s) => FORCING_INDEX_SUFFIXES.has(s)));
+export function forcingReproducibleSuffixes(userPrompt: string, hasSummary: boolean, hasResponse = true): Set<string> {
+	return new Set(
+		[...reproducedIndexSuffixes(userPrompt, hasSummary, hasResponse)].filter((s) => FORCING_INDEX_SUFFIXES.has(s)),
+	);
 }
 
 /** How a round's index rows classify under one model. `covered` is the shared
@@ -198,6 +203,7 @@ export async function embedRound(request: EmbedRoundRequest, deps: EmbedRoundDep
 
 	if (skipPrompt) {
 		const { clippedResponse } = buildAgentEndEmbeddingTexts("", responseText, maxResponseBytes);
+		if (clippedResponse.length === 0) throw new Error("Short prompt with empty response has no embedding input");
 		const responseVec = normalize(await deps.embed(clippedResponse));
 		const responseLabel = `${fileName}:response`;
 		if (!deps.hasIndexRow?.(responseLabel)) {
@@ -224,14 +230,17 @@ export async function embedRound(request: EmbedRoundRequest, deps: EmbedRoundDep
 	const promptVec = normalize(
 		await (deps.embedPrompt ? deps.embedPrompt(promptInput, promptInputHash) : deps.embed(promptInput)),
 	);
-	const [responseVec, combinedVec] = await Promise.all([deps.embed(clippedResponse), deps.embed(combinedText)]);
+	const [responseVec, combinedVec] = await Promise.all([
+		clippedResponse.length > 0 ? deps.embed(clippedResponse) : Promise.resolve(null),
+		deps.embed(combinedText),
+	]);
 
 	const promptLabel = `${fileName}:prompt`;
 	if (!deps.hasIndexRow?.(promptLabel)) {
 		deps.appendIndexRow(promptLabel, promptVec, promptInputHash);
 	}
 	const responseLabel = `${fileName}:response`;
-	if (!deps.hasIndexRow?.(responseLabel)) {
+	if (responseVec !== null && !deps.hasIndexRow?.(responseLabel)) {
 		// Normalized like the other appended rows: the label guard snapshot and
 		// the pending-scan predicate read rows as stored, and a mixed-scale
 		// duplicate on a re-run over the same shard is the F5 hazard.

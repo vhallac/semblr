@@ -55,6 +55,13 @@ describe("forcingReproducibleSuffixes", () => {
 	it("drops :prompt for a short prompt", () => {
 		expect([...forcingReproducibleSuffixes("only three words", true)].sort()).toEqual([":response"]);
 	});
+
+	it("empty response: omits :response and preserves short-prompt suppression", () => {
+		expect([...forcingReproducibleSuffixes("hi", false, false)]).toEqual([]);
+		const longPrompt =
+			"a prompt with well over twenty ordinary words so the shared policy will certainly not drop it from the index";
+		expect([...forcingReproducibleSuffixes(longPrompt, false, false)].sort()).toEqual([":prompt"]);
+	});
 });
 
 describe("classifyRoundCoverage", () => {
@@ -175,6 +182,31 @@ describe("embedRound (shared F4+F6 policy core)", () => {
 		const mag = Math.sqrt(storedVec.reduce((s, x) => s + x * x, 0));
 		expect(mag).toBeCloseTo(1, 5);
 		expect(result.promptEmbedding).toEqual(stored.get("s.json"));
+	});
+
+	it("empty response: omits the empty response call and row but keeps prompt and combined inputs", async () => {
+		const { deps, embeddedTexts, rows, stored } = makeDeps();
+		const prompt =
+			"a prompt with well over twenty ordinary words so the shared policy will certainly not drop it from the index";
+		const result = await embedRound({ fileName: "empty.json", userPrompt: prompt, responseText: "" }, deps);
+
+		expect(result.promptDropped).toBe(false);
+		expect(embeddedTexts).toHaveLength(2);
+		expect(embeddedTexts.every((text) => text.length > 0)).toBe(true);
+		expect(embeddedTexts[1]).toBe(`${buildPromptEmbeddingInput(prompt).text}\n\n`);
+		expect(rows.map((row) => row.label)).toEqual(["empty.json:prompt"]);
+		expect(stored.get("empty.json")).toEqual([embeddedTexts[1].length, 7]);
+	});
+
+	it("empty response: preserves short-prompt suppression and makes no API call", async () => {
+		const { deps, embeddedTexts, rows, stored } = makeDeps();
+
+		await expect(
+			embedRound({ fileName: "short-empty.json", userPrompt: "hi", responseText: "" }, deps),
+		).rejects.toThrow("no embedding input");
+		expect(embeddedTexts).toEqual([]);
+		expect(rows).toEqual([]);
+		expect(stored.size).toBe(0);
 	});
 
 	it("checkpoint summary: embeds a :summary row when summary text is provided", async () => {

@@ -2669,3 +2669,96 @@ describe("digest-all flush recovery", () => {
 		expect(loadBm25Index(bm25Path).documents[roundFile]).toBeDefined();
 	});
 });
+
+describe("digest-all empty response recovery", () => {
+	it("empty response rounds converge without empty embedding inputs", async () => {
+		const sessionsDir = tmpDir();
+		const roundsDir = tmpDir();
+		const userPrompt = "A tool-only round with enough prompt words to retain its prompt embedding";
+		const roundFile = `${computeContentHash(userPrompt, "", [])}.json`;
+		fs.writeFileSync(
+			path.join(roundsDir, roundFile),
+			JSON.stringify({ userPrompt, responseSequence: "", toolCalls: [] }),
+		);
+		const rejectingEmptyFetch = (requests: Array<{ input: string }>): typeof fetch =>
+			vi.fn(async (_input, init) => {
+				const body = JSON.parse(String(init?.body)) as { input: string };
+				requests.push(body);
+				if (body.input.length === 0) return new Response("too small", { status: 400 });
+				return new Response(JSON.stringify({ data: [{ embedding: [body.input.length, 1] }] }), { status: 200 });
+			}) as typeof fetch;
+
+		const firstRequests: Array<{ input: string }> = [];
+		await expect(
+			runDigestAll({
+				sessionsDir,
+				roundsDir,
+				hostname: "host-a",
+				apiKey: "key",
+				fetchImpl: rejectingEmptyFetch(firstRequests),
+				stdout: logger().out,
+				stderr: logger().err,
+			}),
+		).resolves.toBe(0);
+		expect(firstRequests).toHaveLength(2);
+		expect(firstRequests.every((request) => request.input.length > 0)).toBe(true);
+		const rows = readIndexSqliteRows(ownSqliteArtifactPath(roundsDir, { hostname: "host-a" }));
+		expect(rows.map((row) => row.filePath)).toEqual([`${roundFile}:prompt`]);
+
+		// A legacy response row is non-reproducible for an empty response and must
+		// not force another embedding pass on every run.
+		appendIndexRowsToSqlite(roundsDir, [{ filePath: `${roundFile}:response`, vector: [9], model: "old-model" }], {
+			hostname: "host-a",
+		});
+		const secondRequests: Array<{ input: string }> = [];
+		await expect(
+			runDigestAll({
+				sessionsDir,
+				roundsDir,
+				hostname: "host-a",
+				apiKey: "key",
+				fetchImpl: rejectingEmptyFetch(secondRequests),
+				stdout: logger().out,
+				stderr: logger().err,
+			}),
+		).resolves.toBe(0);
+		expect(secondRequests).toHaveLength(0);
+	});
+
+	it("empty response: a short prompt without input is named non-convergent without API calls", async () => {
+		const previousMinWords = process.env.RELEVANCE_LIST_MIN_WORDS;
+		process.env.RELEVANCE_LIST_MIN_WORDS = "20";
+		try {
+			const sessionsDir = tmpDir();
+			const roundsDir = tmpDir();
+			const userPrompt = "hi";
+			const roundFile = `${computeContentHash(userPrompt, "", [])}.json`;
+			fs.writeFileSync(
+				path.join(roundsDir, roundFile),
+				JSON.stringify({ userPrompt, responseSequence: "", toolCalls: [] }),
+			);
+			const requests: unknown[] = [];
+			const logs = logger();
+
+			await expect(
+				runDigestAll({
+					sessionsDir,
+					roundsDir,
+					hostname: "host-a",
+					apiKey: "key",
+					fetchImpl: embeddingFetch([], requests),
+					stdout: logs.out,
+					stderr: logs.err,
+				}),
+			).resolves.toBe(0);
+
+			expect(requests).toHaveLength(0);
+			expect(logs.stdout.join("\n")).toContain("1 non-convergent round");
+			expect(logs.stdout.join("\n")).toContain(roundFile);
+			expect(logs.stderr.join("\n")).toContain("no embedding input");
+		} finally {
+			if (previousMinWords === undefined) delete process.env.RELEVANCE_LIST_MIN_WORDS;
+			else process.env.RELEVANCE_LIST_MIN_WORDS = previousMinWords;
+		}
+	});
+});
