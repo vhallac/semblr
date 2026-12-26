@@ -2876,8 +2876,10 @@ describe("interrupted indexing", () => {
 		};
 	}
 
-	function startCli(agentDir: string, roundsDir: string, port: number) {
-		const child = spawn(process.execPath, ["--import", "tsx", "scripts/digest-all.ts"], {
+	function startCli(agentDir: string, roundsDir: string, port: number, viaJust = false) {
+		const command = viaJust ? "just" : process.execPath;
+		const args = viaJust ? ["index"] : ["--import", "tsx", "scripts/digest-all.ts"];
+		const child = spawn(command, args, {
 			cwd: process.cwd(),
 			env: {
 				...process.env,
@@ -2889,6 +2891,7 @@ describe("interrupted indexing", () => {
 				RELEVANCE_LIST_MIN_WORDS: "1",
 			},
 			stdio: ["ignore", "pipe", "pipe"],
+			detached: viaJust,
 		});
 		let stdout = "";
 		let stderr = "";
@@ -2903,7 +2906,7 @@ describe("interrupted indexing", () => {
 		const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
 			child.once("close", (code, signal) => resolve({ code, signal }));
 		});
-		return { child, closed, stdout: () => stdout, stderr: () => stderr };
+		return { child, closed, stdout: () => stdout, stderr: () => stderr, detached: viaJust };
 	}
 
 	async function within<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
@@ -2933,8 +2936,21 @@ describe("interrupted indexing", () => {
 		};
 	}
 
+	function signalCli(cli: ReturnType<typeof startCli> | undefined, signal: NodeJS.Signals): void {
+		if (!cli) return;
+		if (cli.detached && cli.child.pid !== undefined) {
+			try {
+				process.kill(-cli.child.pid, signal);
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+			}
+			return;
+		}
+		if (cli.child.exitCode === null && cli.child.signalCode === null) cli.child.kill(signal);
+	}
+
 	function killIfRunning(cli: ReturnType<typeof startCli> | undefined): void {
-		if (cli && cli.child.exitCode === null && cli.child.signalCode === null) cli.child.kill("SIGKILL");
+		signalCli(cli, "SIGKILL");
 	}
 
 	async function stopServer(controlled: Awaited<ReturnType<typeof startControlledServer>>): Promise<void> {
@@ -2942,7 +2958,7 @@ describe("interrupted indexing", () => {
 		await new Promise<void>((resolve) => controlled.server.close(() => resolve()));
 	}
 
-	it("interrupted indexing: SIGINT flushes settled work and exits 130", async () => {
+	it("interrupted indexing: one SIGINT through just index flushes settled work and exits 130", async () => {
 		const fixture = makeCliFixture([
 			{ userPrompt: "first round completes before the interrupt", responseSequence: "first response" },
 			{ userPrompt: "second round is in flight when the interrupt arrives", responseSequence: "second response" },
@@ -2952,10 +2968,10 @@ describe("interrupted indexing", () => {
 		let firstCli: ReturnType<typeof startCli> | undefined;
 		let secondCli: ReturnType<typeof startCli> | undefined;
 		try {
-			firstCli = startCli(fixture.agentDir, fixture.roundsDir, controlled.port);
+			firstCli = startCli(fixture.agentDir, fixture.roundsDir, controlled.port, true);
 			await within(controlled.heldStarted, 10_000);
 			expect(controlled.requests).toHaveLength(4);
-			firstCli.child.kill("SIGINT");
+			signalCli(firstCli, "SIGINT");
 			await vi.waitFor(() => expect(firstCli?.stderr()).toContain("SIGINT received"), { timeout: 5_000 });
 			controlled.release();
 			const interrupted = await within(firstCli.closed, 10_000);
@@ -2971,7 +2987,7 @@ describe("interrupted indexing", () => {
 			expect(rows.map((row) => row.filePath).sort()).toEqual(expectedRows);
 
 			const firstRunRequests = controlled.requests.length;
-			secondCli = startCli(fixture.agentDir, fixture.roundsDir, controlled.port);
+			secondCli = startCli(fixture.agentDir, fixture.roundsDir, controlled.port, true);
 			const rerun = await within(secondCli.closed, 15_000);
 			expect(rerun.code).toBe(0);
 			expect(controlled.requests.length - firstRunRequests).toBe(3);

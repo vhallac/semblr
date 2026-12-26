@@ -20,7 +20,7 @@ mutate:
 index:
     OPENROUTER_API_KEY="${OPENROUTER_API_KEY:-$(pass show ai/openrouter 2>/dev/null || true)}" \
         SEMBLR_ROUNDS_DIR="{{SEMBLR_ROUNDS_DIR}}" \
-        npx tsx scripts/digest-all.ts
+        node --import tsx scripts/digest-all.ts
 
 # Digest a specific session file
 # Usage: just digest-session <path-to-jsonl>
