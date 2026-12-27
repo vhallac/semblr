@@ -218,6 +218,45 @@ describe("compatible SQLite BLOB expansion", () => {
 		expect(fs.readFileSync(filePath)).toEqual(before);
 	});
 
+	// claim: issue-181-R2-F2/noop-revalidates-concurrent-json-writer
+	// claim text: an already-current expansion revalidates under the write lock and retries when a concurrent JSON-only writer commits before the no-op return
+	// scenario: an already-current artifact with a JSON-only vector update committed during planning
+	it("retries a no-op expansion when a concurrent JSON-only writer commits", () => {
+		const filePath = path.join(tempDir(), "noop-concurrent.sqlite");
+		createArtifact(filePath, [{ filePath: "a", vector: "[1]", blob: bytes("0000803f") }], true);
+		const writer = new DatabaseSync(filePath);
+		try {
+			const result = expandIndexSqliteArtifact(filePath, {
+				beforeWrite: () => {
+					writer.exec("UPDATE index_rows SET vector = '[9]' WHERE file_path = 'a'");
+				},
+			});
+
+			// The stale no-op verdict must not be returned: the retry
+			// resynchronizes the derived value against the new JSON.
+			expect(result.retries).toBeGreaterThan(0);
+			expect(result.expanded).toBe(true);
+			expect(originalRows(filePath)).toEqual([expect.objectContaining({ file_path: "a", vector: "[9]" })]);
+			expect(blobHex(filePath, "a")).toBe("00001041");
+		} finally {
+			writer.close();
+		}
+	});
+
+	// claim: issue-181-R2-F2/noop-still-takes-write-lock
+	// claim text: an empty-plan no-op still acquires BEGIN IMMEDIATE and re-checks the fingerprint before reporting no work
+	// scenario: an already-current artifact with no concurrent writer
+	it("reports a locked no-op without writing when nothing changed", () => {
+		const filePath = path.join(tempDir(), "noop-locked.sqlite");
+		createArtifact(filePath, [{ filePath: "a", vector: "[1]", blob: bytes("0000803f") }], true);
+		const before = fs.readFileSync(filePath);
+
+		const result = expandIndexSqliteArtifact(filePath);
+
+		expect(result).toMatchObject({ expanded: false, schemaAdded: false, updatedRows: 0 });
+		expect(fs.readFileSync(filePath)).toEqual(before);
+	});
+
 	// claim: issue-181-EXT-4/E2c/missing-and-stale-blobs-resynchronize-from-current-json
 	// claim text: missing and stale derived values are rebuilt from current JSON while current rows remain untouched
 	// claim: issue-181-BR-1/BVR-1/rebuilds-missing-and-stale-derived-values-while-retaining-current-rows

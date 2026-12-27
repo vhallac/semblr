@@ -58,6 +58,8 @@ export interface MigrationReport {
 	expansion?: ExpandIndexSqliteResult;
 	liveExpansion?: ExpandIndexSqliteResult;
 	verification?: MigrationVerification;
+	/** Revalidation of the live artifact against the baseline after the apply. */
+	postApplyVerification?: MigrationVerification;
 	error?: string;
 }
 
@@ -354,12 +356,18 @@ export async function runMigrate(options: RunMigrateOptions = {}): Promise<numbe
 	let expansion: ExpandIndexSqliteResult | undefined;
 	let verification: MigrationVerification | undefined;
 	let liveExpansion: ExpandIndexSqliteResult | undefined;
+	let postApplyVerification: MigrationVerification | undefined;
+	let postApplyError: string | undefined;
+	// A failed post-apply revalidation must not be reported as current even
+	// though the expansion commit itself succeeded.
+	let postApplyInvalid = false;
 
 	const complete = (report: MigrationReport, exitCode: number): number => {
 		let finalCode = exitCode;
 		// Once the live expansion returns, its commit is the outcome to report.
-		// Report and cleanup failures must not turn that applied state into a failure.
-		if (liveExpansion) {
+		// Report and cleanup failures must not turn that applied state into a failure
+		// unless the post-apply revalidation found the artifact stale.
+		if (liveExpansion && !postApplyInvalid) {
 			report.status = "passed";
 			report.applyAllowed = true;
 			report.formatSwitchBlocked = false;
@@ -449,11 +457,20 @@ export async function runMigrate(options: RunMigrateOptions = {}): Promise<numbe
 				throw new Error("source changed before live apply; request a fresh derivative");
 			}
 			liveExpansion = expandIndexSqliteArtifact(ownArtifact);
-			try {
-				// The live expansion committed; only now may the completed own entry clear.
-				clearForeignBacklog(roundsDir, "migrate", [path.basename(ownArtifact)], fsImpl);
-			} catch {
-				// Advisory state.
+			// Revalidate the live artifact against the pre-apply baseline before
+			// treating the run as current: a concurrent JSON-only writer that
+			// landed after the apply must keep the backlog entry and fail the run.
+			postApplyVerification = (options.verifyExpansion ?? verifyMigration)(baselinePath, ownArtifact);
+			if (!postApplyVerification.passed) {
+				postApplyInvalid = true;
+				postApplyError = `post-apply verification failed: ${postApplyVerification.errors.join("; ")}`;
+			} else {
+				try {
+					// The live expansion committed; only now may the completed own entry clear.
+					clearForeignBacklog(roundsDir, "migrate", [path.basename(ownArtifact)], fsImpl);
+				} catch {
+					// Advisory state.
+				}
 			}
 		}
 		let cleanupError: string | undefined;
@@ -466,7 +483,7 @@ export async function runMigrate(options: RunMigrateOptions = {}): Promise<numbe
 		return complete(
 			{
 				mode,
-				status: "passed",
+				status: postApplyInvalid ? "failed" : "passed",
 				artifactPath: ownArtifact,
 				derivativePath,
 				derivativeDiscarded: false,
@@ -475,9 +492,10 @@ export async function runMigrate(options: RunMigrateOptions = {}): Promise<numbe
 				expansion,
 				liveExpansion,
 				verification,
-				error: cleanupError,
+				postApplyVerification,
+				error: [postApplyError, cleanupError].filter(Boolean).join("; ") || undefined,
 			},
-			cleanupError ? 1 : 0,
+			postApplyError || cleanupError ? 1 : 0,
 		);
 	} catch (error) {
 		const applied = liveExpansion !== undefined;
@@ -501,7 +519,7 @@ export async function runMigrate(options: RunMigrateOptions = {}): Promise<numbe
 				derivativeDiscarded: applied ? false : derivativeCreated,
 				applyAllowed: applied,
 				formatSwitchBlocked: !applied,
-				...(applied ? { expansion, liveExpansion, verification } : {}),
+				...(applied ? { expansion, liveExpansion, verification, postApplyVerification } : {}),
 				error: `${errorMessage(error)}${cleanupError}`,
 			},
 			1,

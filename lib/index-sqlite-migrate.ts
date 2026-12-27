@@ -219,8 +219,11 @@ function applyExpansion(db: DatabaseSync, plan: ExpansionPlan): void {
  * The original JSON, metadata, and import markers are never updated. A
  * read-only snapshot is computed before the write lock; the final
  * BEGIN IMMEDIATE transaction re-reads the complete schema and rows and
- * retries if anything changed. Thus ALTER TABLE and all vector_blob updates
- * commit together, while a pre-write concurrent commit is not overwritten.
+ * retries if anything changed. An empty plan still takes the write lock and
+ * revalidates the fingerprint before reporting a no-op, so a writer that
+ * committed during planning is retried rather than silently accepted.
+ * Thus ALTER TABLE and all vector_blob updates commit together, while a
+ * pre-write concurrent commit is not overwritten.
  * The caller remains responsible for derivative/approval and ownership gates.
  */
 export function expandIndexSqliteArtifact(
@@ -235,9 +238,6 @@ export function expandIndexSqliteArtifact(
 	for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
 		const snapshot = readSnapshotFromPath(artifactPath, busyTimeoutMs);
 		const plan = planExpansion(snapshot);
-		if (!plan.schemaAdded && plan.updates.length === 0) {
-			return { artifactPath, expanded: false, schemaAdded: false, updatedRows: 0, retries };
-		}
 		if (!beforeWriteCalled) {
 			beforeWriteCalled = true;
 			options.beforeWrite?.();
@@ -255,6 +255,14 @@ export function expandIndexSqliteArtifact(
 				transaction = false;
 				retries++;
 				continue;
+			}
+			if (!plan.schemaAdded && plan.updates.length === 0) {
+				// A no-op is only valid under the write lock after the fingerprint
+				// re-check: a concurrent JSON-only commit must force a retry
+				// instead of returning an already-current verdict.
+				db.exec("ROLLBACK");
+				transaction = false;
+				return { artifactPath, expanded: false, schemaAdded: false, updatedRows: 0, retries };
 			}
 			applyExpansion(db, plan);
 			db.exec("COMMIT");

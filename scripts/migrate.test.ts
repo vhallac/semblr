@@ -169,6 +169,18 @@ function reverseRowidOrder(artifactPath: string): void {
 	}
 }
 
+function passingVerification() {
+	return {
+		passed: true,
+		retention: true,
+		dimensions: true,
+		metadata: true,
+		emptyAndMalformed: true,
+		retrieval: { checked: true, orderedIdsEqual: true, maxCosineDrift: 0 },
+		errors: [],
+	};
+}
+
 function failedVerification() {
 	return {
 		passed: false,
@@ -353,6 +365,50 @@ describe("standing migration rehearsal and approval gate", () => {
 		const apply = await invoke(config, ["--apply", "--approve", source], { verifyExpansion: failedVerification });
 		expect(apply.code).toBe(1);
 		expectMigrationBacklogPreserved(config);
+	});
+
+	// claim: issue-181-R2-F2/post-apply-revalidation-gates-backlog-and-current
+	// claim text: the CLI revalidates the live artifact after the apply and must not clear the backlog entry or report current when that revalidation fails
+	// scenario: derivative verification passes but the post-apply revalidation finds the live artifact stale
+	it("fails the run and preserves backlog entries when post-apply revalidation fails", async () => {
+		const config = testConfig(tempDir());
+		createOwnArtifact(config);
+		const source = ownPath(config);
+		seedMigrationBacklog(config);
+		let call = 0;
+		const verify = () => (++call === 1 ? passingVerification() : failedVerification());
+
+		const apply = await invoke(config, ["--apply", "--approve", source], { verifyExpansion: verify });
+
+		expect(apply.code).toBe(1);
+		expect(apply.report.status).toBe("failed");
+		expect(apply.report.postApplyVerification?.passed).toBe(false);
+		expect(apply.report.error).toMatch(/post-apply verification failed/);
+		expectMigrationBacklogPreserved(config);
+	});
+
+	// claim: issue-181-R2-F2/post-apply-revalidation-passes-clears-backlog
+	// claim text: when the post-apply revalidation passes, the completed own backlog entry clears as before
+	// scenario: an approved live apply whose post-apply revalidation passes
+	it("clears the backlog entry when post-apply revalidation passes", async () => {
+		const config = testConfig(tempDir());
+		createOwnArtifact(config);
+		const source = ownPath(config);
+		seedMigrationBacklog(config);
+		let call = 0;
+		const verify = () => {
+			call++;
+			return passingVerification();
+		};
+
+		const apply = await invoke(config, ["--apply", "--approve", source], { verifyExpansion: verify });
+
+		expect(call).toBe(2);
+		expect(apply.code).toBe(0);
+		expect(apply.report.postApplyVerification?.passed).toBe(true);
+		expect(readForeignBacklog(config.roundsDir)).not.toEqual(
+			expect.arrayContaining([expect.objectContaining({ script: "migrate", shard: path.basename(source) })]),
+		);
 	});
 
 	// claim: issue-181-EXT-15/E4f/successful-apply-clears-own-only
