@@ -13,7 +13,11 @@ are the durable claim record.
 A repository-wide claim grep also resolves five remediation claim families
 added after the groomed traceability: EXT-13 (derivative aliases), EXT-14
 (rowid-aware revalidation), EXT-15 (backlog outcomes), EXT-16 (atomic
-migration reports), and EXT-17 (atomic acceptance reports). They are additional
+migration reports), and EXT-17 (atomic acceptance reports); plus the
+round-2/round-3 review remediation families R2-F1 (symlinked alias roots),
+R2-F2 (post-apply revalidation and gate derivation), R2-F4 (backlog clear
+failure reporting), R3-F1 (mixed-root atomic-temp alias rejection), and
+R3-F2 (thrown post-apply verification closes the gates). They are additional
 remediation evidence, not silently reclassified as groomed claims.
 
 | Claim | Committed claim block |
@@ -51,6 +55,11 @@ remediation evidence, not silently reclassified as groomed claims.
 | issue-181-EXT-15 | `lib/foreign-backlog.test.ts` — `issue-181-EXT-15/E4a/clear-only-completed-own-entry`; `lib/script-config.test.ts` — `issue-181-EXT-15/E4b/transient-report-preserves-backlog`; `scripts/migrate.test.ts` — `issue-181-EXT-15/E4c/rehearsal-preserves-backlog`, `issue-181-EXT-15/E4d/invalid-apply-preserves-backlog`, `issue-181-EXT-15/E4e/failed-verification-preserves-backlog`, and `issue-181-EXT-15/E4f/successful-apply-clears-own-only` |
 | issue-181-EXT-16 | `scripts/migrate.test.ts` — `issue-181-EXT-16/E3b/post-commit-report-and-cleanup-failure` |
 | issue-181-EXT-17 | `scripts/issue-181-acceptance.test.ts` — `issue-181-EXT-17/E5b/atomic-report-snapshots` |
+| issue-181-R2-F1 | `lib/index-sqlite-copy.test.ts` — `issue-181-R2-F1/symlinked-parent-cannot-alias-live-sidecars`, `issue-181-R2-F1/symlinked-parent-foreign-artifact-disjoint` |
+| issue-181-R2-F2 | `scripts/migrate.test.ts` — `issue-181-R2-F2/post-apply-revalidation-gates-backlog-and-current`, `issue-181-R2-F2/post-apply-revalidation-passes-clears-backlog`; `lib/index-sqlite-migrate.test.ts` — `issue-181-R2-F2/noop-revalidates-concurrent-json-writer`, `issue-181-R2-F2/noop-still-takes-write-lock` |
+| issue-181-R2-F4 | `scripts/migrate.test.ts` — `issue-181-R2-F4/post-apply-backlog-clear-failure-is-reported` |
+| issue-181-R3-F1 | `lib/index-sqlite-copy.test.ts` — `issue-181-R3-F1/mixed-root-atomic-temp-alias-rejected` |
+| issue-181-R3-F2 | `scripts/migrate.test.ts` — `issue-181-R3-F2/thrown-post-apply-verification-closes-gates` (the returned-failure case also asserts `applyAllowed`/`formatSwitchBlocked` under `issue-181-R2-F2/post-apply-revalidation-gates-backlog-and-current`) |
 
 ## Evidence boundaries
 
