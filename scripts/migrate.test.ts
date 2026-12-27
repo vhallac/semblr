@@ -385,7 +385,33 @@ describe("standing migration rehearsal and approval gate", () => {
 
 		expect(apply.code).toBe(1);
 		expect(apply.report.status).toBe("failed");
+		expect(apply.report.applyAllowed).toBe(false);
+		expect(apply.report.formatSwitchBlocked).toBe(true);
 		expect(apply.report.postApplyVerification?.passed).toBe(false);
+		expect(apply.report.error).toMatch(/post-apply verification failed/);
+		expectMigrationBacklogPreserved(config);
+	});
+
+	// claim: issue-181-R3-F2/thrown-post-apply-verification-closes-gates
+	// claim text: a post-apply verification that throws fails the run, preserves the backlog entry, and leaves the apply and format-switch gates closed
+	// scenario: derivative verification passes but the post-apply revalidation throws
+	it("closes the gates and preserves backlog when post-apply verification throws", async () => {
+		const config = testConfig(tempDir());
+		createOwnArtifact(config);
+		const source = ownPath(config);
+		seedMigrationBacklog(config);
+		let call = 0;
+		const verify = () => {
+			if (++call === 1) return passingVerification();
+			throw new Error("post-apply read failure");
+		};
+
+		const apply = await invoke(config, ["--apply", "--approve", source], { verifyExpansion: verify });
+
+		expect(apply.code).toBe(1);
+		expect(apply.report.status).toBe("failed");
+		expect(apply.report.applyAllowed).toBe(false);
+		expect(apply.report.formatSwitchBlocked).toBe(true);
 		expect(apply.report.error).toMatch(/post-apply verification failed/);
 		expectMigrationBacklogPreserved(config);
 	});

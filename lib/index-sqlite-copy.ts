@@ -59,10 +59,14 @@ export function assertSqliteDerivativeDisjoint(derivativePath: string, artifactP
 	const targets = derivativeFiles(derivativePath).map(canonicalPath);
 	for (const artifactPath of artifactPaths) {
 		const protectedFiles = PROTECTED_ARTIFACT_SUFFIXES.map((suffix) => canonicalPath(`${artifactPath}${suffix}`));
+		// The temp-alias comparison must use the same canonical root as the
+		// derivative targets, or a symlinked source path lexically diverges from
+		// the real directory and the alias check silently passes.
+		const canonicalArtifact = canonicalPath(artifactPath);
 		for (const target of targets) {
 			if (
 				protectedFiles.some((protectedPath) => target === protectedPath) ||
-				isTempArtifactAlias(target, artifactPath)
+				isTempArtifactAlias(target, canonicalArtifact)
 			) {
 				throw new Error(
 					`SQLite derivative aliases protected artifact ${artifactPath} at ${target}; request a fresh derivative`,

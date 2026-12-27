@@ -370,10 +370,13 @@ export async function runMigrate(options: RunMigrateOptions = {}): Promise<numbe
 		// Once the live expansion returns, its commit is the outcome to report.
 		// Report and cleanup failures must not turn that applied state into a failure
 		// unless the post-apply revalidation found the artifact stale.
-		if (liveExpansion && !postApplyInvalid) {
-			report.status = "passed";
-			report.applyAllowed = true;
-			report.formatSwitchBlocked = false;
+		if (liveExpansion) {
+			// Once the live expansion returns, its commit is the outcome to report.
+			// Report and cleanup failures must not turn that applied state into a failure
+			// unless the post-apply revalidation found the artifact stale.
+			report.status = postApplyInvalid ? "failed" : "passed";
+			report.applyAllowed = !postApplyInvalid;
+			report.formatSwitchBlocked = postApplyInvalid;
 		}
 		if (runDir) {
 			report.reportPath = path.join(runDir, "report.json");
@@ -463,10 +466,20 @@ export async function runMigrate(options: RunMigrateOptions = {}): Promise<numbe
 			// Revalidate the live artifact against the pre-apply baseline before
 			// treating the run as current: a concurrent JSON-only writer that
 			// landed after the apply must keep the backlog entry and fail the run.
-			postApplyVerification = (options.verifyExpansion ?? verifyMigration)(baselinePath, ownArtifact);
-			if (!postApplyVerification.passed) {
+			// A thrown verification is a failed verification: the commit stands,
+			// but the run must not report open gates without evidence.
+			try {
+				postApplyVerification = (options.verifyExpansion ?? verifyMigration)(baselinePath, ownArtifact);
+			} catch (error) {
+				postApplyVerification = undefined;
 				postApplyInvalid = true;
-				postApplyError = `post-apply verification failed: ${postApplyVerification.errors.join("; ")}`;
+				postApplyError = `post-apply verification failed: ${errorMessage(error)}`;
+			}
+			if (!postApplyVerification?.passed) {
+				if (!postApplyInvalid) {
+					postApplyInvalid = true;
+					postApplyError = `post-apply verification failed: ${postApplyVerification?.errors.join("; ")}`;
+				}
 			} else {
 				try {
 					// The live expansion committed; only now may the completed own entry clear.
@@ -493,8 +506,8 @@ export async function runMigrate(options: RunMigrateOptions = {}): Promise<numbe
 				artifactPath: ownArtifact,
 				derivativePath,
 				derivativeDiscarded: false,
-				applyAllowed: apply,
-				formatSwitchBlocked: false,
+				applyAllowed: Boolean(apply) && !postApplyInvalid,
+				formatSwitchBlocked: postApplyInvalid,
 				expansion,
 				liveExpansion,
 				verification,
@@ -506,6 +519,10 @@ export async function runMigrate(options: RunMigrateOptions = {}): Promise<numbe
 		);
 	} catch (error) {
 		const applied = liveExpansion !== undefined;
+		// Gate derivation is uniform: an apply is only current when the live
+		// expansion committed and post-apply validity holds; a thrown or failed
+		// post-apply verification closes both gates. Rehearse runs stay closed.
+		const appliedValid = applied && mode === "apply" && !postApplyInvalid;
 		let cleanupError = "";
 		try {
 			if (applied) {
@@ -520,12 +537,12 @@ export async function runMigrate(options: RunMigrateOptions = {}): Promise<numbe
 		return complete(
 			{
 				mode,
-				status: applied ? "passed" : "failed",
+				status: appliedValid ? "passed" : "failed",
 				artifactPath: ownArtifact,
 				derivativePath,
 				derivativeDiscarded: applied ? false : derivativeCreated,
-				applyAllowed: applied,
-				formatSwitchBlocked: !applied,
+				applyAllowed: appliedValid,
+				formatSwitchBlocked: !appliedValid,
 				...(applied ? { expansion, liveExpansion, verification, postApplyVerification } : {}),
 				backlogClearError,
 				error: `${errorMessage(error)}${cleanupError}`,

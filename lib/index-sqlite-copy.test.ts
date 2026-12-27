@@ -269,6 +269,33 @@ describe("derivative alias isolation", () => {
 		expect(fs.readFileSync(source)).toEqual(sourceBefore);
 	});
 
+	// claim: issue-181-R3-F1/mixed-root-atomic-temp-alias-rejected
+	// claim text: the disjointness check canonicalizes the artifact path before the temp-alias comparison, so a symlinked source cannot slip an atomic-temp derivative alias past it
+	// scenario: source opened through a symlink alias while the derivative names the real directory's atomic-temp path, and the reverse direction
+	it("rejects atomic-temp aliases when source and derivative roots lexically diverge", () => {
+		const dir = tempDir();
+		const roundsDir = path.join(dir, "rounds");
+		fs.mkdirSync(roundsDir);
+		const source = path.join(roundsDir, "index.host-a.sqlite");
+		createSource(source);
+		fs.symlinkSync(roundsDir, path.join(dir, "alias"));
+		const sourceBefore = fs.readFileSync(source);
+
+		// The reported trigger: source reached through the alias, derivative in
+		// the real directory's atomic-temp namespace.
+		expect(() =>
+			copySqliteArtifact(path.join(dir, "alias", "index.host-a.sqlite"), path.join(roundsDir, "index.host-a.sqlite.tmp.123")),
+		).toThrow(/alias.*fresh derivative/);
+
+		// Reverse direction: source in the real tree, derivative via the alias.
+		expect(() =>
+			copySqliteArtifact(source, path.join(dir, "alias", "index.host-a.sqlite.tmp.456")),
+		).toThrow(/alias.*fresh derivative/);
+
+		expect(fs.readdirSync(roundsDir).filter((file) => file.includes(".tmp."))).toEqual([]);
+		expect(fs.readFileSync(source)).toEqual(sourceBefore);
+	});
+
 	// claim: issue-181-R2-F1/symlinked-parent-foreign-artifact-disjoint
 	// claim text: the disjointness check rejects a symlinked-parent derivative aliasing a foreign protected artifact
 	// scenario: a foreign artifact protected against a symlinked-parent derivative path
