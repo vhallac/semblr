@@ -242,4 +242,46 @@ describe("derivative alias isolation", () => {
 		}
 		expect(fs.readFileSync(source)).toEqual(sourceBefore);
 	});
+
+	// claim: issue-181-R2-F1/symlinked-parent-cannot-alias-live-sidecars
+	// claim text: a derivative reached through a symlinked parent directory must not alias a live artifact's main database or sidecars even when the lexical paths differ
+	// scenario: an operator-supplied derivative path under a symlinked directory
+	it("rejects derivative aliases through a symlinked parent directory", () => {
+		const dir = tempDir();
+		const roundsDir = path.join(dir, "rounds");
+		fs.mkdirSync(roundsDir);
+		const source = path.join(roundsDir, "index.host-a.sqlite");
+		createSource(source);
+		fs.symlinkSync(roundsDir, path.join(dir, "alias"));
+		const sourceBefore = fs.readFileSync(source);
+
+		// Main-database alias through the symlinked parent.
+		expect(() => copySqliteArtifact(source, path.join(dir, "alias", "index.host-a.sqlite"))).toThrow(
+			/alias.*fresh derivative/,
+		);
+
+		// The reported trigger: a sidecar-named derivative through the symlinked
+		// parent must not write into the live artifact's sidecar namespace.
+		expect(() => copySqliteArtifact(source, path.join(dir, "alias", "index.host-a.sqlite-shm"))).toThrow(
+			/alias.*fresh derivative/,
+		);
+		expect(fs.existsSync(path.join(roundsDir, "index.host-a.sqlite-shm"))).toBe(false);
+		expect(fs.readFileSync(source)).toEqual(sourceBefore);
+	});
+
+	// claim: issue-181-R2-F1/symlinked-parent-foreign-artifact-disjoint
+	// claim text: the disjointness check rejects a symlinked-parent derivative aliasing a foreign protected artifact
+	// scenario: a foreign artifact protected against a symlinked-parent derivative path
+	it("rejects symlinked-parent aliases of foreign artifacts", () => {
+		const dir = tempDir();
+		const foreignDir = path.join(dir, "foreign");
+		fs.mkdirSync(foreignDir);
+		fs.symlinkSync(foreignDir, path.join(dir, "alias"));
+		const foreign = path.join(foreignDir, "index.host-b.sqlite");
+
+		expect(() => copySqliteArtifact(foreign, path.join(dir, "alias", "index.host-b.sqlite-wal"))).toThrow(
+			/alias.*fresh derivative/,
+		);
+		expect(fs.existsSync(path.join(foreignDir, "index.host-b.sqlite-wal"))).toBe(false);
+	});
 });

@@ -33,14 +33,35 @@ function isTempArtifactAlias(filePath: string, artifactPath: string): boolean {
 	return remainder.length > 0 && !remainder.includes(path.sep);
 }
 
+/**
+ * Canonicalize a path against its nearest existing ancestor so symlinked
+ * parent directories compare by their real location, not lexically. Missing
+ * segments are re-appended unresolved; a fully missing chain falls back to
+ * the lexical resolution.
+ */
+function canonicalPath(filePath: string): string {
+	let current = path.resolve(filePath);
+	const missing: string[] = [];
+	for (;;) {
+		if (fs.existsSync(current)) {
+			const real = fs.realpathSync(current);
+			return missing.length === 0 ? real : path.join(real, ...missing);
+		}
+		const parent = path.dirname(current);
+		if (parent === current) return path.resolve(filePath);
+		missing.unshift(path.basename(current));
+		current = parent;
+	}
+}
+
 /** Reject derivative files that alias any protected SQLite artifact file. */
 export function assertSqliteDerivativeDisjoint(derivativePath: string, artifactPaths: readonly string[]): void {
-	const targets = derivativeFiles(derivativePath);
+	const targets = derivativeFiles(derivativePath).map(canonicalPath);
 	for (const artifactPath of artifactPaths) {
-		const protectedFiles = PROTECTED_ARTIFACT_SUFFIXES.map((suffix) => `${artifactPath}${suffix}`);
+		const protectedFiles = PROTECTED_ARTIFACT_SUFFIXES.map((suffix) => canonicalPath(`${artifactPath}${suffix}`));
 		for (const target of targets) {
 			if (
-				protectedFiles.some((protectedPath) => path.resolve(target) === path.resolve(protectedPath)) ||
+				protectedFiles.some((protectedPath) => target === protectedPath) ||
 				isTempArtifactAlias(target, artifactPath)
 			) {
 				throw new Error(
