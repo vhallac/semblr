@@ -60,6 +60,8 @@ export interface MigrationReport {
 	verification?: MigrationVerification;
 	/** Revalidation of the live artifact against the baseline after the apply. */
 	postApplyVerification?: MigrationVerification;
+	/** Set when the completed own backlog entry could not be cleared after a successful apply. */
+	backlogClearError?: string;
 	error?: string;
 }
 
@@ -69,7 +71,7 @@ export interface RunMigrateOptions extends ScriptConfigOptions {
 	approve?: string;
 	derivativePath?: string;
 	stdout?: Pick<typeof console, "log">;
-	stderr?: Pick<typeof console, "error">;
+	stderr?: Pick<typeof console, "error" | "warn">;
 	fsImpl?: typeof fs;
 	/** Test seam for forcing a verification failure without touching a live artifact. */
 	verifyExpansion?: (sourcePath: string, expandedPath: string) => MigrationVerification;
@@ -358,6 +360,7 @@ export async function runMigrate(options: RunMigrateOptions = {}): Promise<numbe
 	let liveExpansion: ExpandIndexSqliteResult | undefined;
 	let postApplyVerification: MigrationVerification | undefined;
 	let postApplyError: string | undefined;
+	let backlogClearError: string | undefined;
 	// A failed post-apply revalidation must not be reported as current even
 	// though the expansion commit itself succeeded.
 	let postApplyInvalid = false;
@@ -468,8 +471,11 @@ export async function runMigrate(options: RunMigrateOptions = {}): Promise<numbe
 				try {
 					// The live expansion committed; only now may the completed own entry clear.
 					clearForeignBacklog(roundsDir, "migrate", [path.basename(ownArtifact)], fsImpl);
-				} catch {
-					// Advisory state.
+				} catch (error) {
+					// Advisory state: the applied commit stands, but the stale backlog entry
+					// must not silently pretend the cleanup happened.
+					backlogClearError = `could not clear completed migration backlog entry ${path.basename(ownArtifact)}: ${errorMessage(error)}`;
+					err.warn(backlogClearError);
 				}
 			}
 		}
@@ -493,6 +499,7 @@ export async function runMigrate(options: RunMigrateOptions = {}): Promise<numbe
 				liveExpansion,
 				verification,
 				postApplyVerification,
+				backlogClearError,
 				error: [postApplyError, cleanupError].filter(Boolean).join("; ") || undefined,
 			},
 			postApplyError || cleanupError ? 1 : 0,
@@ -520,6 +527,7 @@ export async function runMigrate(options: RunMigrateOptions = {}): Promise<numbe
 				applyAllowed: applied,
 				formatSwitchBlocked: !applied,
 				...(applied ? { expansion, liveExpansion, verification, postApplyVerification } : {}),
+				backlogClearError,
 				error: `${errorMessage(error)}${cleanupError}`,
 			},
 			1,

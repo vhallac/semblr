@@ -451,6 +451,51 @@ describe("standing migration rehearsal and approval gate", () => {
 		);
 	});
 
+	// claim: issue-181-R2-F4/post-apply-backlog-clear-failure-is-reported
+	// claim text: a failed post-apply backlog cleanup is warned and recorded while the applied commit and exit status stand and the backlog entry is preserved
+	it("reports a post-apply backlog clear failure without failing the applied run", async () => {
+		const config = testConfig(tempDir());
+		createOwnArtifact(config);
+		const source = ownPath(config);
+		seedMigrationBacklog(config);
+
+		let failBacklogWrites = false;
+		const fsImpl = new Proxy(fs, {
+			get(target, property, receiver) {
+				if (property === "writeFileSync") {
+					return (...args: unknown[]) => {
+						const targetPath = String(args[0]);
+						if (failBacklogWrites && targetPath.includes("index.backlog.json") && !targetPath.endsWith(".lock")) {
+							throw new Error("injected backlog write failure");
+						}
+						return Reflect.apply(Reflect.get(target, property, receiver), target, args);
+					};
+				}
+				const value = Reflect.get(target, property, receiver);
+				return typeof value === "function" ? (...args: unknown[]) => Reflect.apply(value, target, args) : value;
+			},
+		}) as typeof fs;
+		// Flip the failure on for the post-apply revalidation call (expandedPath is
+		// the live own artifact), after the live expansion has already committed.
+		const verifyExpansion = (_sourcePath: string, expandedPath: string) => {
+			if (expandedPath === source) failBacklogWrites = true;
+			return passingVerification();
+		};
+
+		const { code, report, stderr } = await invoke(config, ["--apply", "--approve", source], {
+			fsImpl,
+			verifyExpansion,
+		});
+
+		expect(code).toBe(0);
+		expect(report.status).toBe("passed");
+		expect(report.backlogClearError).toContain("injected backlog write failure");
+		expect(stderr.join("\n")).toContain("could not clear completed migration backlog entry");
+		expect(readForeignBacklog(config.roundsDir)).toEqual(
+			expect.arrayContaining([expect.objectContaining({ script: "migrate", shard: path.basename(source) })]),
+		);
+	});
+
 	it("refuses approval of a foreign artifact", async () => {
 		const config = testConfig(tempDir());
 		createOwnArtifact(config);
