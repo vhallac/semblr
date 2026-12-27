@@ -3,6 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
+import { verifyMigration } from "../scripts/migrate.ts";
 import { decodeVectorBlob, encodeVectorBlob, expandIndexSqliteArtifact } from "./index-sqlite-migrate.ts";
 
 const dirs: string[] = [];
@@ -280,6 +281,19 @@ describe("compatible SQLite BLOB expansion", () => {
 		);
 		const beforeRows = originalRows(filePath);
 		const currentBefore = blobHex(filePath, "d");
+		// "And verification reports the artifact current": a JSON-only source holding
+		// the same original rows lets verifyMigration judge the rebuilt artifact.
+		const sourcePath = path.join(tempDir(), "resync-source.sqlite");
+		createArtifact(
+			sourcePath,
+			[
+				{ filePath: "a", vector: "[1,2]" },
+				{ filePath: "b", vector: "[3]" },
+				{ filePath: "c", vector: "[]" },
+				{ filePath: "d", vector: "[1]" },
+			],
+			false,
+		);
 
 		const result = expandIndexSqliteArtifact(filePath);
 
@@ -289,6 +303,10 @@ describe("compatible SQLite BLOB expansion", () => {
 		expect(blobHex(filePath, "c")).toBe("");
 		expect(blobHex(filePath, "d")).toBe(currentBefore);
 		expect(originalRows(filePath)).toEqual(beforeRows);
+		const verification = verifyMigration(sourcePath, filePath);
+		expect(verification.passed).toBe(true);
+		expect(verification.retention).toBe(true);
+		expect(verification.errors).toEqual([]);
 	});
 
 	// claim: issue-181-EXT-2/E2a/malformed-nonempty-vector-rolls-back-completely

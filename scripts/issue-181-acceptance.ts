@@ -628,9 +628,23 @@ function probeFrozenGoldenEval(root: string): AcceptanceReport["frozenGoldenEval
 	};
 }
 
+/**
+ * Falsifier seam for the "And any failed check prevents live apply" step:
+ * when set, one derived BLOB in the expanded fixture is corrupted just before
+ * verification so verification must fail and the cutover must be blocked.
+ */
+function corruptDerivedVectorBlob(artifactPath: string): void {
+	const db = new DatabaseSync(artifactPath);
+	try {
+		db.exec("UPDATE index_rows SET vector_blob = X'00DEADBEEF' WHERE length(vector) > 0");
+	} finally {
+		db.close();
+	}
+}
+
 /** Run only offline fixture probes; no live artifact or production ranking path is touched. */
 export async function runIssue181Acceptance(
-	options: { repoRoot?: string; baseRevision?: string; workRoot?: string } = {},
+	options: { repoRoot?: string; baseRevision?: string; workRoot?: string; corruptDerivedBlob?: boolean } = {},
 ): Promise<AcceptanceReport> {
 	const repoRoot = options.repoRoot ?? path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 	const baseRevision = options.baseRevision ?? ISSUE_181_BASE_REVISION;
@@ -656,6 +670,9 @@ export async function runIssue181Acceptance(
 		const reverseLimited = parityBetween(baseOldLimited, prExpandedLimited);
 		const blobCosine = blobCosineComparison(prOldFull, readDerivedVectors(fixture.prExpandedRounds));
 		const q4b = probeQ4b();
+		if (options.corruptDerivedBlob) {
+			corruptDerivedVectorBlob(path.join(fixture.prExpandedRounds, `index.${HOST}.sqlite`));
+		}
 		const verification = verifyMigration(
 			path.join(fixture.oldRounds, `index.${HOST}.sqlite`),
 			path.join(fixture.prExpandedRounds, `index.${HOST}.sqlite`),

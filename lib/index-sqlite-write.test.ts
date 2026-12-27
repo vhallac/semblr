@@ -3,7 +3,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { verifyMigration } from "../scripts/migrate.ts";
 import { expandIndexSqliteArtifact } from "./index-sqlite-migrate.ts";
+import { queryIndexSqlite } from "./index-sqlite-query.ts";
 import {
 	appendIndexRowsToSqlite,
 	appendIndexRowToSqlite,
@@ -352,6 +354,20 @@ describe("compatible expanded own-artifact writes (issue #181)", () => {
 		expect(updated.embedding_input_hash).toBe("new");
 		expect(Buffer.from(updated.vector_blob as Uint8Array).toString("hex")).toBe("0000404000008040");
 		expect(countIndexSqliteRows(artifact())).toBe(2);
+
+		// "Then subsequent reads and expansion verification observe the same committed
+		// vector": the production read surface must return the committed vector, and
+		// expansion verification must report the committed state current.
+		const read = queryIndexSqlite(tempDir, new Map([["m1", [1, 2]]]), { limit: 5, configuredHostId: "cowork" });
+		expect(read.map((entry) => entry.filePath)).toContain("appended.json:response");
+		expect(read.find((entry) => entry.filePath === "appended.json:response")?.vector).toEqual([1, 2]);
+
+		const snapshotPath = path.join(tempDir, "snapshot.sqlite");
+		fs.copyFileSync(artifact(), snapshotPath);
+		const verification = verifyMigration(snapshotPath, artifact());
+		expect(verification.passed).toBe(true);
+		expect(verification.retention).toBe(true);
+		expect(verification.errors).toEqual([]);
 	});
 
 	// claim: issue-181-EXT-9/E4a/keeps-an-old-schema-own-artifact-json-only-without-implicit-alter

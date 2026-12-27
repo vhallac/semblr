@@ -6,7 +6,15 @@ export interface AuditRule {
 	key: string;
 	test: string;
 	scenario: string;
+	/** Required falsifier/assertion anchors anywhere in the realizing test body. */
 	assertions: readonly string[];
+	/**
+	 * One entry per Then/And step of the recorded full-form scenario, in order;
+	 * every anchor of a step must occur in the realizing test body. The audit
+	 * errors when the step count or any anchor does not match, so a scenario
+	 * step cannot be recorded without a mapped behavioral anchor.
+	 */
+	stepAnchors: readonly (readonly string[])[];
 }
 
 interface TestBlock {
@@ -45,48 +53,68 @@ export const AUDIT_RULES: readonly AuditRule[] = [
 		test: "includes-committed-wal-rows-and-leaves-the-source-bytes-unchanged",
 		scenario: "Copy a consistent derivative with committed WAL rows",
 		assertions: ["readDocuments(derivative)", "walBefore", "sourceBefore"],
+		stepAnchors: [["readDocuments(derivative)"], ["sourceBefore"]],
 	},
 	{
 		key: "issue-181-EXT-1/E1a",
 		test: "aborts-and-removes-the-derivative-when-the-source-changes-during-copying",
 		scenario: "Abort when derivative copying is unsafe",
 		assertions: ["source changed", "existsSync(derivative)", "expectedSource"],
+		stepAnchors: [["existsSync(derivative)"], ["expectedSource"]],
 	},
 	{
 		key: "issue-181-EXT-1/E1a",
 		test: "aborts-a-busy-source-without-leaving-a-derivative",
 		scenario: "Abort when derivative copying is unsafe",
 		assertions: ["fresh derivative", "existsSync(derivative)", "sourceBefore"],
+		stepAnchors: [["existsSync(derivative)"], ["sourceBefore"]],
 	},
 	{
 		key: "issue-181-EXT-1/E1a",
 		test: "aborts-a-copy-failure-and-requests-a-fresh-derivative",
 		scenario: "Abort when derivative copying is unsafe",
 		assertions: ["fresh derivative", "beforeCopy"],
+		stepAnchors: [["beforeCopy"], ["beforeCopy"]],
 	},
 	{
 		key: "issue-181-BR-1/BVR-1",
 		test: "adds-nullable-blob-storage-and-backfills-without-changing-originals-or-markers",
 		scenario: "Expand a derivative without losing source data",
 		assertions: ["originalRows(filePath)).toEqual(beforeRows)", "importMarker(filePath)).toEqual(beforeMarker)"],
+		stepAnchors: [["originalRows(filePath)).toEqual(beforeRows)"], ["importMarker(filePath)).toEqual(beforeMarker)"]],
 	},
 	{
 		key: "issue-181-BR-1/BVR-1",
 		test: "leaves-a-current-expanded-artifact-byte-identical-on-a-second-run",
 		scenario: "No-op when an expansion is already current",
 		assertions: ["expanded: false", "fs.readFileSync(filePath)).toEqual(before)"],
+		stepAnchors: [["expanded: false"], ["fs.readFileSync(filePath)).toEqual(before)"]],
 	},
 	{
 		key: "issue-181-BR-1/BVR-1",
 		test: "rebuilds-missing-and-stale-derived-values-while-retaining-current-rows",
 		scenario: "Resynchronize missing or stale derived values",
-		assertions: ['blobHex(filePath, "a")', 'blobHex(filePath, "b")', "originalRows(filePath)).toEqual(beforeRows)"],
+		assertions: [
+			'blobHex(filePath, "a")',
+			'blobHex(filePath, "b")',
+			"originalRows(filePath)).toEqual(beforeRows)",
+			"verifyMigration(",
+			"verification.passed).toBe(true)",
+		],
+		stepAnchors: [['blobHex(filePath, "a")'], ["verifyMigration(", "verification.passed).toBe(true)"]],
 	},
 	{
 		key: "issue-181-SC-4/4",
 		test: "writes-original-and-derived-values-for-expanded-appends-and-upserts",
 		scenario: "Append or upsert through an expanded own artifact",
-		assertions: ["appended.vector_blob", "updated.vector", "countIndexSqliteRows(artifact())"],
+		assertions: [
+			"appended.vector_blob",
+			"updated.vector",
+			"countIndexSqliteRows(artifact())",
+			"queryIndexSqlite(",
+			"verifyMigration(",
+		],
+		stepAnchors: [["queryIndexSqlite(", "verifyMigration("]],
 	},
 	{
 		key: "issue-181-SC-5/4",
@@ -99,36 +127,46 @@ export const AUDIT_RULES: readonly AuditRule[] = [
 			"importMarker(rewriteRoot)",
 			"vector_blob",
 		],
+		stepAnchors: [["vector_blob"], ["importMarker(rewriteRoot)"]],
 	},
 	{
 		key: "issue-181-EXT-9/E4a",
 		test: "keeps-an-old-schema-own-artifact-json-only-without-implicit-alter",
 		scenario: "Continue using an unexpanded own artifact after deployment",
 		assertions: ["blobColumn()).toBeUndefined()", "readIndexSqliteRows(artifact())"],
+		stepAnchors: [["blobColumn()).toBeUndefined()"], ["readIndexSqliteRows(artifact())"]],
 	},
 	{
 		key: "issue-181-EXT-9/E4a",
 		test: "rolls-back-the-original-payload-when-the-derived-write-fails",
 		scenario: "Append or upsert through an expanded own artifact",
 		assertions: ["derived write failed", "storedRow()).toEqual(before)"],
+		stepAnchors: [["storedRow()).toEqual(before)"]],
 	},
 	{
 		key: "issue-181-EXT-9/E4a",
 		test: "keeps-an-unexpanded-own-artifact-json-only-without-implicit-alter",
 		scenario: "Continue using an unexpanded own artifact after deployment",
 		assertions: ["hasBlobColumn(HOST)).toBe(false)", "queryIndexSqlite", "loadIndexSqliteMerged"],
+		stepAnchors: [["hasBlobColumn(HOST)).toBe(false)"], ["queryIndexSqlite"]],
 	},
 	{
 		key: "issue-181-EXT-7/E2e",
 		test: "reports-foreign-ownership-and-rows-without-modifying-the-foreign-artifact",
 		scenario: "Leave a foreign artifact unchanged during migration",
 		assertions: ["fs.readFileSync(foreign)).toEqual(before)", "Foreign shards left untouched", "backlog.entries"],
+		stepAnchors: [
+			["fs.readFileSync(foreign)).toEqual(before)"],
+			["Foreign shards left untouched"],
+			["backlog.entries"],
+		],
 	},
 	{
 		key: "issue-181-EXT-7/E2e",
 		test: "keeps-backlog-failures-advisory",
 		scenario: "Leave a foreign artifact unchanged during migration",
 		assertions: ["index.backlog.json", "applied.code", "toBe(0)"],
+		stepAnchors: [["applied.code"], ["index.backlog.json"]],
 	},
 	{
 		key: "issue-181-SC-3/3",
@@ -141,6 +179,13 @@ export const AUDIT_RULES: readonly AuditRule[] = [
 			"report.verification.metadata",
 			"report.verification.emptyAndMalformed",
 			"report.verification.retrieval",
+			"corruptDerivedBlob: true",
+			"verification.passed).toBe(false)",
+			'cutover).toBe("blocked")',
+		],
+		stepAnchors: [
+			["report.verification.retrieval"],
+			["verification.passed).toBe(false)", 'cutover).toBe("blocked")'],
 		],
 	},
 	{
@@ -152,18 +197,21 @@ export const AUDIT_RULES: readonly AuditRule[] = [
 			"formatSwitchBlocked).toBe(true)",
 			"fs.readFileSync(source)).toEqual(before)",
 		],
+		stepAnchors: [["formatSwitchBlocked).toBe(true)", "fs.readFileSync(source)).toEqual(before)"]],
 	},
 	{
 		key: "issue-181-SC-7/5",
 		test: "clears-only-the-completed-own-backlog-entry-after-successful-approved-apply",
 		scenario: "Apply a separately approved expansion - approved artifact",
-		assertions: ["code).toBe(0)", "readForeignBacklog(config.roundsDir)", "entries"],
+		assertions: ["code).toBe(0)", "readForeignBacklog(config.roundsDir)", "entries", "foreignBefore"],
+		stepAnchors: [["foreignBefore"], ['shard: "index.host-c.sqlite"']],
 	},
 	{
 		key: "issue-181-EXT-12/E5a",
 		test: "blocks-cutover-for-any-ordered-id-difference",
 		scenario: "Block the later switch for unacceptable retrieval drift",
 		assertions: ["compareParity", "accepted).toBe(false)", "orderedIdsMatch).toBe(false)", "differences[0]"],
+		stepAnchors: [["accepted).toBe(false)"], ["differences[0]"]],
 	},
 ];
 
@@ -400,6 +448,19 @@ export function auditClaimFiles(files: readonly string[], rules: readonly AuditR
 		for (const assertion of rule.assertions) {
 			if (!block.test?.body.includes(assertion))
 				errors.push(`${label}: missing falsifier/assertion anchor ${assertion}`);
+		}
+		const thenAndSteps = block.scenario.filter((line) => /^(Then|And)\b/.test(line)).length;
+		if (rule.stepAnchors.length !== thenAndSteps) {
+			errors.push(
+				`${label}: step walk mismatch (${thenAndSteps} Then/And steps, ${rule.stepAnchors.length} mapped)`,
+			);
+		} else {
+			for (const [stepIndex, anchors] of rule.stepAnchors.entries()) {
+				for (const anchor of anchors) {
+					if (!block.test?.body.includes(anchor))
+						errors.push(`${label}: Then/And step ${stepIndex + 1} anchor missing: ${anchor}`);
+				}
+			}
 		}
 	}
 	for (const block of blocks) {

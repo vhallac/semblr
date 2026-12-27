@@ -102,7 +102,10 @@ async function invoke(
 		args,
 		...extra,
 		stdout: { log: (line: string) => stdout.push(line) },
-		stderr: { error: (line: string) => stderr.push(line) },
+		stderr: {
+			error: (line: string) => stderr.push(line),
+			warn: (line: string) => stderr.push(line),
+		},
 	});
 	const report = JSON.parse(stdout.at(-1) ?? "null") as MigrationReport;
 	return { code, report, stdout, stderr };
@@ -427,10 +430,14 @@ describe("standing migration rehearsal and approval gate", () => {
 		createForeignArtifact(config);
 		const source = ownPath(config);
 		seedMigrationBacklog(config);
+		// "Then only the approved artifact changes" — the foreign artifact's bytes
+		// must be captured before the apply and compared after it.
+		const foreignBefore = fs.readFileSync(foreignPath(config));
 
 		const { code } = await invoke(config, ["--apply", "--approve", source]);
 
 		expect(code).toBe(0);
+		expect(fs.readFileSync(foreignPath(config))).toEqual(foreignBefore);
 		const entries = readForeignBacklog(config.roundsDir);
 		expect(entries).not.toEqual(
 			expect.arrayContaining([expect.objectContaining({ script: "migrate", shard: path.basename(source) })]),

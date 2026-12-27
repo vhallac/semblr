@@ -71,6 +71,12 @@ describe("Issue #181 offline acceptance", () => {
 		expect(report.frozenGoldenEval.baseline).toHaveLength(1);
 		expect(report.frozenGoldenEval.baseline[0]?.selection).toEqual(["a.json", "b.json"]);
 		expect(report.frozenGoldenEval.derived).toEqual(report.frozenGoldenEval.baseline);
+
+		// Falsifier for "And any failed check prevents live apply": a corrupted
+		// derived BLOB must fail verification and block the cutover.
+		const failing = await runIssue181Acceptance({ workRoot: tempDir(), corruptDerivedBlob: true });
+		expect(failing.verification.passed).toBe(false);
+		expect(failing.cutover).toBe("blocked");
 	});
 
 	it("accepts the exact cosine boundary and rejects paired drift 0.000011", () => {
