@@ -284,13 +284,16 @@ describe("derivative alias isolation", () => {
 		// The reported trigger: source reached through the alias, derivative in
 		// the real directory's atomic-temp namespace.
 		expect(() =>
-			copySqliteArtifact(path.join(dir, "alias", "index.host-a.sqlite"), path.join(roundsDir, "index.host-a.sqlite.tmp.123")),
+			copySqliteArtifact(
+				path.join(dir, "alias", "index.host-a.sqlite"),
+				path.join(roundsDir, "index.host-a.sqlite.tmp.123"),
+			),
 		).toThrow(/alias.*fresh derivative/);
 
 		// Reverse direction: source in the real tree, derivative via the alias.
-		expect(() =>
-			copySqliteArtifact(source, path.join(dir, "alias", "index.host-a.sqlite.tmp.456")),
-		).toThrow(/alias.*fresh derivative/);
+		expect(() => copySqliteArtifact(source, path.join(dir, "alias", "index.host-a.sqlite.tmp.456"))).toThrow(
+			/alias.*fresh derivative/,
+		);
 
 		expect(fs.readdirSync(roundsDir).filter((file) => file.includes(".tmp."))).toEqual([]);
 		expect(fs.readFileSync(source)).toEqual(sourceBefore);
