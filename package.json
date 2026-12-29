@@ -14,6 +14,7 @@
     "knip": "knip",
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
+    "test:load": "vitest run --config vitest.load.config.ts",
     "check": "npm run typecheck && npm run lint",
     "verify": "npm run typecheck && npm run lint && npm run knip && npm run test:coverage"
   },

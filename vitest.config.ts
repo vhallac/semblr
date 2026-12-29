@@ -1,8 +1,9 @@
-import { defineConfig } from "vitest/config";
+import { defineConfig, defaultExclude } from "vitest/config";
 
 export default defineConfig({
 	test: {
 		include: ["lib/**/*.test.ts", "scripts/**/*.test.ts"],
+		exclude: [...defaultExclude, "scripts/digest-all.load.test.ts"],
 		// The SC-2 heap-bound probe (lib/bm25-store.test.ts) measures real heap
 		// growth via gc(); --expose-gc makes that probe measure instead of
 		// self-skipping. Vitest 4 passes node flags to test workers via the

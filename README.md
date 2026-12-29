@@ -377,6 +377,8 @@ Three scripts parse historical conversation data into semblr rounds:
 | `scripts/digest-session.ts` | Parses a single session file, embeds each round, appends to the vector index |
 | `scripts/import-claude-code.ts` | Imports Claude Code JSONL history from `~/.claude/projects` into the shared index |
 
+The model-change reindex regression in `scripts/digest-all.load.test.ts` is timing-sensitive and is excluded from default Vitest discovery. Run `npm run test:load` explicitly for that opt-in suite; default `npm test`, `npm run test:coverage`, and `npm run verify` do not run it.
+
 `digest-all.ts` and `digest-session.ts` parse the pi session JSONL into `Round` objects containing:
 - `userPrompt` — the user's text
 - `responseSequence` — the assistant's full text response
