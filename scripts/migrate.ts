@@ -76,6 +76,8 @@ export interface RunMigrateOptions extends ScriptConfigOptions {
 	fsImpl?: typeof fs;
 	/** Test seam for forcing a verification failure without touching a live artifact. */
 	verifyExpansion?: (sourcePath: string, expandedPath: string) => MigrationVerification;
+	/** Test seam for changing the source immediately before pre-apply revalidation. */
+	beforeApply?: () => void;
 }
 
 function errorMessage(error: unknown): string {
@@ -134,8 +136,16 @@ function readTable(
 	return db.prepare(`SELECT ${rowId}* FROM ${table} ORDER BY ${orderBy}`).all() as ArtifactRow[];
 }
 
+export function scriptSnapshotFingerprint(
+	columns: ReadonlyArray<ArtifactRow>,
+	rows: ReadonlyArray<ArtifactRow>,
+	markers: ReadonlyArray<ArtifactRow>,
+): string {
+	return framedFingerprint([columns, rows, markers].map((section) => section.map(normalizedRow)));
+}
+
 /** Read the complete original/schema state used for source revalidation. */
-function readArtifactSnapshot(artifactPath: string): ArtifactSnapshot {
+export function readArtifactSnapshot(artifactPath: string): ArtifactSnapshot {
 	const db = new DatabaseSync(artifactPath, { readOnly: true });
 	try {
 		const columns = db.prepare("PRAGMA table_info(index_rows)").all() as ArtifactRow[];
@@ -144,7 +154,7 @@ function readArtifactSnapshot(artifactPath: string): ArtifactSnapshot {
 		const rows = readTable(db, "index_rows", "file_path, label, model, rowid", true);
 		const markers = readTable(db, "import_marker", "id");
 		return {
-			fingerprint: framedFingerprint([columns, rows, markers].map((section) => section.map(normalizedRow))),
+			fingerprint: scriptSnapshotFingerprint(columns, rows, markers),
 			columns,
 			rows,
 			markers,
@@ -464,6 +474,7 @@ export async function runMigrate(options: RunMigrateOptions = {}): Promise<numbe
 		if (!verification.passed) throw new Error(`derivative verification failed: ${verification.errors.join("; ")}`);
 
 		if (apply) {
+			options.beforeApply?.();
 			const beforeApply = readArtifactSnapshot(ownArtifact);
 			if (beforeApply.fingerprint !== sourceBefore.fingerprint) {
 				throw new Error("source changed before live apply; request a fresh derivative");

@@ -6,7 +6,14 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { readForeignBacklog, recordForeignBacklog } from "../lib/foreign-backlog.ts";
 import { appendIndexRowsToSqlite, readIndexSqliteRows } from "../lib/index-sqlite-write.ts";
 import type { SemblrConfig } from "../lib/semblr-config.ts";
-import { type MigrationReport, type RunMigrateOptions, runMigrate, verifyMigration } from "./migrate.ts";
+import {
+	type MigrationReport,
+	type RunMigrateOptions,
+	readArtifactSnapshot,
+	runMigrate,
+	scriptSnapshotFingerprint,
+	verifyMigration,
+} from "./migrate.ts";
 
 const dirs: string[] = [];
 
@@ -203,8 +210,8 @@ function seedImportMarker(artifactPath: string): void {
 	}
 }
 
-function mutateDerivative(derivativePath: string, mutation: "vector" | "marker"): void {
-	const db = new DatabaseSync(derivativePath);
+function mutateArtifact(artifactPath: string, mutation: "vector" | "marker"): void {
+	const db = new DatabaseSync(artifactPath);
 	try {
 		if (mutation === "vector") {
 			db.prepare("UPDATE index_rows SET vector = '[9,9]' WHERE file_path = ?").run("round-a.json:prompt");
@@ -825,13 +832,13 @@ describe("real migration verification against mutated derivatives", () => {
 		const derivative = rehearsal.report.derivativePath as string;
 		expect(fs.existsSync(derivative)).toBe(true);
 
-		mutateDerivative(derivative, "vector");
+		mutateArtifact(derivative, "vector");
 		const contentVerification = verifyMigration(source, derivative);
 		expect(contentVerification.passed).toBe(false);
 		expect(contentVerification.retention).toBe(false);
 		expect(contentVerification.errors).toContain("original rows or vectors differ");
 
-		mutateDerivative(derivative, "marker");
+		mutateArtifact(derivative, "marker");
 		const markerVerification = verifyMigration(source, derivative);
 		expect(markerVerification.passed).toBe(false);
 		expect(markerVerification.metadata).toBe(false);
@@ -858,7 +865,7 @@ describe("real migration verification against mutated derivatives", () => {
 			const before = fs.readFileSync(source);
 
 			const realVerificationOfMutatedDerivative = (baselinePath: string, expandedPath: string) => {
-				mutateDerivative(expandedPath, mutation);
+				mutateArtifact(expandedPath, mutation);
 				return verifyMigration(baselinePath, expandedPath);
 			};
 
@@ -886,33 +893,132 @@ describe("real migration verification against mutated derivatives", () => {
 	);
 });
 
-describe("real sqlite fingerprint normalization through verifyMigration", () => {
-	// claim: issue-185-SC-2/2/real-sqlite-fingerprint-normalization
-	// claim text: the script-side fingerprint over a real SQLite artifact normalizes rows through sorted keys and read-time ordering, so an untouched derivative and a derivative with reversed physical row storage verify identically while a single changed original value fails verification
-	// scenario: script-side normalization over a real artifact pair
-	//   Given an own artifact with a committed import marker and a passing rehearsal derivative
-	//   When verifyMigration compares the source with the untouched derivative and then with a physically reordered copy
-	//   Then both verifications pass, and changing one original value in the derivative fails with rows/vectors differing
-	it("normalizes a real sqlite artifact identically regardless of physical row order", async () => {
+describe("script source revalidation", () => {
+	// claim: issue-185-EXT-3/PR186:R2.F1/rejects-a-source-change-during-rehearsal
+	// claim text: an original-vector or import-marker change to the source during rehearsal exits 1, discards the derivative, closes both gates, performs no live expansion, and preserves the post-injection source bytes
+	// scenario: Scenario: Source changes during rehearsal
+	//   Given an own artifact with original rows and a committed import marker
+	//   When an original vector or import marker is independently changed before derivative verification returns
+	//   Then the run reports a rehearsal source change and blocks stale derivative use without further source writes
+	it.each(["vector", "marker"] as const)("rejects a source %s change during rehearsal", async (mutation) => {
 		const config = testConfig(tempDir());
 		createOwnArtifact(config);
 		const source = ownPath(config);
 		seedImportMarker(source);
+		let injectedBytes: Buffer | undefined;
 
-		const rehearsal = await invoke(config);
-		expect(rehearsal.code).toBe(0);
-		const derivative = rehearsal.report.derivativePath as string;
+		const { code, report } = await invoke(config, [], {
+			verifyExpansion: (baselinePath, expandedPath) => {
+				mutateArtifact(source, mutation);
+				injectedBytes = fs.readFileSync(source);
+				return verifyMigration(baselinePath, expandedPath);
+			},
+		});
 
-		expect(verifyMigration(source, derivative).passed).toBe(true);
+		expect(injectedBytes).toBeDefined();
+		expect(code).toBe(1);
+		expect(report.status).toBe("failed");
+		expect(report.error).toContain("source changed during rehearsal");
+		expect(report.derivativeDiscarded).toBe(true);
+		expect(fs.existsSync(report.derivativePath as string)).toBe(false);
+		expect(report.applyAllowed).toBe(false);
+		expect(report.formatSwitchBlocked).toBe(true);
+		expect(report.liveExpansion).toBeUndefined();
+		expect(fs.readFileSync(source)).toEqual(injectedBytes);
+	});
+
+	// claim: issue-185-EXT-5/PR186:R2.F1/rejects-a-source-change-before-live-apply
+	// claim text: an original-vector or import-marker change after rehearsal but before live apply exits 1, discards the derivative, closes both gates, performs no live expansion, and preserves the post-injection source bytes
+	// scenario: Scenario: Source changes before live apply
+	//   Given an own artifact with original rows and a committed import marker
+	//   When an original vector or import marker is independently changed after derivative verification and before pre-apply revalidation
+	//   Then the run reports a pre-apply source change and aborts before any live write
+	it.each(["vector", "marker"] as const)("rejects a source %s change before live apply", async (mutation) => {
+		const config = testConfig(tempDir());
+		createOwnArtifact(config);
+		const source = ownPath(config);
+		seedImportMarker(source);
+		let injectedBytes: Buffer | undefined;
+
+		const { code, report } = await invoke(config, ["--apply", "--approve", source], {
+			beforeApply: () => {
+				mutateArtifact(source, mutation);
+				injectedBytes = fs.readFileSync(source);
+			},
+		});
+
+		expect(injectedBytes).toBeDefined();
+		expect(code).toBe(1);
+		expect(report.status).toBe("failed");
+		expect(report.error).toContain("source changed before live apply");
+		expect(report.derivativeDiscarded).toBe(true);
+		expect(fs.existsSync(report.derivativePath as string)).toBe(false);
+		expect(report.applyAllowed).toBe(false);
+		expect(report.formatSwitchBlocked).toBe(true);
+		expect(report.liveExpansion).toBeUndefined();
+		expect(fs.readFileSync(source)).toEqual(injectedBytes);
+	});
+});
+
+describe("script snapshot fingerprint normalization", () => {
+	const columns = [{ name: "file_path", type: "TEXT" }];
+	const rows = [{ rowid: 1, file_path: "a", label: "prompt", model: "m", vector: "[1,0]" }];
+	const markers = [{ id: 1n, imported_at: "2026-01-01T00:00:00Z" }];
+
+	// claim: issue-185-SC-2/PR186:R2.F1/normalizes-keys-blobs-bigints-and-detects-content-ordering-changes
+	// claim text: the script snapshot fingerprint normalizes object key order, Uint8Array/ArrayBuffer blobs, and bigint values, while detecting original content, rowid, row-order, and import-marker changes
+	// scenario: Scenario: Canonicalize and compare script snapshot sections
+	//   Given equivalent script snapshot sections with different key insertion orders and buffer representations
+	//   When their fingerprints are compared with independently changed content and ordering
+	//   Then equivalent normal forms match and every logical change produces a different fingerprint
+	it("normalizes keys, blobs, and bigints and detects content and ordering changes", () => {
+		const baseline = scriptSnapshotFingerprint(columns, rows, markers);
+		expect(
+			scriptSnapshotFingerprint(
+				[{ type: "TEXT", name: "file_path" }],
+				[{ vector: "[1,0]", model: "m", label: "prompt", file_path: "a", rowid: 1 }],
+				[{ imported_at: "2026-01-01T00:00:00Z", id: 1n }],
+			),
+		).toBe(baseline);
+
+		const blobRow = { ...rows[0], vector_blob: new Uint8Array([1, 2, 3]) };
+		const blob = scriptSnapshotFingerprint(columns, [blobRow], markers);
+		expect(
+			scriptSnapshotFingerprint(columns, [{ ...blobRow, vector_blob: new Uint8Array([1, 2, 3]).buffer }], markers),
+		).toBe(blob);
+		expect(
+			scriptSnapshotFingerprint(columns, [{ ...blobRow, vector_blob: new Uint8Array([1, 2, 4]) }], markers),
+		).not.toBe(blob);
+
+		expect(scriptSnapshotFingerprint(columns, rows, [{ ...markers[0], id: 2n }])).not.toBe(baseline);
+		expect(scriptSnapshotFingerprint(columns, rows, [{ ...markers[0], id: 1 }])).not.toBe(baseline);
+		expect(scriptSnapshotFingerprint(columns, [{ ...rows[0], vector: "[9,9]" }], markers)).not.toBe(baseline);
+		expect(scriptSnapshotFingerprint(columns, [{ ...rows[0], file_path: "b" }], markers)).not.toBe(baseline);
+		expect(scriptSnapshotFingerprint(columns, [{ ...rows[0], rowid: 2 }], markers)).not.toBe(baseline);
+		expect(scriptSnapshotFingerprint(columns, rows, [{ ...markers[0], imported_at: "tampered" }])).not.toBe(baseline);
+
+		const secondRow = { ...rows[0], rowid: 2, file_path: "b" };
+		const ordered = scriptSnapshotFingerprint(columns, [rows[0], secondRow], markers);
+		expect(scriptSnapshotFingerprint(columns, [secondRow, rows[0]], markers)).not.toBe(ordered);
+	});
+
+	// claim: issue-185-SC-4/PR186:R2.F1/compares-real-sqlite-fingerprints-across-physical-reorder-and-logical-mutations
+	// claim text: the script snapshot reader preserves fingerprint equality across physical storage reordering when rowids and values are unchanged, and detects original-vector, rowid, and import-marker changes in real SQLite copies
+	// scenario: Scenario: Compare real SQLite source fingerprints
+	//   Given an own artifact with original rows and a committed import marker
+	//   When the reader fingerprints a physically reordered copy and independent vector, rowid, and marker mutations
+	//   Then physical reordering preserves equality and every logical mutation produces inequality
+	it("compares real sqlite fingerprints across physical reorder and logical mutations", () => {
+		const config = testConfig(tempDir());
+		createOwnArtifact(config);
+		const source = ownPath(config);
+		seedImportMarker(source);
+		const baseline = readArtifactSnapshot(source).fingerprint;
 
 		const reorderedCopy = path.join(tempDir(), "reordered.sqlite");
-		fs.copyFileSync(derivative, reorderedCopy);
+		fs.copyFileSync(source, reorderedCopy);
 		const db = new DatabaseSync(reorderedCopy);
 		try {
-			// Reverse physical storage order while preserving rowid values and all
-			// column values inside SQLite itself (so zero-length blobs survive): the
-			// fingerprint covers rowids (retrieval tie-break), so only storage order
-			// must be normalized away, not rowid identity.
 			const schema = (
 				db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'index_rows'").get() as {
 					sql: string;
@@ -931,14 +1037,18 @@ describe("real sqlite fingerprint normalization through verifyMigration", () => 
 		} finally {
 			db.close();
 		}
-		expect(verifyMigration(source, reorderedCopy).passed).toBe(true);
+		expect(readArtifactSnapshot(reorderedCopy).fingerprint).toBe(baseline);
 
-		const tamperedCopy = path.join(tempDir(), "tampered.sqlite");
-		fs.copyFileSync(derivative, tamperedCopy);
-		mutateDerivative(tamperedCopy, "vector");
-		const tampered = verifyMigration(source, tamperedCopy);
-		expect(tampered.passed).toBe(false);
-		expect(tampered.retention).toBe(false);
-		expect(tampered.errors).toContain("original rows or vectors differ");
+		for (const mutation of ["vector", "marker"] as const) {
+			const mutatedCopy = path.join(tempDir(), `${mutation}.sqlite`);
+			fs.copyFileSync(source, mutatedCopy);
+			mutateArtifact(mutatedCopy, mutation);
+			expect(readArtifactSnapshot(mutatedCopy).fingerprint).not.toBe(baseline);
+		}
+
+		const rowidCopy = path.join(tempDir(), "rowid.sqlite");
+		fs.copyFileSync(source, rowidCopy);
+		reverseRowidOrder(rowidCopy);
+		expect(readArtifactSnapshot(rowidCopy).fingerprint).not.toBe(baseline);
 	});
 });
