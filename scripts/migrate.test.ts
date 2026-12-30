@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { readForeignBacklog, recordForeignBacklog } from "../lib/foreign-backlog.ts";
 import { appendIndexRowsToSqlite, readIndexSqliteRows } from "../lib/index-sqlite-write.ts";
 import type { SemblrConfig } from "../lib/semblr-config.ts";
@@ -251,6 +251,67 @@ describe("standing migration rehearsal and approval gate", () => {
 			writer.close();
 		}
 	});
+
+	// claim: issue-185-SC-2/2/scaled-rehearsal-avoids-aggregate-serialization
+	// claim: issue-185-SC-3/3/scaled-verification-preserves-content
+	// claim: issue-185-SC-4/4/scaled-rehearsal-leaves-source-unchanged
+	// claim: issue-185-GUAR/GUAR/scaled-rehearsal-avoids-aggregate-serialization
+	// claim text: a full runMigrate rehearsal succeeds when the aggregate artifact contents exceed a runtime string-length ceiling while every row stays below it; verification proves retention, metadata, dimensions, and retrieval pairwise; the source artifact remains unchanged; the old aggregate serializations fail with Invalid string length
+	// scenario: an own artifact whose aggregate contents exceed a serialized string ceiling is rehearsed through just migrate
+	it("rehearses an artifact whose aggregate contents exceed a serialized string ceiling", async () => {
+		const config = testConfig(tempDir());
+		const vector = `[${Array.from({ length: 1024 }, (_, lane) => lane % 7).join(",")}]`;
+		const vectorValues = JSON.parse(vector) as number[];
+		const rowCount = 96;
+		appendIndexRowsToSqlite(
+			config.roundsDir,
+			Array.from({ length: rowCount }, (_, index) => ({
+				filePath: `round-${String(index).padStart(4, "0")}.json:prompt`,
+				vector: vectorValues,
+				model: "m",
+			})),
+			{ hostname: config.hostId },
+		);
+		const source = ownPath(config);
+		const sourceBefore = fs.readFileSync(source);
+
+		// Every individual row stays far below the ceiling; every aggregate
+		// snapshot/verification serialization exceeds it and must fail.
+		const ceiling = 8 * (vector.length + 512);
+		expect(ceiling).toBeGreaterThan(vector.length + 512);
+		const originalStringify = JSON.stringify;
+		const spy = vi.spyOn(JSON, "stringify").mockImplementation((...args: Parameters<typeof JSON.stringify>) => {
+			const serialized = originalStringify(...(args as Parameters<typeof JSON.stringify>));
+			if (typeof serialized === "string" && serialized.length > ceiling) {
+				throw new RangeError("Invalid string length");
+			}
+			return serialized;
+		});
+		try {
+			const { code, report } = await invoke(config);
+			expect(code).toBe(0);
+			expect(report.status).toBe("passed");
+			expect(report.verification).toMatchObject({
+				passed: true,
+				retention: true,
+				dimensions: true,
+				metadata: true,
+				emptyAndMalformed: true,
+				retrieval: { checked: true, orderedIdsEqual: true },
+			});
+			const derivative = report.derivativePath as string;
+			expect(derivative).toBeTruthy();
+			const entries = readIndexSqliteRows(derivative);
+			expect(entries.length).toBe(rowCount);
+			expect(entries.every((entry) => entry.vector.length === 1024)).toBe(true);
+			expect(blobColumn(derivative)).toMatchObject({ type: "BLOB", notnull: 0 });
+			expect(blobColumn(source)).toBeUndefined();
+			// the source artifact is byte-for-byte unchanged by the rehearsal
+			expect(fs.readFileSync(source)).toEqual(sourceBefore);
+		} finally {
+			spy.mockRestore();
+		}
+	}, 30_000);
 
 	// claim: issue-181-SC-7/5/refuses-live-apply-without-separate-explicit-approval
 	// claim text: live expansion requires separate explicit approval and leaves the source unchanged when approval is missing
