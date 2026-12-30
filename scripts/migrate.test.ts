@@ -918,9 +918,9 @@ describe("real sqlite fingerprint normalization through verifyMigration", () => 
 					sql: string;
 				}
 			).sql;
-			const columnNames = (
-				db.prepare("PRAGMA table_info(index_rows)").all() as Array<{ name: string }>
-			).map((column) => column.name);
+			const columnNames = (db.prepare("PRAGMA table_info(index_rows)").all() as Array<{ name: string }>).map(
+				(column) => column.name,
+			);
 			db.exec(
 				`CREATE TABLE reorder_tmp AS SELECT rowid AS rid, ${columnNames.join(", ")} FROM index_rows ORDER BY rowid DESC;
 				DROP TABLE index_rows;

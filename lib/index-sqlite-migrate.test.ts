@@ -1,10 +1,10 @@
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { verifyMigration } from "../scripts/migrate.ts";
-import { createHash } from "node:crypto";
 import {
 	decodeVectorBlob,
 	encodeVectorBlob,
@@ -534,50 +534,52 @@ describe("independent fingerprint reference", () => {
 	//   When two- and three-section snapshots with ASCII or multi-byte UTF-8 payloads at each boundary length are fingerprinted
 	//   Then production fingerprints match the reference exactly, and flipping one payload byte changes the fingerprint
 	it.each`
-		length  | layout    | charset
-		${70}   | ${"two"}  | ${"ascii"}
-		${70}   | ${"two"}  | ${"utf8"}
-		${70}   | ${"three"} | ${"ascii"}
-		${70}   | ${"three"} | ${"utf8"}
-		${71}   | ${"two"}  | ${"ascii"}
-		${71}   | ${"two"}  | ${"utf8"}
-		${71}   | ${"three"} | ${"ascii"}
-		${71}   | ${"three"} | ${"utf8"}
-		${72}   | ${"two"}  | ${"ascii"}
-		${72}   | ${"two"}  | ${"utf8"}
-		${72}   | ${"three"} | ${"ascii"}
-		${72}   | ${"three"} | ${"utf8"}
-		${127}  | ${"two"}  | ${"ascii"}
-		${127}  | ${"two"}  | ${"utf8"}
-		${127}  | ${"three"} | ${"ascii"}
-		${127}  | ${"three"} | ${"utf8"}
-		${128}  | ${"two"}  | ${"ascii"}
-		${128}  | ${"two"}  | ${"utf8"}
-		${128}  | ${"three"} | ${"ascii"}
-		${128}  | ${"three"} | ${"utf8"}
-		${129}  | ${"two"}  | ${"ascii"}
-		${129}  | ${"two"}  | ${"utf8"}
-		${129}  | ${"three"} | ${"ascii"}
-		${129}  | ${"three"} | ${"utf8"}
-	`("matches the independent reference ($layout sections, $charset, payload $length bytes)", ({
-		length,
-		layout,
-		charset,
-	}) => {
-		const columns = [{ name: "file_path", type: "TEXT" }, { name: "pad", type: "TEXT" }];
-		const rows = [elementWithPayloadBytes(length, charset)];
-		const markers = [{ id: 1n, imported_at: "2026-01-01T00:00:00Z" }];
+		length | layout     | charset
+		${70}  | ${"two"}   | ${"ascii"}
+		${70}  | ${"two"}   | ${"utf8"}
+		${70}  | ${"three"} | ${"ascii"}
+		${70}  | ${"three"} | ${"utf8"}
+		${71}  | ${"two"}   | ${"ascii"}
+		${71}  | ${"two"}   | ${"utf8"}
+		${71}  | ${"three"} | ${"ascii"}
+		${71}  | ${"three"} | ${"utf8"}
+		${72}  | ${"two"}   | ${"ascii"}
+		${72}  | ${"two"}   | ${"utf8"}
+		${72}  | ${"three"} | ${"ascii"}
+		${72}  | ${"three"} | ${"utf8"}
+		${127} | ${"two"}   | ${"ascii"}
+		${127} | ${"two"}   | ${"utf8"}
+		${127} | ${"three"} | ${"ascii"}
+		${127} | ${"three"} | ${"utf8"}
+		${128} | ${"two"}   | ${"ascii"}
+		${128} | ${"two"}   | ${"utf8"}
+		${128} | ${"three"} | ${"ascii"}
+		${128} | ${"three"} | ${"utf8"}
+		${129} | ${"two"}   | ${"ascii"}
+		${129} | ${"two"}   | ${"utf8"}
+		${129} | ${"three"} | ${"ascii"}
+		${129} | ${"three"} | ${"utf8"}
+	`(
+		"matches the independent reference ($layout sections, $charset, payload $length bytes)",
+		({ length, layout, charset }) => {
+			const columns = [
+				{ name: "file_path", type: "TEXT" },
+				{ name: "pad", type: "TEXT" },
+			];
+			const rows = [elementWithPayloadBytes(length, charset)];
+			const markers = [{ id: 1n, imported_at: "2026-01-01T00:00:00Z" }];
 
-		const production =
-			layout === "two" ? snapshotFingerprint(columns, rows) : framedFingerprint([columns, rows, markers]);
-		const reference = referenceFingerprint(layout === "two" ? [columns, rows] : [columns, rows, markers]);
-		expect(production).toBe(reference);
+			const production =
+				layout === "two" ? snapshotFingerprint(columns, rows) : framedFingerprint([columns, rows, markers]);
+			const reference = referenceFingerprint(layout === "two" ? [columns, rows] : [columns, rows, markers]);
+			expect(production).toBe(reference);
 
-		const flipped = rows.map((row) => ({ ...row, pad: `${row.pad}q` }));
-		const changed =
-			layout === "two" ? snapshotFingerprint(columns, flipped) : framedFingerprint([columns, flipped, markers]);
-		expect(changed).not.toBe(production);
-	});
+			const flipped = rows.map((row) => ({ ...row, pad: `${row.pad}q` }));
+			const changed =
+				layout === "two" ? snapshotFingerprint(columns, flipped) : framedFingerprint([columns, flipped, markers]);
+			expect(changed).not.toBe(production);
+		},
+	);
 });
 
 describe("fingerprint canonicalization invariants", () => {
@@ -594,7 +596,10 @@ describe("fingerprint canonicalization invariants", () => {
 		const keyOrderA = framedFingerprint([columns, [rows[0], { file_path: "b", label: "x", model: "y" }]]);
 		const keyOrderB = framedFingerprint([
 			[{ type: "TEXT", name: "file_path" }],
-			[{ model: "m", label: "prompt", file_path: "a" }, { model: "y", label: "x", file_path: "b" }],
+			[
+				{ model: "m", label: "prompt", file_path: "a" },
+				{ model: "y", label: "x", file_path: "b" },
+			],
 		]);
 		expect(keyOrderA).toBe(keyOrderB);
 
@@ -602,10 +607,7 @@ describe("fingerprint canonicalization invariants", () => {
 		const asArrayBuffer = framedFingerprint([columns, [{ file_path: "a", blob: new Uint8Array([1, 2, 3]).buffer }]]);
 		expect(asUint8).toBe(asArrayBuffer);
 
-		const changedByte = framedFingerprint([
-			columns,
-			[{ file_path: "a", blob: new Uint8Array([1, 2, 4]) }],
-		]);
+		const changedByte = framedFingerprint([columns, [{ file_path: "a", blob: new Uint8Array([1, 2, 4]) }]]);
 		expect(changedByte).not.toBe(asUint8);
 
 		const bigintA = framedFingerprint([columns, [{ id: 7n }]]);
