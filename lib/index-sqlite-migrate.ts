@@ -1,3 +1,4 @@
+import { createHash, type Hash } from "node:crypto";
 import * as fs from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 
@@ -111,6 +112,44 @@ function normalizedObject(value: Record<string, unknown>): Record<string, unknow
 	);
 }
 
+const SNAPSHOT_FINGERPRINT_SEED = "semblr:index-sqlite-migrate:snapshot:v1";
+
+function hashFramedSection(hash: Hash, section: number, index: number, payload: string): void {
+	const bytes = Buffer.from(payload, "utf8");
+	const frame = Buffer.alloc(12);
+	frame.writeUInt32BE(section, 0);
+	frame.writeUInt32BE(index, 4);
+	frame.writeUInt32BE(bytes.byteLength, 8);
+	hash.update(frame);
+	hash.update(bytes);
+}
+
+/**
+ * Fixed-length length-framed SHA-256 over normalized snapshot sections. Each
+ * element is hashed incrementally as [section index, element index, payload
+ * byte length, canonical payload], so no aggregate artifact-sized string is
+ * ever constructed while section/row boundaries and canonical ordering remain
+ * collision-free.
+ */
+export function framedFingerprint(sections: ReadonlyArray<ReadonlyArray<Record<string, unknown>>>): string {
+	const hash = createHash("sha256");
+	hash.update(SNAPSHOT_FINGERPRINT_SEED);
+	sections.forEach((section, sectionIndex) => {
+		section.forEach((element, elementIndex) => {
+			hashFramedSection(hash, sectionIndex, elementIndex, JSON.stringify(normalizedObject(element)));
+		});
+	});
+	return `sha256:${hash.digest("hex")}`;
+}
+
+/** Snapshot fingerprint over schema columns and ordered rows. */
+export function snapshotFingerprint(
+	columns: ReadonlyArray<Record<string, unknown>>,
+	rows: ReadonlyArray<Record<string, unknown>>,
+): string {
+	return framedFingerprint([columns, rows]);
+}
+
 /**
  * Read the complete schema and every row, including the rowid used by retrieval
  * as a deterministic tie-break, so revalidation covers all retrieval inputs.
@@ -127,10 +166,8 @@ function readSnapshot(db: DatabaseSync): ArtifactSnapshot {
 	const rows = db
 		.prepare("SELECT rowid, * FROM index_rows ORDER BY file_path, label, model, rowid")
 		.all() as SnapshotRow[];
-	const normalizedColumns = columns.map((column) => normalizedObject(column));
-	const normalizedRows = rows.map((row) => normalizedObject(row));
 	return {
-		fingerprint: JSON.stringify({ columns: normalizedColumns, rows: normalizedRows }),
+		fingerprint: snapshotFingerprint(columns, rows),
 		rows,
 		hasVectorBlob: blobColumn !== undefined,
 	};
