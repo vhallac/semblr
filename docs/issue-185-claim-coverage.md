@@ -39,11 +39,38 @@ separate exact per-artifact decision (issue-181 SC-7 gate unchanged).
 - `npm run verify` → 72 test files, 1164 tests passed; coverage 91.32%
   statements / 83.9% branches (80% threshold met); biome check clean after
   formatting two files touched by unit-001/unit-002.
-- `just migrate` (rehearsal, no apply/approve flags) →
-  `{"mode":"rehearsal","status":"passed","updatedRows":20512,"retries":0,
-  "verification":{"passed":true,"retention":true,"dimensions":true,
-  "metadata":true,"emptyAndMalformed":true,"retrieval":{"checked":true,
-  "orderedIdsEqual":true,"maxCosineDrift":0},"errors":[]}}`
+- `just migrate` (rehearsal, no apply/approve flags) → the report below is a
+  **redacted schematic**, not captured output: it shows the `MigrationReport`
+  shape from `scripts/migrate.ts` with all required top-level gate fields
+  (`derivativeDiscarded`, `applyAllowed`, `formatSwitchBlocked`); numeric
+  values other than those recorded in the artifact-mtime evidence are
+  illustrative placeholders.
+  ```json
+  {
+    "mode": "rehearse",
+    "status": "passed",
+    "artifactPath": "<own artifact path>",
+    "derivativeDiscarded": true,
+    "applyAllowed": false,
+    "formatSwitchBlocked": false,
+    "expansion": {
+      "artifactPath": "<derivative path>",
+      "expanded": true,
+      "schemaAdded": false,
+      "updatedRows": 20512,
+      "retries": 0
+    },
+    "verification": {
+      "passed": true,
+      "retention": true,
+      "dimensions": true,
+      "metadata": true,
+      "emptyAndMalformed": true,
+      "retrieval": { "checked": true, "orderedIdsEqual": true, "maxCosineDrift": 0 },
+      "errors": []
+    }
+  }
+  ```
 - Own artifact untouched: `rounds/index.cowork.sqlite` mtime (01:36:11 UTC)
   precedes the rehearsal run (01:44 UTC); report written to the isolated
   `.migrate-KZaZZb/` scratch directory, not the artifact.
