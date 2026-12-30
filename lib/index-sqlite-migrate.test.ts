@@ -404,11 +404,7 @@ describe("bounded snapshot fingerprinting", () => {
 	// scenario: ordered snapshot values spanning many incremental updates
 	it("keeps a fixed-length bounded fingerprint that tracks content and ordering across chunk boundaries", () => {
 		const columns = [{ name: "vector", type: "TEXT" }];
-		const rows = [
-			normalizedRow("a", 1),
-			normalizedRow("b", 2),
-			normalizedRow("\u00e9\u4e2d\u6587\ud83d\ude00", 3),
-		];
+		const rows = [normalizedRow("a", 1), normalizedRow("b", 2), normalizedRow("\u00e9\u4e2d\u6587\ud83d\ude00", 3)];
 
 		const fingerprint = snapshotFingerprint(columns, rows);
 		expect(fingerprint).toMatch(/^sha256:[0-9a-f]{64}$/);

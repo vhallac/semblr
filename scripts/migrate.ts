@@ -160,7 +160,9 @@ function originalRow(row: ArtifactRow): ArtifactRow {
 
 /** Pairwise equality over normalized rows: each comparison serializes one row, never an aggregate artifact string. */
 function rowsEqual(left: ArtifactRow[], right: ArtifactRow[]): boolean {
-	return left.length === right.length && left.every((row, index) => JSON.stringify(row) === JSON.stringify(right[index]));
+	return (
+		left.length === right.length && left.every((row, index) => JSON.stringify(row) === JSON.stringify(right[index]))
+	);
 }
 
 function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
