@@ -2,9 +2,14 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { verifyMigration } from "../scripts/migrate.ts";
-import { decodeVectorBlob, encodeVectorBlob, expandIndexSqliteArtifact } from "./index-sqlite-migrate.ts";
+import {
+	decodeVectorBlob,
+	encodeVectorBlob,
+	expandIndexSqliteArtifact,
+	snapshotFingerprint,
+} from "./index-sqlite-migrate.ts";
 
 const dirs: string[] = [];
 
@@ -387,4 +392,85 @@ describe("compatible SQLite BLOB expansion", () => {
 			writer.close();
 		}
 	});
+});
+
+describe("bounded snapshot fingerprinting", () => {
+	function normalizedRow(file: string, order: number): Record<string, unknown> {
+		return { file_path: file, label: "prompt", model: "m", rowid: order };
+	}
+
+	// claim: issue-185-SC-2/2/bounded-fingerprint-preserves-canonical-content
+	// claim text: the fingerprint is fixed-length, deterministic over identical ordered values, and changes when row content or ordering changes; framing covers chunk boundaries across payload sizes and multi-byte UTF-8
+	// scenario: ordered snapshot values spanning many incremental updates
+	it("keeps a fixed-length bounded fingerprint that tracks content and ordering across chunk boundaries", () => {
+		const columns = [{ name: "vector", type: "TEXT" }];
+		const rows = [
+			normalizedRow("a", 1),
+			normalizedRow("b", 2),
+			normalizedRow("\u00e9\u4e2d\u6587\ud83d\ude00", 3),
+		];
+
+		const fingerprint = snapshotFingerprint(columns, rows);
+		expect(fingerprint).toMatch(/^sha256:[0-9a-f]{64}$/);
+		expect(snapshotFingerprint(columns, [...rows])).toBe(fingerprint);
+
+		// payload sizes around the 71-byte and 128-byte hash-update chunk sizes
+		const longRow = { ...normalizedRow("b", 2), vector: "x".repeat(1000) };
+		expect(snapshotFingerprint(columns, [rows[0], longRow, rows[2]])).not.toBe(fingerprint);
+
+		const changedContent = rows.map((row) => ({ ...row, file_path: `${row.file_path}!` }));
+		expect(snapshotFingerprint(columns, changedContent)).not.toBe(fingerprint);
+
+		const reordered = [rows[0], rows[2], rows[1]];
+		expect(snapshotFingerprint(columns, reordered)).not.toBe(fingerprint);
+
+		// element indices are framed, so renumbering the same values differs
+		expect(snapshotFingerprint(columns, [])).not.toBe(fingerprint);
+	});
+
+	// claim: issue-185-SC-2/2/expansion-rehearsal-avoids-aggregate-serialization
+	// claim text: expansion succeeds when aggregate snapshot contents exceed a runtime string-length ceiling while every individual row remains below it; the old whole-snapshot serialization fails with Invalid string length
+	// scenario: an own artifact whose aggregate contents exceed runtime string capacity while each row remains below it
+	it("expands an artifact whose aggregate contents exceed a serialized string ceiling", () => {
+		const filePath = path.join(tempDir(), "aggregate-ceiling.sqlite");
+		const vector = `[${Array.from({ length: 1024 }, (_, lane) => lane % 7).join(",")}]`;
+		const rowCount = 96;
+		createArtifact(
+			filePath,
+			Array.from({ length: rowCount }, (_, index) => ({
+				filePath: `row-${String(index).padStart(4, "0")}`,
+				label: "prompt",
+				model: "m",
+				vector,
+			})),
+		);
+		const singleRowJsonLength = JSON.stringify({
+			vector,
+			model: "m",
+			label: "prompt",
+			file_path: "row-0000",
+			embedding_input_hash: null,
+		}).length;
+		const ceiling = singleRowJsonLength * 4;
+		expect(ceiling).toBeLessThan(singleRowJsonLength * rowCount);
+
+		const originalStringify = JSON.stringify;
+		const spy = vi.spyOn(JSON, "stringify").mockImplementation((...args: Parameters<typeof JSON.stringify>) => {
+			const serialized = originalStringify(...(args as Parameters<typeof JSON.stringify>));
+			if (typeof serialized === "string" && serialized.length > ceiling) {
+				throw new RangeError("Invalid string length");
+			}
+			return serialized;
+		});
+		try {
+			const result = expandIndexSqliteArtifact(filePath);
+			expect(result.expanded).toBe(true);
+			expect(result.updatedRows).toBe(rowCount);
+			expect(blobHex(filePath, "row-0000")).toBe(
+				Buffer.from(encodeVectorBlob(JSON.parse(vector) as number[])).toString("hex"),
+			);
+		} finally {
+			spy.mockRestore();
+		}
+	}, 20_000);
 });
