@@ -885,3 +885,60 @@ describe("real migration verification against mutated derivatives", () => {
 		},
 	);
 });
+
+describe("real sqlite fingerprint normalization through verifyMigration", () => {
+	// claim: issue-185-SC-2/2/real-sqlite-fingerprint-normalization
+	// claim text: the script-side fingerprint over a real SQLite artifact normalizes rows through sorted keys and read-time ordering, so an untouched derivative and a derivative with reversed physical row storage verify identically while a single changed original value fails verification
+	// scenario: script-side normalization over a real artifact pair
+	//   Given an own artifact with a committed import marker and a passing rehearsal derivative
+	//   When verifyMigration compares the source with the untouched derivative and then with a physically reordered copy
+	//   Then both verifications pass, and changing one original value in the derivative fails with rows/vectors differing
+	it("normalizes a real sqlite artifact identically regardless of physical row order", async () => {
+		const config = testConfig(tempDir());
+		createOwnArtifact(config);
+		const source = ownPath(config);
+		seedImportMarker(source);
+
+		const rehearsal = await invoke(config);
+		expect(rehearsal.code).toBe(0);
+		const derivative = rehearsal.report.derivativePath as string;
+
+		expect(verifyMigration(source, derivative).passed).toBe(true);
+
+		const reorderedCopy = path.join(tempDir(), "reordered.sqlite");
+		fs.copyFileSync(derivative, reorderedCopy);
+		const db = new DatabaseSync(reorderedCopy);
+		try {
+			// Reverse physical storage order while preserving rowid values and all
+			// column values inside SQLite itself (so zero-length blobs survive): the
+			// fingerprint covers rowids (retrieval tie-break), so only storage order
+			// must be normalized away, not rowid identity.
+			const schema = (
+				db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'index_rows'").get() as {
+					sql: string;
+				}
+			).sql;
+			const columnNames = (
+				db.prepare("PRAGMA table_info(index_rows)").all() as Array<{ name: string }>
+			).map((column) => column.name);
+			db.exec(
+				`CREATE TABLE reorder_tmp AS SELECT rowid AS rid, ${columnNames.join(", ")} FROM index_rows ORDER BY rowid DESC;
+				DROP TABLE index_rows;
+				${schema};
+				INSERT INTO index_rows (rowid, ${columnNames.join(", ")}) SELECT rid, ${columnNames.join(", ")} FROM reorder_tmp;
+				DROP TABLE reorder_tmp;`,
+			);
+		} finally {
+			db.close();
+		}
+		expect(verifyMigration(source, reorderedCopy).passed).toBe(true);
+
+		const tamperedCopy = path.join(tempDir(), "tampered.sqlite");
+		fs.copyFileSync(derivative, tamperedCopy);
+		mutateDerivative(tamperedCopy, "vector");
+		const tampered = verifyMigration(source, tamperedCopy);
+		expect(tampered.passed).toBe(false);
+		expect(tampered.retention).toBe(false);
+		expect(tampered.errors).toContain("original rows or vectors differ");
+	});
+});

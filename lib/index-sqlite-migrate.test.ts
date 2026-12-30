@@ -4,10 +4,12 @@ import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { verifyMigration } from "../scripts/migrate.ts";
+import { createHash } from "node:crypto";
 import {
 	decodeVectorBlob,
 	encodeVectorBlob,
 	expandIndexSqliteArtifact,
+	framedFingerprint,
 	snapshotFingerprint,
 } from "./index-sqlite-migrate.ts";
 
@@ -469,4 +471,156 @@ describe("bounded snapshot fingerprinting", () => {
 			spy.mockRestore();
 		}
 	}, 20_000);
+});
+
+describe("independent fingerprint reference", () => {
+	// Test-only reference: one aggregate sha256 over seed + Buffer.concat of the
+	// documented frames ([section:u32BE][index:u32BE][payload byte length:u32BE][payload utf8
+	// bytes]), re-derived from the framing contract instead of calling the
+	// production incremental hash updates.
+	const SEED = "semblr:index-sqlite-migrate:snapshot:v1";
+
+	function normalize(value: unknown): unknown {
+		if (value instanceof Uint8Array || value instanceof ArrayBuffer)
+			return { $blob: Buffer.from(value as Uint8Array).toString("hex") };
+		if (typeof value === "bigint") return { $bigint: value.toString() };
+		return value;
+	}
+
+	function canonicalPayload(element: Record<string, unknown>): Buffer {
+		const sorted = Object.fromEntries(
+			Object.keys(element)
+				.sort()
+				.map((key) => [key, normalize(element[key])]),
+		);
+		return Buffer.from(JSON.stringify(sorted), "utf8");
+	}
+
+	function referenceFingerprint(sections: ReadonlyArray<ReadonlyArray<Record<string, unknown>>>): string {
+		const parts: Buffer[] = [Buffer.from(SEED, "utf8")];
+		sections.forEach((section, sectionIndex) => {
+			section.forEach((element, elementIndex) => {
+				const payload = canonicalPayload(element);
+				const frame = Buffer.alloc(12);
+				frame.writeUInt32BE(sectionIndex, 0);
+				frame.writeUInt32BE(elementIndex, 4);
+				frame.writeUInt32BE(payload.byteLength, 8);
+				parts.push(frame, payload);
+			});
+		});
+		return `sha256:${createHash("sha256").update(Buffer.concat(parts)).digest("hex")}`;
+	}
+
+	// Build an element whose canonical payload is exactly `targetBytes` bytes long.
+	function elementWithPayloadBytes(targetBytes: number, charset: "ascii" | "utf8"): Record<string, unknown> {
+		const base: Record<string, unknown> = {
+			file_path: charset === "utf8" ? "é中文😀" : "row-ascii",
+			label: "prompt",
+			model: "m",
+		};
+		const pad = (length: number): string => "p".repeat(Math.max(0, length));
+		let element = { ...base, pad: pad(targetBytes) };
+		while (Buffer.byteLength(canonicalPayload(element), "utf8") !== targetBytes) {
+			const current = Buffer.byteLength(canonicalPayload(element), "utf8");
+			element = { ...base, pad: pad(targetBytes - (current - targetBytes)) };
+		}
+		return element;
+	}
+
+	// claim: issue-185-SC-2/2/independent-reference-matches-framed-fingerprint-at-byte-boundaries
+	// claim text: framedFingerprint and snapshotFingerprint agree with an independent aggregate Buffer.concat reference on every boundary fixture and diverge when any payload byte changes
+	// scenario: boundary fixtures at payload byte lengths 70/71/72 and 127/128/129
+	//   Given an independent aggregate sha256 reference over the documented seed and framing
+	//   When two- and three-section snapshots with ASCII or multi-byte UTF-8 payloads at each boundary length are fingerprinted
+	//   Then production fingerprints match the reference exactly, and flipping one payload byte changes the fingerprint
+	it.each`
+		length  | layout    | charset
+		${70}   | ${"two"}  | ${"ascii"}
+		${70}   | ${"two"}  | ${"utf8"}
+		${70}   | ${"three"} | ${"ascii"}
+		${70}   | ${"three"} | ${"utf8"}
+		${71}   | ${"two"}  | ${"ascii"}
+		${71}   | ${"two"}  | ${"utf8"}
+		${71}   | ${"three"} | ${"ascii"}
+		${71}   | ${"three"} | ${"utf8"}
+		${72}   | ${"two"}  | ${"ascii"}
+		${72}   | ${"two"}  | ${"utf8"}
+		${72}   | ${"three"} | ${"ascii"}
+		${72}   | ${"three"} | ${"utf8"}
+		${127}  | ${"two"}  | ${"ascii"}
+		${127}  | ${"two"}  | ${"utf8"}
+		${127}  | ${"three"} | ${"ascii"}
+		${127}  | ${"three"} | ${"utf8"}
+		${128}  | ${"two"}  | ${"ascii"}
+		${128}  | ${"two"}  | ${"utf8"}
+		${128}  | ${"three"} | ${"ascii"}
+		${128}  | ${"three"} | ${"utf8"}
+		${129}  | ${"two"}  | ${"ascii"}
+		${129}  | ${"two"}  | ${"utf8"}
+		${129}  | ${"three"} | ${"ascii"}
+		${129}  | ${"three"} | ${"utf8"}
+	`("matches the independent reference ($layout sections, $charset, payload $length bytes)", ({
+		length,
+		layout,
+		charset,
+	}) => {
+		const columns = [{ name: "file_path", type: "TEXT" }, { name: "pad", type: "TEXT" }];
+		const rows = [elementWithPayloadBytes(length, charset)];
+		const markers = [{ id: 1n, imported_at: "2026-01-01T00:00:00Z" }];
+
+		const production =
+			layout === "two" ? snapshotFingerprint(columns, rows) : framedFingerprint([columns, rows, markers]);
+		const reference = referenceFingerprint(layout === "two" ? [columns, rows] : [columns, rows, markers]);
+		expect(production).toBe(reference);
+
+		const flipped = rows.map((row) => ({ ...row, pad: `${row.pad}q` }));
+		const changed =
+			layout === "two" ? snapshotFingerprint(columns, flipped) : framedFingerprint([columns, flipped, markers]);
+		expect(changed).not.toBe(production);
+	});
+});
+
+describe("fingerprint canonicalization invariants", () => {
+	const columns = [{ name: "file_path", type: "TEXT" }];
+	const rows = [{ file_path: "a", label: "prompt", model: "m" }];
+
+	// claim: issue-185-SC-2/2/fingerprint-canonicalization-invariants
+	// claim text: fingerprinting is invariant to object key insertion order and to Uint8Array versus ArrayBuffer representation, detects a single changed blob byte, distinguishes bigint values through tagged canonicalization, and frames section and element indices so content/row/marker ordering changes always change the fingerprint
+	// scenario: canonical invariants over the framed fingerprint
+	//   Given the documented normalization (sorted keys, tagged blobs and bigints) and framing (section index, element index, payload length)
+	//   When equivalent inputs differing only in key order, buffer representation, or physical ordering are fingerprinted
+	//   Then equivalent inputs produce identical fingerprints and every content, value, or ordering change produces a different one
+	it("is invariant to key order and buffer representation, sensitive to bytes, bigints, and ordering", () => {
+		const keyOrderA = framedFingerprint([columns, [rows[0], { file_path: "b", label: "x", model: "y" }]]);
+		const keyOrderB = framedFingerprint([
+			[{ type: "TEXT", name: "file_path" }],
+			[{ model: "m", label: "prompt", file_path: "a" }, { model: "y", label: "x", file_path: "b" }],
+		]);
+		expect(keyOrderA).toBe(keyOrderB);
+
+		const asUint8 = framedFingerprint([columns, [{ file_path: "a", blob: new Uint8Array([1, 2, 3]) }]]);
+		const asArrayBuffer = framedFingerprint([columns, [{ file_path: "a", blob: new Uint8Array([1, 2, 3]).buffer }]]);
+		expect(asUint8).toBe(asArrayBuffer);
+
+		const changedByte = framedFingerprint([
+			columns,
+			[{ file_path: "a", blob: new Uint8Array([1, 2, 4]) }],
+		]);
+		expect(changedByte).not.toBe(asUint8);
+
+		const bigintA = framedFingerprint([columns, [{ id: 7n }]]);
+		expect(framedFingerprint([columns, [{ id: 7n }]])).toBe(bigintA);
+		expect(framedFingerprint([columns, [{ id: 8n }]])).not.toBe(bigintA);
+		// bigint values are tagged in canonical form, so 7n and 7 do not collide
+		expect(framedFingerprint([columns, [{ id: 7 }]])).not.toBe(bigintA);
+
+		const markers = [{ id: 1n, imported_at: "2026-01-01T00:00:00Z" }];
+		const threeSection = framedFingerprint([columns, rows, markers]);
+		expect(framedFingerprint([markers, rows, columns])).not.toBe(threeSection);
+		expect(framedFingerprint([columns, [rows[0]], [markers[0], { id: 2n, imported_at: "x" }]])).not.toBe(
+			threeSection,
+		);
+		const reorderedRows = [{ file_path: "b", label: "prompt", model: "m" }, rows[0]];
+		expect(framedFingerprint([columns, reorderedRows, markers])).not.toBe(threeSection);
+	});
 });
