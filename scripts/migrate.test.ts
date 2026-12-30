@@ -184,6 +184,38 @@ function passingVerification() {
 	};
 }
 
+function seedImportMarker(artifactPath: string): void {
+	const db = new DatabaseSync(artifactPath);
+	try {
+		db.exec(
+			`CREATE TABLE IF NOT EXISTS import_marker (
+				id INTEGER PRIMARY KEY CHECK (id = 1),
+				imported_at TEXT NOT NULL,
+				legacy_name TEXT
+			)`,
+		);
+		db.prepare("INSERT OR REPLACE INTO import_marker (id, imported_at, legacy_name) VALUES (1, ?, ?)").run(
+			"2026-01-01T00:00:00Z",
+			"index.csv.converted",
+		);
+	} finally {
+		db.close();
+	}
+}
+
+function mutateDerivative(derivativePath: string, mutation: "vector" | "marker"): void {
+	const db = new DatabaseSync(derivativePath);
+	try {
+		if (mutation === "vector") {
+			db.prepare("UPDATE index_rows SET vector = '[9,9]' WHERE file_path = ?").run("round-a.json:prompt");
+		} else {
+			db.prepare("UPDATE import_marker SET imported_at = 'tampered' WHERE id = 1").run();
+		}
+	} finally {
+		db.close();
+	}
+}
+
 function failedVerification() {
 	return {
 		passed: false,
@@ -769,4 +801,87 @@ describe("standing migration rehearsal and approval gate", () => {
 		expect(fs.readdirSync(runDir).filter((file) => file.includes(".tmp."))).toEqual([]);
 		expect(blobColumn(source)).toMatchObject({ type: "BLOB", notnull: 0 });
 	});
+});
+
+describe("real migration verification against mutated derivatives", () => {
+	// claim: issue-185-SC-3/3/real-verification-rejects-changed-content-and-markers
+	// claim text: verifyMigration run against a derivative whose expanded original vector or import marker was changed reports the corresponding failure (retention or metadata), passes: false, and a nonempty error naming what differs
+	// scenario: a derivative with one changed original vector is verified against the unchanged source
+	//   Given an own artifact with a committed import marker and a passing rehearsal derivative
+	//   When one original row's vector in the derivative is changed to different values
+	//   Then verifyMigration reports passed false with retention false and an error that original rows or vectors differ
+	// scenario: a derivative with one changed import marker is verified against the unchanged source
+	//   Given an own artifact with a committed import marker and a passing rehearsal derivative
+	//   When the derivative's import_marker row is changed
+	//   Then verifyMigration reports passed false with metadata false and an error that metadata or import markers differ
+	it("rejects a derivative with changed content and markers via real verification", async () => {
+		const config = testConfig(tempDir());
+		createOwnArtifact(config);
+		const source = ownPath(config);
+		seedImportMarker(source);
+
+		const rehearsal = await invoke(config);
+		expect(rehearsal.code).toBe(0);
+		const derivative = rehearsal.report.derivativePath as string;
+		expect(fs.existsSync(derivative)).toBe(true);
+
+		mutateDerivative(derivative, "vector");
+		const contentVerification = verifyMigration(source, derivative);
+		expect(contentVerification.passed).toBe(false);
+		expect(contentVerification.retention).toBe(false);
+		expect(contentVerification.errors).toContain("original rows or vectors differ");
+
+		mutateDerivative(derivative, "marker");
+		const markerVerification = verifyMigration(source, derivative);
+		expect(markerVerification.passed).toBe(false);
+		expect(markerVerification.metadata).toBe(false);
+		expect(markerVerification.errors).toContain("metadata or import markers differ");
+	});
+
+	// claim: issue-185-EXT-2/E2/real-mismatch-failure-closes-gates-and-preserves-source
+	// claim text: when real verifyMigration detects a changed original vector or import marker in the derivative, the run fails with exit code 1, disposes the derivative, closes the apply and format-switch gates, and leaves the source artifact byte-identical through both the rehearsal and the attempted approved apply
+	// scenario: a derivative whose vector is corrupted mid-rehearsal is verified by real verification
+	//   Given an own artifact with a committed import marker
+	//   When the derivative's original vector is changed before verification runs
+	//   Then the run exits 1, discards the derivative, blocks apply and format switch, and the source stays byte-identical through the rehearsal and the attempted approved apply
+	// scenario: a derivative whose import marker is corrupted mid-rehearsal is verified by real verification
+	//   Given an own artifact with a committed import marker
+	//   When the derivative's import_marker row is changed before verification runs
+	//   Then the run exits 1, discards the derivative, blocks apply and format switch, and the source stays byte-identical through the rehearsal and the attempted approved apply
+	it.each(["vector", "marker"] as const)(
+		"closes the gates on real verification detecting a changed %s",
+		async (mutation) => {
+			const config = testConfig(tempDir());
+			createOwnArtifact(config);
+			const source = ownPath(config);
+			seedImportMarker(source);
+			const before = fs.readFileSync(source);
+
+			const realVerificationOfMutatedDerivative = (baselinePath: string, expandedPath: string) => {
+				mutateDerivative(expandedPath, mutation);
+				return verifyMigration(baselinePath, expandedPath);
+			};
+
+			const rehearsal = await invoke(config, [], {
+				verifyExpansion: realVerificationOfMutatedDerivative,
+			});
+			expect(rehearsal.code).toBe(1);
+			expect(rehearsal.report.error).toContain("derivative verification failed");
+			expect(rehearsal.report.derivativeDiscarded).toBe(true);
+			expect(rehearsal.report.applyAllowed).toBe(false);
+			expect(rehearsal.report.formatSwitchBlocked).toBe(true);
+			expect(fs.existsSync(rehearsal.report.derivativePath as string)).toBe(false);
+			expect(fs.readFileSync(source)).toEqual(before);
+			expect(JSON.parse(fs.readFileSync(rehearsal.report.reportPath as string, "utf8")).status).toBe("failed");
+
+			const apply = await invoke(config, ["--apply", "--approve", source], {
+				verifyExpansion: realVerificationOfMutatedDerivative,
+			});
+			expect(apply.code).toBe(1);
+			expect(apply.report.error).toContain("derivative verification failed");
+			expect(apply.report.applyAllowed).toBe(false);
+			expect(apply.report.formatSwitchBlocked).toBe(true);
+			expect(fs.readFileSync(source)).toEqual(before);
+		},
+	);
 });
