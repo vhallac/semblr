@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { appendIndexRowsToSqlite, readIndexSqliteRows } from "../lib/index-sqlite-write.ts";
 import type { SemblrConfig } from "../lib/semblr-config.ts";
@@ -135,5 +136,45 @@ describe("snapshot script", () => {
 		expect(readIndexSqliteRows(path.join(snapshotDir, "rounds", "index.host-b.sqlite"))).toEqual([
 			{ filePath: "round-b.json:prompt", vector: [0, 1, 0, 0] },
 		]);
+	});
+
+	it("copies committed WAL rows into standalone SQLite derivatives", async () => {
+		const root = tmpDir();
+		const config = testConfig(root);
+		const semblrDir = path.dirname(config.roundsDir);
+		fs.mkdirSync(config.roundsDir, { recursive: true });
+		appendIndexRowsToSqlite(config.roundsDir, [{ vector: [1, 0, 0, 0], filePath: "round-a.json:prompt" }], {
+			hostname: config.hostId,
+		});
+		const artifact = path.join(config.roundsDir, `index.${config.hostId}.sqlite`);
+		const writer = new DatabaseSync(artifact);
+		writer.exec("PRAGMA journal_mode=WAL");
+		writer
+			.prepare("INSERT INTO index_rows(file_path, label, model, vector) VALUES (?, '', '', ?)")
+			.run("round-b.json:prompt", "[0,1,0,0]");
+		const sourceBefore = fs.readFileSync(artifact);
+		const walBefore = fs.readFileSync(`${artifact}-wal`);
+
+		try {
+			await expect(
+				runSnapshot({
+					config,
+					now: new Date("2026-06-12T06:24:11.000Z"),
+				}),
+			).resolves.toBe(0);
+
+			const snapshotDir = path.join(semblrDir, "snapshots", "corpus-2026-06-12T06-24-11-000Z");
+			const snapshotArtifact = path.join(snapshotDir, "rounds", `index.${config.hostId}.sqlite`);
+			const rows = readIndexSqliteRows(snapshotArtifact);
+			expect(rows).toHaveLength(2);
+			expect(rows).toContainEqual({ filePath: "round-a.json:prompt", vector: [1, 0, 0, 0] });
+			expect(rows).toContainEqual({ filePath: "round-b.json:prompt", vector: [0, 1, 0, 0] });
+			expect(fs.existsSync(`${snapshotArtifact}-wal`)).toBe(false);
+			expect(fs.existsSync(`${snapshotArtifact}-shm`)).toBe(false);
+			expect(fs.readFileSync(artifact)).toEqual(sourceBefore);
+			expect(fs.readFileSync(`${artifact}-wal`)).toEqual(walBefore);
+		} finally {
+			writer.close();
+		}
 	});
 });
