@@ -2,11 +2,18 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { readForeignBacklog, recordForeignBacklog } from "../lib/foreign-backlog.ts";
 import { appendIndexRowsToSqlite, readIndexSqliteRows } from "../lib/index-sqlite-write.ts";
 import type { SemblrConfig } from "../lib/semblr-config.ts";
-import { type MigrationReport, type RunMigrateOptions, runMigrate, verifyMigration } from "./migrate.ts";
+import {
+	type MigrationReport,
+	type RunMigrateOptions,
+	readArtifactSnapshot,
+	runMigrate,
+	scriptSnapshotFingerprint,
+	verifyMigration,
+} from "./migrate.ts";
 
 const dirs: string[] = [];
 
@@ -184,6 +191,38 @@ function passingVerification() {
 	};
 }
 
+function seedImportMarker(artifactPath: string): void {
+	const db = new DatabaseSync(artifactPath);
+	try {
+		db.exec(
+			`CREATE TABLE IF NOT EXISTS import_marker (
+				id INTEGER PRIMARY KEY CHECK (id = 1),
+				imported_at TEXT NOT NULL,
+				legacy_name TEXT
+			)`,
+		);
+		db.prepare("INSERT OR REPLACE INTO import_marker (id, imported_at, legacy_name) VALUES (1, ?, ?)").run(
+			"2026-01-01T00:00:00Z",
+			"index.csv.converted",
+		);
+	} finally {
+		db.close();
+	}
+}
+
+function mutateArtifact(artifactPath: string, mutation: "vector" | "marker"): void {
+	const db = new DatabaseSync(artifactPath);
+	try {
+		if (mutation === "vector") {
+			db.prepare("UPDATE index_rows SET vector = '[9,9]' WHERE file_path = ?").run("round-a.json:prompt");
+		} else {
+			db.prepare("UPDATE import_marker SET imported_at = 'tampered' WHERE id = 1").run();
+		}
+	} finally {
+		db.close();
+	}
+}
+
 function failedVerification() {
 	return {
 		passed: false,
@@ -251,6 +290,67 @@ describe("standing migration rehearsal and approval gate", () => {
 			writer.close();
 		}
 	});
+
+	// claim: issue-185-SC-2/2/scaled-rehearsal-avoids-aggregate-serialization
+	// claim: issue-185-SC-3/3/scaled-verification-preserves-content
+	// claim: issue-185-SC-4/4/scaled-rehearsal-leaves-source-unchanged
+	// claim: issue-185-GUAR/GUAR/scaled-rehearsal-avoids-aggregate-serialization
+	// claim text: a full runMigrate rehearsal succeeds when the aggregate artifact contents exceed a runtime string-length ceiling while every row stays below it; verification proves retention, metadata, dimensions, and retrieval pairwise; the source artifact remains unchanged; the old aggregate serializations fail with Invalid string length
+	// scenario: an own artifact whose aggregate contents exceed a serialized string ceiling is rehearsed through just migrate
+	it("rehearses an artifact whose aggregate contents exceed a serialized string ceiling", async () => {
+		const config = testConfig(tempDir());
+		const vector = `[${Array.from({ length: 1024 }, (_, lane) => lane % 7).join(",")}]`;
+		const vectorValues = JSON.parse(vector) as number[];
+		const rowCount = 96;
+		appendIndexRowsToSqlite(
+			config.roundsDir,
+			Array.from({ length: rowCount }, (_, index) => ({
+				filePath: `round-${String(index).padStart(4, "0")}.json:prompt`,
+				vector: vectorValues,
+				model: "m",
+			})),
+			{ hostname: config.hostId },
+		);
+		const source = ownPath(config);
+		const sourceBefore = fs.readFileSync(source);
+
+		// Every individual row stays far below the ceiling; every aggregate
+		// snapshot/verification serialization exceeds it and must fail.
+		const ceiling = 8 * (vector.length + 512);
+		expect(ceiling).toBeGreaterThan(vector.length + 512);
+		const originalStringify = JSON.stringify;
+		const spy = vi.spyOn(JSON, "stringify").mockImplementation((...args: Parameters<typeof JSON.stringify>) => {
+			const serialized = originalStringify(...(args as Parameters<typeof JSON.stringify>));
+			if (typeof serialized === "string" && serialized.length > ceiling) {
+				throw new RangeError("Invalid string length");
+			}
+			return serialized;
+		});
+		try {
+			const { code, report } = await invoke(config);
+			expect(code).toBe(0);
+			expect(report.status).toBe("passed");
+			expect(report.verification).toMatchObject({
+				passed: true,
+				retention: true,
+				dimensions: true,
+				metadata: true,
+				emptyAndMalformed: true,
+				retrieval: { checked: true, orderedIdsEqual: true },
+			});
+			const derivative = report.derivativePath as string;
+			expect(derivative).toBeTruthy();
+			const entries = readIndexSqliteRows(derivative);
+			expect(entries.length).toBe(rowCount);
+			expect(entries.every((entry) => entry.vector.length === 1024)).toBe(true);
+			expect(blobColumn(derivative)).toMatchObject({ type: "BLOB", notnull: 0 });
+			expect(blobColumn(source)).toBeUndefined();
+			// the source artifact is byte-for-byte unchanged by the rehearsal
+			expect(fs.readFileSync(source)).toEqual(sourceBefore);
+		} finally {
+			spy.mockRestore();
+		}
+	}, 30_000);
 
 	// claim: issue-181-SC-7/5/refuses-live-apply-without-separate-explicit-approval
 	// claim text: live expansion requires separate explicit approval and leaves the source unchanged when approval is missing
@@ -707,5 +807,248 @@ describe("standing migration rehearsal and approval gate", () => {
 		expect(fs.readFileSync(priorReportPath, "utf8")).toBe(priorBytes);
 		expect(fs.readdirSync(runDir).filter((file) => file.includes(".tmp."))).toEqual([]);
 		expect(blobColumn(source)).toMatchObject({ type: "BLOB", notnull: 0 });
+	});
+});
+
+describe("real migration verification against mutated derivatives", () => {
+	// claim: issue-185-SC-3/3/real-verification-rejects-changed-content-and-markers
+	// claim text: verifyMigration run against a derivative whose expanded original vector or import marker was changed reports the corresponding failure (retention or metadata), passes: false, and a nonempty error naming what differs
+	// scenario: a derivative with one changed original vector is verified against the unchanged source
+	//   Given an own artifact with a committed import marker and a passing rehearsal derivative
+	//   When one original row's vector in the derivative is changed to different values
+	//   Then verifyMigration reports passed false with retention false and an error that original rows or vectors differ
+	// scenario: a derivative with one changed import marker is verified against the unchanged source
+	//   Given an own artifact with a committed import marker and a passing rehearsal derivative
+	//   When the derivative's import_marker row is changed
+	//   Then verifyMigration reports passed false with metadata false and an error that metadata or import markers differ
+	it("rejects a derivative with changed content and markers via real verification", async () => {
+		const config = testConfig(tempDir());
+		createOwnArtifact(config);
+		const source = ownPath(config);
+		seedImportMarker(source);
+
+		const rehearsal = await invoke(config);
+		expect(rehearsal.code).toBe(0);
+		const derivative = rehearsal.report.derivativePath as string;
+		expect(fs.existsSync(derivative)).toBe(true);
+
+		mutateArtifact(derivative, "vector");
+		const contentVerification = verifyMigration(source, derivative);
+		expect(contentVerification.passed).toBe(false);
+		expect(contentVerification.retention).toBe(false);
+		expect(contentVerification.errors).toContain("original rows or vectors differ");
+
+		mutateArtifact(derivative, "marker");
+		const markerVerification = verifyMigration(source, derivative);
+		expect(markerVerification.passed).toBe(false);
+		expect(markerVerification.metadata).toBe(false);
+		expect(markerVerification.errors).toContain("metadata or import markers differ");
+	});
+
+	// claim: issue-185-EXT-2/E2/real-mismatch-failure-closes-gates-and-preserves-source
+	// claim text: when real verifyMigration detects a changed original vector or import marker in the derivative, the run fails with exit code 1, disposes the derivative, closes the apply and format-switch gates, and leaves the source artifact byte-identical through both the rehearsal and the attempted approved apply
+	// scenario: a derivative whose vector is corrupted mid-rehearsal is verified by real verification
+	//   Given an own artifact with a committed import marker
+	//   When the derivative's original vector is changed before verification runs
+	//   Then the run exits 1, discards the derivative, blocks apply and format switch, and the source stays byte-identical through the rehearsal and the attempted approved apply
+	// scenario: a derivative whose import marker is corrupted mid-rehearsal is verified by real verification
+	//   Given an own artifact with a committed import marker
+	//   When the derivative's import_marker row is changed before verification runs
+	//   Then the run exits 1, discards the derivative, blocks apply and format switch, and the source stays byte-identical through the rehearsal and the attempted approved apply
+	it.each(["vector", "marker"] as const)(
+		"closes the gates on real verification detecting a changed %s",
+		async (mutation) => {
+			const config = testConfig(tempDir());
+			createOwnArtifact(config);
+			const source = ownPath(config);
+			seedImportMarker(source);
+			const before = fs.readFileSync(source);
+
+			const realVerificationOfMutatedDerivative = (baselinePath: string, expandedPath: string) => {
+				mutateArtifact(expandedPath, mutation);
+				return verifyMigration(baselinePath, expandedPath);
+			};
+
+			const rehearsal = await invoke(config, [], {
+				verifyExpansion: realVerificationOfMutatedDerivative,
+			});
+			expect(rehearsal.code).toBe(1);
+			expect(rehearsal.report.error).toContain("derivative verification failed");
+			expect(rehearsal.report.derivativeDiscarded).toBe(true);
+			expect(rehearsal.report.applyAllowed).toBe(false);
+			expect(rehearsal.report.formatSwitchBlocked).toBe(true);
+			expect(fs.existsSync(rehearsal.report.derivativePath as string)).toBe(false);
+			expect(fs.readFileSync(source)).toEqual(before);
+			expect(JSON.parse(fs.readFileSync(rehearsal.report.reportPath as string, "utf8")).status).toBe("failed");
+
+			const apply = await invoke(config, ["--apply", "--approve", source], {
+				verifyExpansion: realVerificationOfMutatedDerivative,
+			});
+			expect(apply.code).toBe(1);
+			expect(apply.report.error).toContain("derivative verification failed");
+			expect(apply.report.applyAllowed).toBe(false);
+			expect(apply.report.formatSwitchBlocked).toBe(true);
+			expect(fs.readFileSync(source)).toEqual(before);
+		},
+	);
+});
+
+describe("script source revalidation", () => {
+	// claim: issue-185-EXT-3/PR186:R2.F1/rejects-a-source-change-during-rehearsal
+	// claim text: an original-vector or import-marker change to the source during rehearsal exits 1, discards the derivative, closes both gates, performs no live expansion, and preserves the post-injection source bytes
+	// scenario: Scenario: Source changes during rehearsal
+	//   Given an own artifact with original rows and a committed import marker
+	//   When an original vector or import marker is independently changed before derivative verification returns
+	//   Then the run reports a rehearsal source change and blocks stale derivative use without further source writes
+	it.each(["vector", "marker"] as const)("rejects a source %s change during rehearsal", async (mutation) => {
+		const config = testConfig(tempDir());
+		createOwnArtifact(config);
+		const source = ownPath(config);
+		seedImportMarker(source);
+		let injectedBytes: Buffer | undefined;
+
+		const { code, report } = await invoke(config, [], {
+			verifyExpansion: (baselinePath, expandedPath) => {
+				mutateArtifact(source, mutation);
+				injectedBytes = fs.readFileSync(source);
+				return verifyMigration(baselinePath, expandedPath);
+			},
+		});
+
+		expect(injectedBytes).toBeDefined();
+		expect(code).toBe(1);
+		expect(report.status).toBe("failed");
+		expect(report.error).toContain("source changed during rehearsal");
+		expect(report.derivativeDiscarded).toBe(true);
+		expect(fs.existsSync(report.derivativePath as string)).toBe(false);
+		expect(report.applyAllowed).toBe(false);
+		expect(report.formatSwitchBlocked).toBe(true);
+		expect(report.liveExpansion).toBeUndefined();
+		expect(fs.readFileSync(source)).toEqual(injectedBytes);
+	});
+
+	// claim: issue-185-EXT-5/PR186:R2.F1/rejects-a-source-change-before-live-apply
+	// claim text: an original-vector or import-marker change after rehearsal but before live apply exits 1, discards the derivative, closes both gates, performs no live expansion, and preserves the post-injection source bytes
+	// scenario: Scenario: Source changes before live apply
+	//   Given an own artifact with original rows and a committed import marker
+	//   When an original vector or import marker is independently changed after derivative verification and before pre-apply revalidation
+	//   Then the run reports a pre-apply source change and aborts before any live write
+	it.each(["vector", "marker"] as const)("rejects a source %s change before live apply", async (mutation) => {
+		const config = testConfig(tempDir());
+		createOwnArtifact(config);
+		const source = ownPath(config);
+		seedImportMarker(source);
+		let injectedBytes: Buffer | undefined;
+
+		const { code, report } = await invoke(config, ["--apply", "--approve", source], {
+			beforeApply: () => {
+				mutateArtifact(source, mutation);
+				injectedBytes = fs.readFileSync(source);
+			},
+		});
+
+		expect(injectedBytes).toBeDefined();
+		expect(code).toBe(1);
+		expect(report.status).toBe("failed");
+		expect(report.error).toContain("source changed before live apply");
+		expect(report.derivativeDiscarded).toBe(true);
+		expect(fs.existsSync(report.derivativePath as string)).toBe(false);
+		expect(report.applyAllowed).toBe(false);
+		expect(report.formatSwitchBlocked).toBe(true);
+		expect(report.liveExpansion).toBeUndefined();
+		expect(fs.readFileSync(source)).toEqual(injectedBytes);
+	});
+});
+
+describe("script snapshot fingerprint normalization", () => {
+	const columns = [{ name: "file_path", type: "TEXT" }];
+	const rows = [{ rowid: 1, file_path: "a", label: "prompt", model: "m", vector: "[1,0]" }];
+	const markers = [{ id: 1n, imported_at: "2026-01-01T00:00:00Z" }];
+
+	// claim: issue-185-SC-2/PR186:R2.F1/normalizes-keys-blobs-bigints-and-detects-content-ordering-changes
+	// claim text: the script snapshot fingerprint normalizes object key order, Uint8Array/ArrayBuffer blobs, and bigint values, while detecting original content, rowid, row-order, and import-marker changes
+	// scenario: Scenario: Canonicalize and compare script snapshot sections
+	//   Given equivalent script snapshot sections with different key insertion orders and buffer representations
+	//   When their fingerprints are compared with independently changed content and ordering
+	//   Then equivalent normal forms match and every logical change produces a different fingerprint
+	it("normalizes keys, blobs, and bigints and detects content and ordering changes", () => {
+		const baseline = scriptSnapshotFingerprint(columns, rows, markers);
+		expect(
+			scriptSnapshotFingerprint(
+				[{ type: "TEXT", name: "file_path" }],
+				[{ vector: "[1,0]", model: "m", label: "prompt", file_path: "a", rowid: 1 }],
+				[{ imported_at: "2026-01-01T00:00:00Z", id: 1n }],
+			),
+		).toBe(baseline);
+
+		const blobRow = { ...rows[0], vector_blob: new Uint8Array([1, 2, 3]) };
+		const blob = scriptSnapshotFingerprint(columns, [blobRow], markers);
+		expect(
+			scriptSnapshotFingerprint(columns, [{ ...blobRow, vector_blob: new Uint8Array([1, 2, 3]).buffer }], markers),
+		).toBe(blob);
+		expect(
+			scriptSnapshotFingerprint(columns, [{ ...blobRow, vector_blob: new Uint8Array([1, 2, 4]) }], markers),
+		).not.toBe(blob);
+
+		expect(scriptSnapshotFingerprint(columns, rows, [{ ...markers[0], id: 2n }])).not.toBe(baseline);
+		expect(scriptSnapshotFingerprint(columns, rows, [{ ...markers[0], id: 1 }])).not.toBe(baseline);
+		expect(scriptSnapshotFingerprint(columns, [{ ...rows[0], vector: "[9,9]" }], markers)).not.toBe(baseline);
+		expect(scriptSnapshotFingerprint(columns, [{ ...rows[0], file_path: "b" }], markers)).not.toBe(baseline);
+		expect(scriptSnapshotFingerprint(columns, [{ ...rows[0], rowid: 2 }], markers)).not.toBe(baseline);
+		expect(scriptSnapshotFingerprint(columns, rows, [{ ...markers[0], imported_at: "tampered" }])).not.toBe(baseline);
+
+		const secondRow = { ...rows[0], rowid: 2, file_path: "b" };
+		const ordered = scriptSnapshotFingerprint(columns, [rows[0], secondRow], markers);
+		expect(scriptSnapshotFingerprint(columns, [secondRow, rows[0]], markers)).not.toBe(ordered);
+	});
+
+	// claim: issue-185-SC-4/PR186:R2.F1/compares-real-sqlite-fingerprints-across-physical-reorder-and-logical-mutations
+	// claim text: the script snapshot reader preserves fingerprint equality across physical storage reordering when rowids and values are unchanged, and detects original-vector, rowid, and import-marker changes in real SQLite copies
+	// scenario: Scenario: Compare real SQLite source fingerprints
+	//   Given an own artifact with original rows and a committed import marker
+	//   When the reader fingerprints a physically reordered copy and independent vector, rowid, and marker mutations
+	//   Then physical reordering preserves equality and every logical mutation produces inequality
+	it("compares real sqlite fingerprints across physical reorder and logical mutations", () => {
+		const config = testConfig(tempDir());
+		createOwnArtifact(config);
+		const source = ownPath(config);
+		seedImportMarker(source);
+		const baseline = readArtifactSnapshot(source).fingerprint;
+
+		const reorderedCopy = path.join(tempDir(), "reordered.sqlite");
+		fs.copyFileSync(source, reorderedCopy);
+		const db = new DatabaseSync(reorderedCopy);
+		try {
+			const schema = (
+				db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'index_rows'").get() as {
+					sql: string;
+				}
+			).sql;
+			const columnNames = (db.prepare("PRAGMA table_info(index_rows)").all() as Array<{ name: string }>).map(
+				(column) => column.name,
+			);
+			db.exec(
+				`CREATE TABLE reorder_tmp AS SELECT rowid AS rid, ${columnNames.join(", ")} FROM index_rows ORDER BY rowid DESC;
+				DROP TABLE index_rows;
+				${schema};
+				INSERT INTO index_rows (rowid, ${columnNames.join(", ")}) SELECT rid, ${columnNames.join(", ")} FROM reorder_tmp;
+				DROP TABLE reorder_tmp;`,
+			);
+		} finally {
+			db.close();
+		}
+		expect(readArtifactSnapshot(reorderedCopy).fingerprint).toBe(baseline);
+
+		for (const mutation of ["vector", "marker"] as const) {
+			const mutatedCopy = path.join(tempDir(), `${mutation}.sqlite`);
+			fs.copyFileSync(source, mutatedCopy);
+			mutateArtifact(mutatedCopy, mutation);
+			expect(readArtifactSnapshot(mutatedCopy).fingerprint).not.toBe(baseline);
+		}
+
+		const rowidCopy = path.join(tempDir(), "rowid.sqlite");
+		fs.copyFileSync(source, rowidCopy);
+		reverseRowidOrder(rowidCopy);
+		expect(readArtifactSnapshot(rowidCopy).fingerprint).not.toBe(baseline);
 	});
 });

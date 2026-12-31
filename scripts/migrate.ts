@@ -12,6 +12,7 @@ import {
 	type ExpandIndexSqliteResult,
 	encodeVectorBlob,
 	expandIndexSqliteArtifact,
+	framedFingerprint,
 } from "../lib/index-sqlite-migrate.ts";
 import { queryIndexSqlite } from "../lib/index-sqlite-query.ts";
 import { readIndexSqliteRows } from "../lib/index-sqlite-write.ts";
@@ -75,6 +76,8 @@ export interface RunMigrateOptions extends ScriptConfigOptions {
 	fsImpl?: typeof fs;
 	/** Test seam for forcing a verification failure without touching a live artifact. */
 	verifyExpansion?: (sourcePath: string, expandedPath: string) => MigrationVerification;
+	/** Test seam for changing the source immediately before pre-apply revalidation. */
+	beforeApply?: () => void;
 }
 
 function errorMessage(error: unknown): string {
@@ -133,8 +136,16 @@ function readTable(
 	return db.prepare(`SELECT ${rowId}* FROM ${table} ORDER BY ${orderBy}`).all() as ArtifactRow[];
 }
 
+export function scriptSnapshotFingerprint(
+	columns: ReadonlyArray<ArtifactRow>,
+	rows: ReadonlyArray<ArtifactRow>,
+	markers: ReadonlyArray<ArtifactRow>,
+): string {
+	return framedFingerprint([columns, rows, markers].map((section) => section.map(normalizedRow)));
+}
+
 /** Read the complete original/schema state used for source revalidation. */
-function readArtifactSnapshot(artifactPath: string): ArtifactSnapshot {
+export function readArtifactSnapshot(artifactPath: string): ArtifactSnapshot {
 	const db = new DatabaseSync(artifactPath, { readOnly: true });
 	try {
 		const columns = db.prepare("PRAGMA table_info(index_rows)").all() as ArtifactRow[];
@@ -143,11 +154,7 @@ function readArtifactSnapshot(artifactPath: string): ArtifactSnapshot {
 		const rows = readTable(db, "index_rows", "file_path, label, model, rowid", true);
 		const markers = readTable(db, "import_marker", "id");
 		return {
-			fingerprint: JSON.stringify({
-				columns: columns.map(normalizedRow),
-				rows: rows.map(normalizedRow),
-				markers: markers.map(normalizedRow),
-			}),
+			fingerprint: scriptSnapshotFingerprint(columns, rows, markers),
 			columns,
 			rows,
 			markers,
@@ -159,6 +166,13 @@ function readArtifactSnapshot(artifactPath: string): ArtifactSnapshot {
 
 function originalRow(row: ArtifactRow): ArtifactRow {
 	return Object.fromEntries(Object.entries(row).filter(([key]) => key !== "vector_blob"));
+}
+
+/** Pairwise equality over normalized rows: each comparison serializes one row, never an aggregate artifact string. */
+function rowsEqual(left: ArtifactRow[], right: ArtifactRow[]): boolean {
+	return (
+		left.length === right.length && left.every((row, index) => JSON.stringify(row) === JSON.stringify(right[index]))
+	);
 }
 
 function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
@@ -244,11 +258,13 @@ export function verifyMigration(sourcePath: string, expandedPath: string): Migra
 
 	const sourceRows = source.rows.map(originalRow).map(normalizedRow);
 	const expandedRows = expanded.rows.map(originalRow).map(normalizedRow);
-	let retention = JSON.stringify(sourceRows) === JSON.stringify(expandedRows);
+	let retention = rowsEqual(sourceRows, expandedRows);
 	const metadata =
-		JSON.stringify(source.markers.map(normalizedRow)) === JSON.stringify(expanded.markers.map(normalizedRow)) &&
-		JSON.stringify(source.rows.map((row) => normalizedRow(originalRow(row)))) ===
-			JSON.stringify(expanded.rows.map((row) => normalizedRow(originalRow(row))));
+		rowsEqual(source.markers.map(normalizedRow), expanded.markers.map(normalizedRow)) &&
+		rowsEqual(
+			source.rows.map((row) => normalizedRow(originalRow(row))),
+			expanded.rows.map((row) => normalizedRow(originalRow(row))),
+		);
 	if (!retention) errors.push("original rows or vectors differ");
 	if (!metadata) errors.push("metadata or import markers differ");
 
@@ -458,6 +474,7 @@ export async function runMigrate(options: RunMigrateOptions = {}): Promise<numbe
 		if (!verification.passed) throw new Error(`derivative verification failed: ${verification.errors.join("; ")}`);
 
 		if (apply) {
+			options.beforeApply?.();
 			const beforeApply = readArtifactSnapshot(ownArtifact);
 			if (beforeApply.fingerprint !== sourceBefore.fingerprint) {
 				throw new Error("source changed before live apply; request a fresh derivative");

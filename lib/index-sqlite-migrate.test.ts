@@ -1,10 +1,17 @@
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { verifyMigration } from "../scripts/migrate.ts";
-import { decodeVectorBlob, encodeVectorBlob, expandIndexSqliteArtifact } from "./index-sqlite-migrate.ts";
+import {
+	decodeVectorBlob,
+	encodeVectorBlob,
+	expandIndexSqliteArtifact,
+	framedFingerprint,
+	snapshotFingerprint,
+} from "./index-sqlite-migrate.ts";
 
 const dirs: string[] = [];
 
@@ -386,5 +393,236 @@ describe("compatible SQLite BLOB expansion", () => {
 		} finally {
 			writer.close();
 		}
+	});
+});
+
+describe("bounded snapshot fingerprinting", () => {
+	function normalizedRow(file: string, order: number): Record<string, unknown> {
+		return { file_path: file, label: "prompt", model: "m", rowid: order };
+	}
+
+	// claim: issue-185-SC-2/2/bounded-fingerprint-preserves-canonical-content
+	// claim text: the fingerprint is fixed-length, deterministic over identical ordered values, and changes when row content or ordering changes; framing covers chunk boundaries across payload sizes and multi-byte UTF-8
+	// scenario: ordered snapshot values spanning many incremental updates
+	it("keeps a fixed-length bounded fingerprint that tracks content and ordering across chunk boundaries", () => {
+		const columns = [{ name: "vector", type: "TEXT" }];
+		const rows = [normalizedRow("a", 1), normalizedRow("b", 2), normalizedRow("\u00e9\u4e2d\u6587\ud83d\ude00", 3)];
+
+		const fingerprint = snapshotFingerprint(columns, rows);
+		expect(fingerprint).toMatch(/^sha256:[0-9a-f]{64}$/);
+		expect(snapshotFingerprint(columns, [...rows])).toBe(fingerprint);
+
+		// payload sizes around the 71-byte and 128-byte hash-update chunk sizes
+		const longRow = { ...normalizedRow("b", 2), vector: "x".repeat(1000) };
+		expect(snapshotFingerprint(columns, [rows[0], longRow, rows[2]])).not.toBe(fingerprint);
+
+		const changedContent = rows.map((row) => ({ ...row, file_path: `${row.file_path}!` }));
+		expect(snapshotFingerprint(columns, changedContent)).not.toBe(fingerprint);
+
+		const reordered = [rows[0], rows[2], rows[1]];
+		expect(snapshotFingerprint(columns, reordered)).not.toBe(fingerprint);
+
+		// element indices are framed, so renumbering the same values differs
+		expect(snapshotFingerprint(columns, [])).not.toBe(fingerprint);
+	});
+
+	// claim: issue-185-SC-2/2/expansion-rehearsal-avoids-aggregate-serialization
+	// claim text: expansion succeeds when aggregate snapshot contents exceed a runtime string-length ceiling while every individual row remains below it; the old whole-snapshot serialization fails with Invalid string length
+	// scenario: an own artifact whose aggregate contents exceed runtime string capacity while each row remains below it
+	it("expands an artifact whose aggregate contents exceed a serialized string ceiling", () => {
+		const filePath = path.join(tempDir(), "aggregate-ceiling.sqlite");
+		const vector = `[${Array.from({ length: 1024 }, (_, lane) => lane % 7).join(",")}]`;
+		const rowCount = 96;
+		createArtifact(
+			filePath,
+			Array.from({ length: rowCount }, (_, index) => ({
+				filePath: `row-${String(index).padStart(4, "0")}`,
+				label: "prompt",
+				model: "m",
+				vector,
+			})),
+		);
+		const singleRowJsonLength = JSON.stringify({
+			vector,
+			model: "m",
+			label: "prompt",
+			file_path: "row-0000",
+			embedding_input_hash: null,
+		}).length;
+		const ceiling = singleRowJsonLength * 4;
+		expect(ceiling).toBeLessThan(singleRowJsonLength * rowCount);
+
+		const originalStringify = JSON.stringify;
+		const spy = vi.spyOn(JSON, "stringify").mockImplementation((...args: Parameters<typeof JSON.stringify>) => {
+			const serialized = originalStringify(...(args as Parameters<typeof JSON.stringify>));
+			if (typeof serialized === "string" && serialized.length > ceiling) {
+				throw new RangeError("Invalid string length");
+			}
+			return serialized;
+		});
+		try {
+			const result = expandIndexSqliteArtifact(filePath);
+			expect(result.expanded).toBe(true);
+			expect(result.updatedRows).toBe(rowCount);
+			expect(blobHex(filePath, "row-0000")).toBe(
+				Buffer.from(encodeVectorBlob(JSON.parse(vector) as number[])).toString("hex"),
+			);
+		} finally {
+			spy.mockRestore();
+		}
+	}, 20_000);
+});
+
+describe("independent fingerprint reference", () => {
+	// Test-only reference: one aggregate sha256 over seed + Buffer.concat of the
+	// documented frames ([section:u32BE][index:u32BE][payload byte length:u32BE][payload utf8
+	// bytes]), re-derived from the framing contract instead of calling the
+	// production incremental hash updates.
+	const SEED = "semblr:index-sqlite-migrate:snapshot:v1";
+
+	function normalize(value: unknown): unknown {
+		if (value instanceof Uint8Array || value instanceof ArrayBuffer)
+			return { $blob: Buffer.from(value as Uint8Array).toString("hex") };
+		if (typeof value === "bigint") return { $bigint: value.toString() };
+		return value;
+	}
+
+	function canonicalPayload(element: Record<string, unknown>): Buffer {
+		const sorted = Object.fromEntries(
+			Object.keys(element)
+				.sort()
+				.map((key) => [key, normalize(element[key])]),
+		);
+		return Buffer.from(JSON.stringify(sorted), "utf8");
+	}
+
+	function referenceFingerprint(sections: ReadonlyArray<ReadonlyArray<Record<string, unknown>>>): string {
+		const parts: Buffer[] = [Buffer.from(SEED, "utf8")];
+		sections.forEach((section, sectionIndex) => {
+			section.forEach((element, elementIndex) => {
+				const payload = canonicalPayload(element);
+				const frame = Buffer.alloc(12);
+				frame.writeUInt32BE(sectionIndex, 0);
+				frame.writeUInt32BE(elementIndex, 4);
+				frame.writeUInt32BE(payload.byteLength, 8);
+				parts.push(frame, payload);
+			});
+		});
+		return `sha256:${createHash("sha256").update(Buffer.concat(parts)).digest("hex")}`;
+	}
+
+	// Build an element whose canonical payload is exactly `targetBytes` bytes long.
+	function elementWithPayloadBytes(targetBytes: number, charset: "ascii" | "utf8"): Record<string, unknown> {
+		const base: Record<string, unknown> = {
+			file_path: charset === "utf8" ? "é中文😀" : "row-ascii",
+			label: "prompt",
+			model: "m",
+		};
+		const pad = (length: number): string => "p".repeat(Math.max(0, length));
+		let element = { ...base, pad: pad(targetBytes) };
+		while (Buffer.byteLength(canonicalPayload(element), "utf8") !== targetBytes) {
+			const current = Buffer.byteLength(canonicalPayload(element), "utf8");
+			element = { ...base, pad: pad(targetBytes - (current - targetBytes)) };
+		}
+		return element;
+	}
+
+	// claim: issue-185-SC-2/2/independent-reference-matches-framed-fingerprint-at-byte-boundaries
+	// claim text: framedFingerprint and snapshotFingerprint agree with an independent aggregate Buffer.concat reference on every boundary fixture and diverge when any payload byte changes
+	// scenario: boundary fixtures at payload byte lengths 70/71/72 and 127/128/129
+	//   Given an independent aggregate sha256 reference over the documented seed and framing
+	//   When two- and three-section snapshots with ASCII or multi-byte UTF-8 payloads at each boundary length are fingerprinted
+	//   Then production fingerprints match the reference exactly, and flipping one payload byte changes the fingerprint
+	it.each`
+		length | layout     | charset
+		${70}  | ${"two"}   | ${"ascii"}
+		${70}  | ${"two"}   | ${"utf8"}
+		${70}  | ${"three"} | ${"ascii"}
+		${70}  | ${"three"} | ${"utf8"}
+		${71}  | ${"two"}   | ${"ascii"}
+		${71}  | ${"two"}   | ${"utf8"}
+		${71}  | ${"three"} | ${"ascii"}
+		${71}  | ${"three"} | ${"utf8"}
+		${72}  | ${"two"}   | ${"ascii"}
+		${72}  | ${"two"}   | ${"utf8"}
+		${72}  | ${"three"} | ${"ascii"}
+		${72}  | ${"three"} | ${"utf8"}
+		${127} | ${"two"}   | ${"ascii"}
+		${127} | ${"two"}   | ${"utf8"}
+		${127} | ${"three"} | ${"ascii"}
+		${127} | ${"three"} | ${"utf8"}
+		${128} | ${"two"}   | ${"ascii"}
+		${128} | ${"two"}   | ${"utf8"}
+		${128} | ${"three"} | ${"ascii"}
+		${128} | ${"three"} | ${"utf8"}
+		${129} | ${"two"}   | ${"ascii"}
+		${129} | ${"two"}   | ${"utf8"}
+		${129} | ${"three"} | ${"ascii"}
+		${129} | ${"three"} | ${"utf8"}
+	`(
+		"matches the independent reference ($layout sections, $charset, payload $length bytes)",
+		({ length, layout, charset }) => {
+			const columns = [
+				{ name: "file_path", type: "TEXT" },
+				{ name: "pad", type: "TEXT" },
+			];
+			const rows = [elementWithPayloadBytes(length, charset)];
+			const markers = [{ id: 1n, imported_at: "2026-01-01T00:00:00Z" }];
+
+			const production =
+				layout === "two" ? snapshotFingerprint(columns, rows) : framedFingerprint([columns, rows, markers]);
+			const reference = referenceFingerprint(layout === "two" ? [columns, rows] : [columns, rows, markers]);
+			expect(production).toBe(reference);
+
+			const flipped = rows.map((row) => ({ ...row, pad: `${row.pad}q` }));
+			const changed =
+				layout === "two" ? snapshotFingerprint(columns, flipped) : framedFingerprint([columns, flipped, markers]);
+			expect(changed).not.toBe(production);
+		},
+	);
+});
+
+describe("fingerprint canonicalization invariants", () => {
+	const columns = [{ name: "file_path", type: "TEXT" }];
+	const rows = [{ file_path: "a", label: "prompt", model: "m" }];
+
+	// claim: issue-185-SC-2/2/fingerprint-canonicalization-invariants
+	// claim text: fingerprinting is invariant to object key insertion order and to Uint8Array versus ArrayBuffer representation, detects a single changed blob byte, distinguishes bigint values through tagged canonicalization, and frames section and element indices so content/row/marker ordering changes always change the fingerprint
+	// scenario: canonical invariants over the framed fingerprint
+	//   Given the documented normalization (sorted keys, tagged blobs and bigints) and framing (section index, element index, payload length)
+	//   When equivalent inputs differing only in key order, buffer representation, or physical ordering are fingerprinted
+	//   Then equivalent inputs produce identical fingerprints and every content, value, or ordering change produces a different one
+	it("is invariant to key order and buffer representation, sensitive to bytes, bigints, and ordering", () => {
+		const keyOrderA = framedFingerprint([columns, [rows[0], { file_path: "b", label: "x", model: "y" }]]);
+		const keyOrderB = framedFingerprint([
+			[{ type: "TEXT", name: "file_path" }],
+			[
+				{ model: "m", label: "prompt", file_path: "a" },
+				{ model: "y", label: "x", file_path: "b" },
+			],
+		]);
+		expect(keyOrderA).toBe(keyOrderB);
+
+		const asUint8 = framedFingerprint([columns, [{ file_path: "a", blob: new Uint8Array([1, 2, 3]) }]]);
+		const asArrayBuffer = framedFingerprint([columns, [{ file_path: "a", blob: new Uint8Array([1, 2, 3]).buffer }]]);
+		expect(asUint8).toBe(asArrayBuffer);
+
+		const changedByte = framedFingerprint([columns, [{ file_path: "a", blob: new Uint8Array([1, 2, 4]) }]]);
+		expect(changedByte).not.toBe(asUint8);
+
+		const bigintA = framedFingerprint([columns, [{ id: 7n }]]);
+		expect(framedFingerprint([columns, [{ id: 7n }]])).toBe(bigintA);
+		expect(framedFingerprint([columns, [{ id: 8n }]])).not.toBe(bigintA);
+		// bigint values are tagged in canonical form, so 7n and 7 do not collide
+		expect(framedFingerprint([columns, [{ id: 7 }]])).not.toBe(bigintA);
+
+		const markers = [{ id: 1n, imported_at: "2026-01-01T00:00:00Z" }];
+		const threeSection = framedFingerprint([columns, rows, markers]);
+		expect(framedFingerprint([markers, rows, columns])).not.toBe(threeSection);
+		expect(framedFingerprint([columns, [rows[0]], [markers[0], { id: 2n, imported_at: "x" }]])).not.toBe(
+			threeSection,
+		);
+		const reorderedRows = [{ file_path: "b", label: "prompt", model: "m" }, rows[0]];
+		expect(framedFingerprint([columns, reorderedRows, markers])).not.toBe(threeSection);
 	});
 });
