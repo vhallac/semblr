@@ -3,7 +3,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { decodeVectorBlob, encodeVectorBlob, expandIndexSqliteArtifact } from "./index-sqlite-migrate.ts";
+import { expandIndexSqliteArtifact } from "./index-sqlite-migrate.ts";
+import { decodeVectorBlob, encodeVectorBlob } from "./index-sqlite-vector.ts";
 import {
 	loadForeignIndexSqlite,
 	loadIndexSqliteMerged,

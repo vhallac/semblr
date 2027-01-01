@@ -5,7 +5,7 @@ import { load } from "sqlite-vec";
 import { splitVectorIndexMetadata } from "./index-io.ts";
 import { LEGACY_INDEX_FILENAME } from "./index-shards.ts";
 import { metadataFromRow, ownSqliteArtifactPath } from "./index-sqlite.ts";
-import { encodeVectorBlob } from "./index-sqlite-migrate.ts";
+import { encodeVectorBlob, hasVectorBlobColumn } from "./index-sqlite-vector.ts";
 import type { RecoveryLockAcquire } from "./index-sqlite-recovery.ts";
 import { discardCorruptArtifactGuarded, isOwnArtifactHealthy } from "./index-sqlite-recovery.ts";
 import type { IndexEntry } from "./index-storage.ts";
@@ -396,7 +396,7 @@ export function ensureOwnIndexArtifact(
 			const raceMarker = db.prepare("SELECT 1 AS present FROM import_marker WHERE id = 1").get();
 			if (raceMarker === undefined) {
 				const columns = db.prepare("PRAGMA table_info(index_rows)").all() as Array<{ name: unknown }>;
-				const hasVectorBlob = columns.some((column) => column.name === "vector_blob");
+				const hasVectorBlob = hasVectorBlobColumn(columns);
 				for (const csvPath of csvCandidates) {
 					for (const row of readLegacyCsvRows(csvPath, fsImpl, warn)) {
 						const label = splitLabel(row.filePath);

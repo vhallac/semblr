@@ -1,6 +1,13 @@
 import { createHash, type Hash } from "node:crypto";
 import * as fs from "node:fs";
 import { DatabaseSync } from "node:sqlite";
+import {
+	assertVectorBlobSchema,
+	encodeVectorBlob,
+	findVectorBlobColumn,
+	parseVectorJson,
+	vectorBlobFromValue,
+} from "./index-sqlite-vector.ts";
 
 /** Options for an explicitly requested artifact expansion. */
 export interface ExpandIndexSqliteOptions {
@@ -68,34 +75,7 @@ function isBusyError(error: unknown): boolean {
 	);
 }
 
-/**
- * Encode a JSON vector as the issue-181 wire representation: consecutive
- * four-byte little-endian float32 lanes. Empty vectors have zero bytes.
- */
-export function encodeVectorBlob(vector: readonly number[]): Uint8Array {
-	if (!Array.isArray(vector)) throw new Error("malformed nonempty vector: expected an array");
-	const bytes = Buffer.alloc(vector.length * 4);
-	for (let index = 0; index < vector.length; index++) {
-		const value = vector[index];
-		if (typeof value !== "number" || !Number.isFinite(value)) {
-			throw new Error(`malformed nonempty vector at lane ${index}`);
-		}
-		const lane = Math.fround(value);
-		if (!Number.isFinite(lane)) throw new Error(`vector lane ${index} is outside float32 range`);
-		bytes.writeFloatLE(lane, index * 4);
-	}
-	return bytes;
-}
-
-/** Decode lanes directly; no JSON or base64 representation is involved. */
-export function decodeVectorBlob(blob: Uint8Array): number[] {
-	if (!(blob instanceof Uint8Array)) throw new Error("malformed vector_blob: expected bytes");
-	if (blob.byteLength % 4 !== 0) throw new Error("malformed vector_blob: byte length is not divisible by four");
-	const view = new DataView(blob.buffer, blob.byteOffset, blob.byteLength);
-	const vector: number[] = [];
-	for (let offset = 0; offset < blob.byteLength; offset += 4) vector.push(view.getFloat32(offset, true));
-	return vector;
-}
+export { decodeVectorBlob, encodeVectorBlob } from "./index-sqlite-vector.ts";
 
 function normalizedValue(value: unknown): unknown {
 	if (value instanceof Uint8Array) return { $blob: Buffer.from(value).toString("hex") };
@@ -157,12 +137,8 @@ export function snapshotFingerprint(
 function readSnapshot(db: DatabaseSync): ArtifactSnapshot {
 	const columns = db.prepare("PRAGMA table_info(index_rows)").all() as SnapshotRow[];
 	if (columns.length === 0) throw new Error("SQLite index_rows table is missing");
-	const blobColumn = columns.find((column) => column.name === "vector_blob");
-	if (blobColumn) {
-		if (String(blobColumn.type).toUpperCase() !== "BLOB" || Number(blobColumn.notnull) !== 0) {
-			throw new Error("vector_blob must be a nullable BLOB column");
-		}
-	}
+	assertVectorBlobSchema(columns);
+	const blobColumn = findVectorBlobColumn(columns);
 	const rows = db
 		.prepare("SELECT rowid, * FROM index_rows ORDER BY file_path, label, model, rowid")
 		.all() as SnapshotRow[];
@@ -205,25 +181,6 @@ function rowKey(row: SnapshotRow): [string, string, string | null] {
 	return [filePath, label, model];
 }
 
-function parseVector(row: SnapshotRow): number[] {
-	if (typeof row.vector !== "string") throw new Error("malformed nonempty vector: expected JSON text");
-	let parsed: unknown;
-	try {
-		parsed = JSON.parse(row.vector);
-	} catch (error) {
-		throw new Error("malformed nonempty vector: invalid JSON", { cause: error });
-	}
-	if (!Array.isArray(parsed)) throw new Error("malformed nonempty vector: expected a JSON array");
-	return parsed as number[];
-}
-
-function asBlob(value: unknown): Uint8Array | null {
-	if (value === null || value === undefined) return null;
-	if (value instanceof Uint8Array) return value;
-	if (value instanceof ArrayBuffer) return new Uint8Array(value);
-	throw new Error("malformed vector_blob: expected bytes or NULL");
-}
-
 function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
 	if (left.byteLength !== right.byteLength) return false;
 	for (let index = 0; index < left.byteLength; index++) if (left[index] !== right[index]) return false;
@@ -233,8 +190,8 @@ function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
 function planExpansion(snapshot: ArtifactSnapshot): ExpansionPlan {
 	const updates: ExpansionPlan["updates"] = [];
 	for (const row of snapshot.rows) {
-		const expected = encodeVectorBlob(parseVector(row));
-		const current = snapshot.hasVectorBlob ? asBlob(row.vector_blob) : null;
+		const expected = encodeVectorBlob(parseVectorJson(row.vector));
+		const current = snapshot.hasVectorBlob ? vectorBlobFromValue(row.vector_blob) : null;
 		if (current !== null && bytesEqual(current, expected)) continue;
 		updates.push({ key: rowKey(row), blob: expected });
 	}

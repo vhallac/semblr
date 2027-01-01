@@ -3,7 +3,7 @@ import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { load } from "sqlite-vec";
 import { metadataFromRow, ownSqliteArtifactPath } from "./index-sqlite.ts";
-import { encodeVectorBlob } from "./index-sqlite-migrate.ts";
+import { encodeVectorBlob, hasVectorBlobColumn } from "./index-sqlite-vector.ts";
 import {
 	discardCorruptArtifactGuarded,
 	isOwnArtifactHealthy,
@@ -221,7 +221,7 @@ export function appendIndexRowsToSqlite(
 	try {
 		db.exec("BEGIN IMMEDIATE");
 		const columns = db.prepare("PRAGMA table_info(index_rows)").all() as Array<{ name: unknown }>;
-		const hasVectorBlob = columns.some((column) => column.name === "vector_blob");
+		const hasVectorBlob = hasVectorBlobColumn(columns);
 		const upsert = db.prepare(
 			hasVectorBlob
 				? `INSERT INTO index_rows (file_path, label, model, vector, embedding_input_hash, vector_blob)
@@ -325,7 +325,7 @@ export function rewriteOwnIndexSqlite(
 		}
 		db.exec("DELETE FROM index_rows");
 		const columns = db.prepare("PRAGMA table_info(index_rows)").all() as Array<{ name: unknown }>;
-		const hasVectorBlob = columns.some((column) => column.name === "vector_blob");
+		const hasVectorBlob = hasVectorBlobColumn(columns);
 		const upsert = db.prepare(
 			hasVectorBlob
 				? `INSERT INTO index_rows (file_path, label, model, vector, embedding_input_hash, vector_blob)

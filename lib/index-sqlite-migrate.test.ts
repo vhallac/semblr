@@ -5,13 +5,8 @@ import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { verifyMigration } from "../scripts/migrate.ts";
-import {
-	decodeVectorBlob,
-	encodeVectorBlob,
-	expandIndexSqliteArtifact,
-	framedFingerprint,
-	snapshotFingerprint,
-} from "./index-sqlite-migrate.ts";
+import { expandIndexSqliteArtifact, framedFingerprint, snapshotFingerprint } from "./index-sqlite-migrate.ts";
+import { decodeVectorBlob, encodeVectorBlob } from "./index-sqlite-vector.ts";
 
 const dirs: string[] = [];
 

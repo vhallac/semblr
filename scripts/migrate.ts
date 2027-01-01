@@ -8,12 +8,17 @@ import { clearForeignBacklog } from "../lib/foreign-backlog.ts";
 import { ownSqliteArtifactPath, resolveIndexArtifacts } from "../lib/index-sqlite.ts";
 import { assertSqliteDerivativeDisjoint, copySqliteArtifact } from "../lib/index-sqlite-copy.ts";
 import {
-	decodeVectorBlob,
 	type ExpandIndexSqliteResult,
-	encodeVectorBlob,
 	expandIndexSqliteArtifact,
 	framedFingerprint,
 } from "../lib/index-sqlite-migrate.ts";
+import {
+	decodeVectorBlob,
+	encodeVectorBlob,
+	findVectorBlobColumn,
+	isVectorBlobSchema,
+	vectorBlobFromValue,
+} from "../lib/index-sqlite-vector.ts";
 import { queryIndexSqlite } from "../lib/index-sqlite-query.ts";
 import { readIndexSqliteRows } from "../lib/index-sqlite-write.ts";
 import type { IndexEntry } from "../lib/index-storage.ts";
@@ -179,13 +184,6 @@ function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
 	return left.byteLength === right.byteLength && Buffer.from(left).equals(Buffer.from(right));
 }
 
-function asBlob(value: unknown): Uint8Array | null {
-	if (value === null || value === undefined) return null;
-	if (value instanceof Uint8Array) return value;
-	if (value instanceof ArrayBuffer) return new Uint8Array(value);
-	throw new Error("vector_blob is not bytes or NULL");
-}
-
 function retrievalId(entry: IndexEntry): string {
 	return JSON.stringify([entry.filePath, entry.model ?? "", entry.vector, entry.embeddingInputHash ?? null]);
 }
@@ -268,10 +266,8 @@ export function verifyMigration(sourcePath: string, expandedPath: string): Migra
 	if (!retention) errors.push("original rows or vectors differ");
 	if (!metadata) errors.push("metadata or import markers differ");
 
-	const blobColumn = expanded.columns.find((column) => column.name === "vector_blob");
-	let dimensions = Boolean(
-		blobColumn && String(blobColumn.type).toUpperCase() === "BLOB" && Number(blobColumn.notnull) === 0,
-	);
+	const blobColumn = findVectorBlobColumn(expanded.columns);
+	let dimensions = isVectorBlobSchema(blobColumn);
 	let emptyAndMalformed = dimensions;
 	if (!dimensions) errors.push("vector_blob must be a nullable BLOB column");
 	const sourceByKey = new Map(
@@ -289,7 +285,7 @@ export function verifyMigration(sourcePath: string, expandedPath: string): Migra
 			const vector = JSON.parse(String(row.vector)) as unknown;
 			if (!Array.isArray(vector)) throw new Error("vector is not a JSON array");
 			const expected = encodeVectorBlob(vector as number[]);
-			const actual = asBlob(row.vector_blob);
+			const actual = vectorBlobFromValue(row.vector_blob);
 			if (actual === null) throw new Error("vector_blob was not backfilled");
 			if (actual.byteLength !== vector.length * 4 || decodeVectorBlob(actual).length !== vector.length) {
 				dimensions = false;
