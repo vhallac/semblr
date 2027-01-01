@@ -4,6 +4,14 @@ import { DatabaseSync } from "node:sqlite";
 import { load } from "sqlite-vec";
 import { dedupeIndexEntries, indexRoundFileFromPath, indexRowMergeKey } from "./index-io.ts";
 import { type IndexSqliteFs, labelSuffixSql, metadataFromRow, resolveIndexArtifacts } from "./index-sqlite.ts";
+import {
+	assertVectorBlobSchema,
+	decodeVectorBlob,
+	encodeVectorBlob,
+	hasVectorBlobColumn,
+	parseVectorJson,
+	vectorBlobFromValue,
+} from "./index-sqlite-vector.ts";
 import { readIndexSqliteRows } from "./index-sqlite-write.ts";
 import type { IndexEntry, IndexEntryMetadata } from "./index-storage.ts";
 
@@ -109,10 +117,17 @@ export interface QuerySqliteRoundsOptions extends QuerySqliteIndexBaseOptions {
 	scopeRoundFiles?: ReadonlySet<string>;
 }
 
+interface QueryableSchema {
+	name: string;
+	order: number;
+	hasVectorBlob: boolean;
+}
+
 interface RawQueryRow {
 	file_path: unknown;
 	model: unknown;
 	vector: unknown;
+	vector_derived?: unknown;
 	embedding_input_hash: unknown;
 	dist: unknown;
 	src_order: unknown;
@@ -148,6 +163,18 @@ function readOnlyUri(artifactPath: string): string {
 
 /** `vector <> '[]'` mirrors the CSV path's skip: an empty vector never matches a non-empty query vector's dimension. */
 const DIMENSION_GUARD = `(length(vector) - length(replace(vector, ',', '')) + 1) = ? AND vector <> '[]'`;
+
+/**
+ * Derived rows use their byte length for the dimension guard. Invalid required
+ * representations stay eligible for sqlite-vec to reject; only valid empty and
+ * valid dimension-mismatched rows are skipped.
+ */
+const DERIVED_DIMENSION_GUARD = `(
+	vector_blob IS NULL
+	OR typeof(vector_blob) != 'blob'
+	OR length(vector_blob) % 4 != 0
+	OR (length(vector_blob) > 0 AND length(vector_blob) = ? * 4)
+)`;
 
 /**
  * Round key of an index row — the row's `file_path` with the label suffix
@@ -491,7 +518,7 @@ function scoringSort(rows: Array<{ similarity: number; srcOrder: number; srcRowI
 function openQueryableArtifacts(
 	roundsDir: string,
 	opts: QuerySqliteIndexBaseOptions,
-): { db: DatabaseSync; schemas: Array<{ name: string; order: number }>; fallbackModel: string } | null {
+): { db: DatabaseSync; schemas: QueryableSchema[]; fallbackModel: string } | null {
 	const warn = opts.warn ?? console.warn;
 	const fsImpl = opts.fsImpl ?? fs;
 
@@ -517,13 +544,18 @@ function openQueryableArtifacts(
 			indexRowMergeKey(String(filePath), typeof model === "string" ? model : ""),
 		);
 
-		const schemas: Array<{ name: string; order: number }> = [];
+		const schemas: QueryableSchema[] = [];
 		for (const artifact of queryable) {
 			const name = `artifact${schemas.length}`;
 			try {
 				db.exec(`ATTACH DATABASE '${readOnlyUri(artifact.path)}' AS "${name}"`);
 				db.prepare(`SELECT 1 FROM "${name}".index_rows LIMIT 0`).all();
-				schemas.push({ name, order: schemas.length });
+				const columns: Array<{ name?: unknown; type?: unknown; notnull?: unknown }> = [];
+				for (const column of db.prepare(`PRAGMA "${name}".table_info(index_rows)`).iterate()) {
+					columns.push(column);
+				}
+				assertVectorBlobSchema(columns);
+				schemas.push({ name, order: schemas.length, hasVectorBlob: hasVectorBlobColumn(columns) });
 			} catch (err) {
 				try {
 					db.exec(`DETACH DATABASE "${name}"`);
@@ -625,7 +657,7 @@ export function queryIndexSqliteRounds(
  * GROUP BY round file keeping the best (first) row per round, LIMIT counts
  * the DISTINCT ROUNDS — the budget is pushed down, never over-fetched. */
 function roundGroupBranches(
-	schemas: ReadonlyArray<{ name: string; order: number }>,
+	schemas: ReadonlyArray<QueryableSchema>,
 	fallbackModel: string,
 	model: string,
 	queryVector: number[],
@@ -675,23 +707,29 @@ function roundGroupBranches(
 
 function queryOneModel(
 	db: DatabaseSync,
-	schemas: ReadonlyArray<{ name: string; order: number }>,
+	schemas: ReadonlyArray<QueryableSchema>,
 	model: string,
 	queryVector: number[],
 	fallbackModel: string,
 	limit: number,
 ): ScoredQueryRow[] {
 	const queryVectorJson = JSON.stringify(queryVector);
+	const queryVectorBlob = encodeVectorBlob(queryVector);
 	const { sql: modelPredicate, args: modelArgs } = modelPredicateSql(model, fallbackModel);
-	const branches = schemas.map(({ name, order }) => {
+	const branches = schemas.map(({ name, order, hasVectorBlob }) => {
+		const vectorColumn = hasVectorBlob ? "vector_blob" : "vector";
+		const vectorGuard = hasVectorBlob ? DERIVED_DIMENSION_GUARD : DIMENSION_GUARD;
+		const vectorSelection = hasVectorBlob
+			? "vector_blob AS vector, 1 AS vector_derived"
+			: "vector, 0 AS vector_derived";
 		return {
 			order,
-			sql: `SELECT file_path, model, vector, embedding_input_hash,
-				vec_distance_cosine(?, vector) AS dist,
+			sql: `SELECT file_path, model, ${vectorSelection}, embedding_input_hash,
+				vec_distance_cosine(?, ${vectorColumn}) AS dist,
 				${order} AS src_order, rowid AS src_rowid
 				FROM "${name}".index_rows
-				WHERE ${modelPredicate} AND ${DIMENSION_GUARD}`,
-			args: [queryVectorJson, ...modelArgs, queryVector.length],
+				WHERE ${modelPredicate} AND ${vectorGuard}`,
+			args: [hasVectorBlob ? queryVectorBlob : queryVectorJson, ...modelArgs, queryVector.length],
 		};
 	});
 
@@ -703,7 +741,7 @@ function queryOneModel(
 		) AS rn
 		FROM cand
 	)
-	SELECT file_path, model, vector, embedding_input_hash, dist, src_order, src_rowid
+	SELECT file_path, model, vector, vector_derived, embedding_input_hash, dist, src_order, src_rowid
 	FROM ded
 	WHERE rn = 1
 	ORDER BY dist ASC, src_order ASC, src_rowid ASC
@@ -718,9 +756,17 @@ function queryOneModel(
 }
 
 function toScoredRow(row: RawQueryRow): ScoredQueryRow {
+	let vector: number[];
+	if (row.vector_derived === 1) {
+		const blob = vectorBlobFromValue(row.vector);
+		if (blob === null) throw new Error("missing required vector_blob");
+		vector = decodeVectorBlob(blob);
+	} else {
+		vector = parseVectorJson(row.vector);
+	}
 	const entry: IndexEntry = {
 		...metadataFromRow(row),
-		vector: JSON.parse(String(row.vector)) as number[],
+		vector,
 	};
 	const hash = row.embedding_input_hash;
 	if (typeof hash === "string" && hash !== "") entry.embeddingInputHash = hash;
