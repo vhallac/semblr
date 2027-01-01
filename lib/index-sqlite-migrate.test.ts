@@ -5,7 +5,12 @@ import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { verifyMigration } from "../scripts/migrate.ts";
-import { expandIndexSqliteArtifact, framedFingerprint, snapshotFingerprint } from "./index-sqlite-migrate.ts";
+import {
+	expandIndexSqliteArtifact,
+	framedFingerprint,
+	snapshotFingerprint,
+	verifyIndexSqliteBackfill,
+} from "./index-sqlite-migrate.ts";
 import { decodeVectorBlob, encodeVectorBlob } from "./index-sqlite-vector.ts";
 
 const dirs: string[] = [];
@@ -466,6 +471,72 @@ describe("bounded snapshot fingerprinting", () => {
 			spy.mockRestore();
 		}
 	}, 20_000);
+});
+
+describe("read-only backfill verification", () => {
+	// claim: issue-182-BR-1/BVR-1/complete-current-backfill-boundaries
+	// claim text: complete verification requires a nullable BLOB column and non-NULL values with zero length exactly for empty vectors and valid dimensions for nonempty vectors
+	it("enforces completeness boundaries without changing the artifact", () => {
+		const complete = path.join(tempDir(), "complete.sqlite");
+		createArtifact(
+			complete,
+			[
+				{ filePath: "empty", vector: "[]", blob: new Uint8Array() },
+				{ filePath: "nonempty", vector: "[1,0.5]", blob: encodeVectorBlob([1, 0.5]), hash: "hash" },
+			],
+			true,
+		);
+		expect(verifyIndexSqliteBackfill(complete)).toMatchObject({
+			rows: 2,
+			complete: true,
+			current: true,
+			verified: true,
+			errors: [],
+		});
+
+		const missing = path.join(tempDir(), "missing.sqlite");
+		createArtifact(missing, [{ filePath: "missing", vector: "[1]", blob: null }], true);
+		expect(verifyIndexSqliteBackfill(missing)).toMatchObject({ complete: false, current: false, verified: false });
+
+		const malformed = path.join(tempDir(), "malformed.sqlite");
+		createArtifact(malformed, [{ filePath: "malformed", vector: "[1]", blob: new Uint8Array([0, 0, 0]) }], true);
+		expect(verifyIndexSqliteBackfill(malformed)).toMatchObject({ complete: false, current: false, verified: false });
+
+		const unexpanded = path.join(tempDir(), "unexpanded.sqlite");
+		createArtifact(unexpanded, [{ filePath: "old", vector: "[1]" }]);
+		expect(verifyIndexSqliteBackfill(unexpanded)).toMatchObject({ complete: false, current: false, verified: false });
+	});
+
+	// claim: issue-182-BR-2/BVR-1/current-lanes-match-current-original
+	// claim text: current lanes equal the expected float32 rounding of the current original vector and stale lanes are rejected
+	it("distinguishes current lanes from stale lanes", () => {
+		const current = path.join(tempDir(), "current.sqlite");
+		createArtifact(current, [{ filePath: "current", vector: "[1,0.5]", blob: encodeVectorBlob([1, 0.5]) }], true);
+		expect(verifyIndexSqliteBackfill(current)).toMatchObject({ complete: true, current: true, verified: true });
+
+		const stale = path.join(tempDir(), "stale.sqlite");
+		createArtifact(stale, [{ filePath: "stale", vector: "[1,0.5]", blob: encodeVectorBlob([9, 9]) }], true);
+		const result = verifyIndexSqliteBackfill(stale);
+		expect(result).toMatchObject({ complete: true, current: false, verified: false });
+		expect(result.errors.join("\n")).toContain("stale derived vector");
+	});
+
+	// claim: issue-182-BR-3/BVR-1/preserves-metadata-hashes-and-markers
+	// claim text: read-only backfill verification preserves original metadata, embedding hashes, and import markers
+	it("preserves metadata hashes and markers during verification", () => {
+		const filePath = path.join(tempDir(), "metadata.sqlite");
+		createArtifact(
+			filePath,
+			[{ filePath: "metadata", vector: "[1]", hash: "embedding-hash", blob: encodeVectorBlob([1]) }],
+			true,
+		);
+		const beforeRows = originalRows(filePath);
+		const beforeMarker = importMarker(filePath);
+
+		expect(verifyIndexSqliteBackfill(filePath).verified).toBe(true);
+		expect(originalRows(filePath)).toEqual(beforeRows);
+		expect(importMarker(filePath)).toEqual(beforeMarker);
+	});
 });
 
 describe("independent fingerprint reference", () => {

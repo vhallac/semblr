@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import {
 	assertVectorBlobSchema,
+	decodeVectorBlob,
 	encodeVectorBlob,
 	findVectorBlobColumn,
 	parseVectorJson,
@@ -26,6 +27,19 @@ export interface ExpandIndexSqliteResult {
 	updatedRows: number;
 	/** Number of snapshot/contention retries before the returned outcome. */
 	retries: number;
+}
+
+/** Read-only verification of every derived value in one SQLite artifact. */
+export interface IndexSqliteBackfillVerification {
+	artifactPath: string;
+	rows: number;
+	/** Every row has a non-NULL, correctly sized derived value. */
+	complete: boolean;
+	/** Every derived value equals the current original vector's float32 encoding. */
+	current: boolean;
+	/** Both completeness and currency checks passed. */
+	verified: boolean;
+	errors: string[];
 }
 
 interface SnapshotRow {
@@ -185,6 +199,96 @@ function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
 	if (left.byteLength !== right.byteLength) return false;
 	for (let index = 0; index < left.byteLength; index++) if (left[index] !== right[index]) return false;
 	return true;
+}
+
+/**
+ * Verify an artifact without opening it read-write or changing any representation.
+ * A missing column/value, invalid dimension, malformed lane, or stale lane is an
+ * error; callers must not treat a JSON fallback as verification.
+ */
+export function verifyIndexSqliteBackfill(artifactPath: string): IndexSqliteBackfillVerification {
+	const errors: string[] = [];
+	let rows: SnapshotRow[] = [];
+	let complete = true;
+	let current = true;
+	let db: DatabaseSync | undefined;
+	try {
+		db = new DatabaseSync(artifactPath, { readOnly: true });
+		const columns = db.prepare("PRAGMA table_info(index_rows)").all() as SnapshotRow[];
+		if (columns.length === 0) throw new Error("SQLite index_rows table is missing");
+		assertVectorBlobSchema(columns);
+		rows = db
+			.prepare("SELECT rowid, * FROM index_rows ORDER BY file_path, label, model, rowid")
+			.all() as SnapshotRow[];
+		if (!findVectorBlobColumn(columns)) {
+			complete = false;
+			current = false;
+			errors.push("vector_blob column is missing");
+		} else {
+			for (const row of rows) {
+				const key = JSON.stringify([row.file_path, row.label, row.model]);
+				let expected: Uint8Array;
+				try {
+					expected = encodeVectorBlob(parseVectorJson(row.vector));
+				} catch (error) {
+					complete = false;
+					current = false;
+					errors.push(`${key}: ${errorMessage(error)}`);
+					continue;
+				}
+
+				let actual: Uint8Array | null;
+				try {
+					actual = vectorBlobFromValue(row.vector_blob);
+				} catch (error) {
+					complete = false;
+					current = false;
+					errors.push(`${key}: ${errorMessage(error)}`);
+					continue;
+				}
+				if (actual === null) {
+					complete = false;
+					current = false;
+					errors.push(`${key}: missing vector_blob`);
+					continue;
+				}
+				if (actual.byteLength !== expected.byteLength || actual.byteLength % 4 !== 0) {
+					complete = false;
+					current = false;
+					errors.push(
+						`${key}: dimension mismatch (expected ${expected.byteLength} bytes, received ${actual.byteLength})`,
+					);
+					continue;
+				}
+
+				const lanes = decodeVectorBlob(actual);
+				if (lanes.some((lane) => !Number.isFinite(lane))) {
+					complete = false;
+					current = false;
+					errors.push(`${key}: malformed vector_blob lane`);
+					continue;
+				}
+				if (!bytesEqual(actual, expected)) {
+					current = false;
+					errors.push(`${key}: stale derived vector`);
+				}
+			}
+		}
+	} catch (error) {
+		complete = false;
+		current = false;
+		errors.push(errorMessage(error));
+	} finally {
+		if (db) closeQuietly(db);
+	}
+	return {
+		artifactPath,
+		rows: rows.length,
+		complete,
+		current,
+		verified: complete && current && errors.length === 0,
+		errors,
+	};
 }
 
 function planExpansion(snapshot: ArtifactSnapshot): ExpansionPlan {

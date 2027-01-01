@@ -4,14 +4,17 @@ import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { atomicWriteFileSync } from "../lib/atomic-write.ts";
-import { clearForeignBacklog } from "../lib/foreign-backlog.ts";
+import { clearForeignBacklog, describeForeignIndexArtifacts, readForeignBacklog } from "../lib/foreign-backlog.ts";
 import { ownSqliteArtifactPath, resolveIndexArtifacts } from "../lib/index-sqlite.ts";
 import { assertSqliteDerivativeDisjoint, copySqliteArtifact } from "../lib/index-sqlite-copy.ts";
 import {
 	type ExpandIndexSqliteResult,
 	expandIndexSqliteArtifact,
 	framedFingerprint,
+	type IndexSqliteBackfillVerification,
+	verifyIndexSqliteBackfill,
 } from "../lib/index-sqlite-migrate.ts";
+import { queryIndexSqlite } from "../lib/index-sqlite-query.ts";
 import {
 	decodeVectorBlob,
 	encodeVectorBlob,
@@ -19,7 +22,6 @@ import {
 	isVectorBlobSchema,
 	vectorBlobFromValue,
 } from "../lib/index-sqlite-vector.ts";
-import { queryIndexSqlite } from "../lib/index-sqlite-query.ts";
 import { readIndexSqliteRows } from "../lib/index-sqlite-write.ts";
 import type { IndexEntry } from "../lib/index-storage.ts";
 import { reportForeignArtifacts, resolveScriptConfig, type ScriptConfigOptions } from "../lib/script-config.ts";
@@ -83,6 +85,265 @@ export interface RunMigrateOptions extends ScriptConfigOptions {
 	verifyExpansion?: (sourcePath: string, expandedPath: string) => MigrationVerification;
 	/** Test seam for changing the source immediately before pre-apply revalidation. */
 	beforeApply?: () => void;
+}
+
+/** Operator evidence required before an offline cutover eligibility report. */
+export interface CutoverHostAttestation {
+	hostId: string;
+	/** The deployed semblr major version; cutover requires exactly "181". */
+	version: string;
+	preExpandWriter: boolean;
+	derivativeVerified: boolean;
+	dualWriterAttested: boolean;
+}
+
+export interface CutoverGateReport {
+	gate: "hosts" | "writers" | "backfill" | "derivative_verification" | "dual_writers" | "foreign";
+	passed: boolean;
+	errors: string[];
+}
+
+export interface CutoverArtifactReport {
+	artifactPath: string;
+	owner: string;
+	ownership: "own" | "foreign" | "legacy";
+	rows: number;
+	complete: boolean;
+	current: boolean;
+	verified: boolean;
+	derivativeVerified: boolean;
+	dualWriterAttested: boolean;
+	errors: string[];
+}
+
+export interface CutoverForeignReport {
+	shard: string;
+	owner: string;
+	rows: number;
+	roundFiles: string[];
+	backlogEntries: number;
+	unchanged: boolean;
+}
+
+export interface CutoverPreflightReport {
+	status: "passed" | "failed";
+	/** Eligibility is offline evidence only, never live apply or deployment approval. */
+	cutover: "eligible" | "blocked";
+	gates: CutoverGateReport[];
+	artifacts: CutoverArtifactReport[];
+	foreign: CutoverForeignReport[];
+	applyAllowed: false;
+	liveApplyApproval: "required";
+	formatSwitchBlocked: boolean;
+	error?: string;
+}
+
+export interface CutoverPreflightOptions extends ScriptConfigOptions {
+	attestations?: readonly CutoverHostAttestation[];
+	stdout?: Pick<typeof console, "log">;
+	fsImpl?: typeof fs;
+}
+
+function cutoverOwner(artifactName: string): string {
+	return artifactName.startsWith("index.") && artifactName.endsWith(".sqlite")
+		? artifactName.slice("index.".length, -".sqlite".length)
+		: artifactName;
+}
+
+/**
+ * Run the Issue #182 offline cutover gates without expanding or writing any
+ * artifact. Host version, writer state, derivative verification, and dual-writer
+ * state are explicit attestations because the SQLite artifacts do not persist
+ * deployment history. Every gate fails closed when its evidence is absent.
+ */
+export function runCutoverPreflight(options: CutoverPreflightOptions = {}): CutoverPreflightReport {
+	const config = resolveScriptConfig(options);
+	const fsImpl = options.fsImpl ?? fs;
+	const out = options.stdout ?? console;
+	const roundsDir = path.resolve(config.roundsDir);
+	const resolved = resolveIndexArtifacts(roundsDir, { configuredHostId: config.hostId, fsImpl });
+	const discovered = resolved.artifacts;
+	const sqliteArtifacts = discovered.filter((artifact) => artifact.ownership !== "legacy");
+	const expectedHosts = new Set<string>([config.hostId]);
+	for (const artifact of sqliteArtifacts) {
+		expectedHosts.add(artifact.ownership === "own" ? config.hostId : cutoverOwner(artifact.name));
+	}
+
+	const attestations = new Map<string, CutoverHostAttestation>();
+	const hostErrors: string[] = [];
+	const writerErrors: string[] = [];
+	const derivativeErrors: string[] = [];
+	const dualWriterErrors: string[] = [];
+	for (const candidate of options.attestations ?? []) {
+		if (
+			typeof candidate?.hostId !== "string" ||
+			candidate.hostId.length === 0 ||
+			typeof candidate.version !== "string" ||
+			typeof candidate.preExpandWriter !== "boolean" ||
+			typeof candidate.derivativeVerified !== "boolean" ||
+			typeof candidate.dualWriterAttested !== "boolean"
+		) {
+			hostErrors.push("malformed host attestation");
+			continue;
+		}
+		if (attestations.has(candidate.hostId)) {
+			hostErrors.push(`duplicate host attestation: ${candidate.hostId}`);
+			continue;
+		}
+		attestations.set(candidate.hostId, candidate);
+	}
+	for (const hostId of expectedHosts) {
+		const attestation = attestations.get(hostId);
+		if (!attestation) {
+			hostErrors.push(`missing host attestation: ${hostId}`);
+			writerErrors.push(`pre-expansion writer state unattested: ${hostId}`);
+			derivativeErrors.push(`derivative verification not attested: ${hostId}`);
+			dualWriterErrors.push(`dual-writer attestation missing: ${hostId}`);
+			continue;
+		}
+		if (attestation.version !== "181") hostErrors.push(`host ${hostId} is not attested on #181`);
+		if (attestation.preExpandWriter !== false) {
+			writerErrors.push(`pre-expansion writer remains or is unattested: ${hostId}`);
+		}
+		if (attestation.derivativeVerified !== true) {
+			derivativeErrors.push(`derivative verification not attested: ${hostId}`);
+		}
+		if (attestation.dualWriterAttested !== true) {
+			dualWriterErrors.push(`dual-writer attestation missing: ${hostId}`);
+		}
+	}
+	for (const [hostId, attestation] of attestations) {
+		if (!expectedHosts.has(hostId)) {
+			hostErrors.push(`attestation names unknown host: ${hostId}`);
+			if (attestation.preExpandWriter) writerErrors.push(`pre-expansion writer remains: ${hostId}`);
+		}
+	}
+
+	const backfillErrors: string[] = [];
+	const artifactReports: CutoverArtifactReport[] = [];
+	for (const artifact of discovered) {
+		const owner = artifact.ownership === "own" ? config.hostId : cutoverOwner(artifact.name);
+		if (artifact.ownership === "legacy") {
+			const error = `legacy artifact requires approved conversion: ${artifact.name}`;
+			backfillErrors.push(error);
+			artifactReports.push({
+				artifactPath: artifact.path,
+				owner,
+				ownership: "legacy",
+				rows: 0,
+				complete: false,
+				current: false,
+				verified: false,
+				derivativeVerified: false,
+				dualWriterAttested: false,
+				errors: [error],
+			});
+			continue;
+		}
+
+		let verification: IndexSqliteBackfillVerification;
+		try {
+			verification = verifyIndexSqliteBackfill(artifact.path);
+		} catch (error) {
+			verification = {
+				artifactPath: artifact.path,
+				rows: 0,
+				complete: false,
+				current: false,
+				verified: false,
+				errors: [errorMessage(error)],
+			};
+		}
+		const attestation = attestations.get(owner);
+		const derivativeVerified = attestation?.derivativeVerified === true;
+		const dualWriterAttested = attestation?.dualWriterAttested === true;
+		const errors = [...verification.errors];
+		if (!derivativeVerified) errors.push(`derivative verification not attested: ${owner}`);
+		if (!dualWriterAttested) errors.push(`dual-writer attestation missing: ${owner}`);
+		artifactReports.push({
+			artifactPath: artifact.path,
+			owner,
+			ownership: artifact.ownership,
+			rows: verification.rows,
+			complete: verification.complete,
+			current: verification.current,
+			verified: verification.verified && derivativeVerified && dualWriterAttested,
+			derivativeVerified,
+			dualWriterAttested,
+			errors,
+		});
+		if (!verification.verified) {
+			backfillErrors.push(
+				...(verification.errors.length > 0 ? verification.errors : [`backfill verification failed: ${owner}`]),
+			);
+		}
+	}
+
+	const foreignArtifacts = sqliteArtifacts.filter((artifact) => artifact.ownership === "foreign");
+	const foreignBefore = new Map<string, Buffer>();
+	const foreignErrors: string[] = [];
+	for (const artifact of foreignArtifacts) {
+		try {
+			foreignBefore.set(artifact.path, fsImpl.readFileSync(artifact.path));
+		} catch (error) {
+			foreignErrors.push(`could not snapshot foreign artifact ${artifact.name}: ${errorMessage(error)}`);
+		}
+	}
+	let foreignDescriptions: ReturnType<typeof describeForeignIndexArtifacts> = [];
+	try {
+		foreignDescriptions = describeForeignIndexArtifacts(roundsDir, { configuredHostId: config.hostId, fsImpl });
+	} catch (error) {
+		foreignErrors.push(`could not describe foreign artifacts: ${errorMessage(error)}`);
+	}
+	const backlog = readForeignBacklog(roundsDir, fsImpl);
+	const foreignReports: CutoverForeignReport[] = foreignDescriptions.map((description) => {
+		const artifact = foreignArtifacts.find((candidate) => candidate.name === description.shard);
+		let unchanged = false;
+		if (artifact) {
+			const before = foreignBefore.get(artifact.path);
+			try {
+				unchanged = before !== undefined && fsImpl.readFileSync(artifact.path).equals(before);
+			} catch (error) {
+				foreignErrors.push(`could not recheck foreign artifact ${artifact.name}: ${errorMessage(error)}`);
+			}
+		}
+		return {
+			shard: description.shard,
+			owner: cutoverOwner(description.shard),
+			rows: description.rows,
+			roundFiles: description.roundFiles,
+			backlogEntries: backlog.filter((entry) => entry.shard === description.shard).length,
+			unchanged,
+		};
+	});
+	for (const artifact of foreignArtifacts) {
+		const report = foreignReports.find((candidate) => candidate.shard === artifact.name);
+		if (!report) foreignErrors.push(`foreign artifact was not reported: ${artifact.name}`);
+		else if (!report.unchanged) foreignErrors.push(`foreign artifact changed during preflight: ${artifact.name}`);
+	}
+
+	const gates: CutoverGateReport[] = [
+		{ gate: "hosts", passed: hostErrors.length === 0, errors: hostErrors },
+		{ gate: "writers", passed: writerErrors.length === 0, errors: writerErrors },
+		{ gate: "backfill", passed: backfillErrors.length === 0, errors: backfillErrors },
+		{ gate: "derivative_verification", passed: derivativeErrors.length === 0, errors: derivativeErrors },
+		{ gate: "dual_writers", passed: dualWriterErrors.length === 0, errors: dualWriterErrors },
+		{ gate: "foreign", passed: foreignErrors.length === 0, errors: foreignErrors },
+	];
+	const passed = gates.every((gate) => gate.passed);
+	const report: CutoverPreflightReport = {
+		status: passed ? "passed" : "failed",
+		cutover: passed ? "eligible" : "blocked",
+		gates,
+		artifacts: artifactReports,
+		foreign: foreignReports,
+		applyAllowed: false,
+		liveApplyApproval: "required",
+		formatSwitchBlocked: !passed,
+	};
+	if (!passed) report.error = gates.flatMap((gate) => gate.errors).join("; ");
+	out.log(JSON.stringify(report));
+	return report;
 }
 
 function errorMessage(error: unknown): string {
