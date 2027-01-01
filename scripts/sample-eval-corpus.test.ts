@@ -1,10 +1,13 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { loadBm25Index } from "../lib/bm25-index.ts";
 import { indexRoundFileFromPath } from "../lib/index-io.ts";
+import { expandIndexSqliteArtifact } from "../lib/index-sqlite-migrate.ts";
 import { loadIndexSqliteMerged } from "../lib/index-sqlite-query.ts";
+import { encodeVectorBlob } from "../lib/index-sqlite-vector.ts";
 import { appendIndexRowsToSqlite } from "../lib/index-sqlite-write.ts";
 import type { RoundData } from "../lib/round-data.ts";
 import { loadToolIndex } from "../lib/search-tools.ts";
@@ -355,13 +358,32 @@ describe("sample-eval-corpus slim snapshot export", () => {
 			],
 			{ hostname: "foreign-host" },
 		);
+		const ownArtifact = path.join(roundsDir, "index.snapshot-host.sqlite");
+		const foreignArtifact = path.join(roundsDir, "index.foreign-host.sqlite");
+		expandIndexSqliteArtifact(ownArtifact);
+		expandIndexSqliteArtifact(foreignArtifact);
+		const db = new DatabaseSync(foreignArtifact);
+		try {
+			db.prepare("UPDATE index_rows SET vector_blob = ? WHERE file_path = ?").run(
+				encodeVectorBlob([0.9, 0.1]),
+				"other-root.json:prompt",
+			);
+		} finally {
+			db.close();
+		}
 		fs.writeFileSync(path.join(roundsDir, "index-tools.snapshot-host.fulltext.csv"), "");
-		return { roundsDir, indexPath: path.join(roundsDir, "index.snapshot-host.sqlite") };
+		return { roundsDir, indexPath: ownArtifact };
 	}
 
 	// claim: golden-165-SC-4/4/slim-subset-artifacts
 	// claim text: an exported snapshot exposes only selected rounds through every retrieval channel while source artifacts stay byte-identical
 	// scenario: SC-4 Slim subset artifacts — unselected indexed rounds appear in no exported retrieval channel
+	// claim: issue-182-SC-5/3/snapshot-full-row-reads-use-derived-vectors
+	// claim text: snapshot vector rows use derived full rows while selected round identities remain unchanged
+	// claim: issue-182-SC-8/4/snapshot-merged-order-and-dedupe-remain-unchanged
+	// claim text: snapshot merged reads retain sorted artifact order and first-artifact dedupe
+	// claim: issue-182-BR-8/BVR-4/snapshot-corpus-identity-and-rounding-are-preserved
+	// claim text: snapshot corpus identity and metadata survive with accepted float32 vector rounding
 	it("exports only selected rounds across all retrieval channels and leaves sources byte-identical", () => {
 		const root = tmpDir();
 		const { roundsDir } = writeSnapshotSource(root);
@@ -402,6 +424,8 @@ describe("sample-eval-corpus slim snapshot export", () => {
 			warn: () => {},
 		});
 		const exportedRoundFiles = new Set(exportedEntries.map((entry) => indexRoundFileFromPath(entry.filePath)));
+		const derivedEntry = exportedEntries.find((entry) => entry.filePath === "other-root.json:prompt");
+		expect(derivedEntry?.vector).toEqual([Math.fround(0.9), Math.fround(0.1)]);
 		// Only selected rounds may appear in the merged artifact set of the snapshot.
 		// The indexed unselected-a family (foreign shard) and the unselected
 		// chain-* family must be absent even though rows for them exist in the

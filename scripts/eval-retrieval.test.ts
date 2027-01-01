@@ -1,9 +1,12 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { computeCorpusHash } from "../lib/eval-metrics.ts";
 import { createRoundFilePath } from "../lib/hash.ts";
+import { expandIndexSqliteArtifact } from "../lib/index-sqlite-migrate.ts";
+import { encodeVectorBlob } from "../lib/index-sqlite-vector.ts";
 import { appendIndexRowsToSqlite } from "../lib/index-sqlite-write.ts";
 import type { RoundData } from "../lib/round-data.ts";
 import { buildToolIndexRows, encodeToolIndexRow, ownToolIndexPath } from "../lib/search-tools.ts";
@@ -83,6 +86,12 @@ function writeSessionWithExpansion(
 }
 
 describe("eval-retrieval script", () => {
+	// claim: issue-182-SC-5/3/eval-full-row-reads-use-required-derived-vectors
+	// claim text: eval candidate filtering and identities use derived full rows without changing round identity
+	// claim: issue-182-SC-8/4/eval-derived-candidate-order-remains-deterministic
+	// claim text: derived full-row values preserve eval filtering and deterministic candidate ordering
+	// claim: issue-182-BR-8/BVR-4/eval-full-row-numeric-outcomes-are-rounding-only
+	// claim text: eval scores reflect accepted float32 rounding while round identities and metadata remain intact
 	it("replays retrieval over a synthetic corpus and produces deterministic weak-label metrics", async () => {
 		const root = tmpDir();
 		const corpusDir = path.join(root, "snapshot-a");
@@ -194,6 +203,17 @@ describe("eval-retrieval script", () => {
 			),
 			row([1, 0, 0, 0], `${futureFile}:prompt`),
 		]);
+		const artifact = path.join(roundsDir, "index.host-e.sqlite");
+		expandIndexSqliteArtifact(artifact);
+		const db = new DatabaseSync(artifact);
+		try {
+			db.prepare("UPDATE index_rows SET vector_blob = ? WHERE file_path = ?").run(
+				encodeVectorBlob([0.95, 0.1, 0, 0]),
+				`${olderAFile}:prompt`,
+			);
+		} finally {
+			db.close();
+		}
 
 		const stats = createDefaultStatsState("2026-06-12T03:01:09.000Z", 3);
 		stats.positionScores[0].presentedCount = 4;
@@ -248,9 +268,12 @@ describe("eval-retrieval script", () => {
 					query: queryFile,
 					labels: [olderAFile, olderBFile],
 					top5: [
-						{ file: olderAFile, score: 0.99 },
-						{ file: olderBFile, score: 0.8 },
-						{ file: createRoundFilePath(noLabels.userPrompt, noLabels.responseSequence), score: 0.2 },
+						{ file: olderAFile, score: Math.fround(0.95) },
+						{ file: olderBFile, score: Math.fround(0.8) },
+						{
+							file: createRoundFilePath(noLabels.userPrompt, noLabels.responseSequence),
+							score: Math.fround(0.2),
+						},
 					],
 					first_hit_rank: 1,
 					mode: "similarity",

@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { buildBm25Index, roundTextForBm25 } from "../lib/bm25-index.ts";
 import {
@@ -13,6 +14,9 @@ import {
 	tokenize,
 } from "../lib/eval-golden.ts";
 import { createRoundFilePath } from "../lib/hash.ts";
+import { expandIndexSqliteArtifact } from "../lib/index-sqlite-migrate.ts";
+import { loadIndexSqliteMerged } from "../lib/index-sqlite-query.ts";
+import { encodeVectorBlob } from "../lib/index-sqlite-vector.ts";
 import { appendIndexRowsToSqlite } from "../lib/index-sqlite-write.ts";
 import type { IndexEntry } from "../lib/index-storage.ts";
 import type { RoundData } from "../lib/round-data.ts";
@@ -246,6 +250,63 @@ async function rebuildOverDeclaredPool(corpus: TwoQueryCorpus): Promise<void> {
 }
 
 describe("build-golden-pool script", () => {
+	// claim: issue-182-SC-5/3/pool-full-row-reads-use-derived-vectors
+	// claim text: candidate pooling uses derived full rows without changing round identities
+	// claim: issue-182-SC-8/4/pool-derived-order-and-dedupe-remain-unchanged
+	// claim text: derived full-row values preserve candidate ordering and merged dedupe rules
+	// claim: issue-182-BR-8/BVR-4/pool-candidate-parity-is-rounding-only
+	// claim text: candidate identities and numeric outcomes retain accepted float32 rounding
+	it("uses derived full rows for candidate pooling while preserving identities and rounding", () => {
+		const root = tmpDir();
+		const roundsDir = path.join(root, "rounds");
+		fs.mkdirSync(roundsDir, { recursive: true });
+		writeIndexRows(roundsDir, [
+			{ vector: [1, 0], filePath: "b.json:prompt" },
+			{ vector: [1, 0], filePath: "a.json:prompt" },
+		]);
+		const artifact = path.join(roundsDir, `index.${TEST_HOST}.sqlite`);
+		expandIndexSqliteArtifact(artifact);
+		const db = new DatabaseSync(artifact);
+		try {
+			db.prepare("UPDATE index_rows SET vector_blob = ? WHERE file_path = ?").run(
+				encodeVectorBlob([0.1, 0.9]),
+				"b.json:prompt",
+			);
+		} finally {
+			db.close();
+		}
+		const rounds = new Map<string, RoundData>([
+			["b.json", { userPrompt: "beta", responseSequence: "b", turnIndex: 0, userTimestamp: 11 }],
+			["a.json", { userPrompt: "alpha", responseSequence: "a", turnIndex: 1, userTimestamp: 12 }],
+			[
+				"query.json",
+				{
+					userPrompt: "alpha",
+					responseSequence: "query",
+					turnIndex: 2,
+					userTimestamp: 20,
+					promptEmbedding: [1, 0],
+				},
+			],
+		]);
+		const index = loadIndexSqliteMerged(roundsDir, { hostname: TEST_HOST });
+		expect(index.find((entry) => entry.filePath === "b.json:prompt")?.vector).toEqual([
+			Math.fround(0.1),
+			Math.fround(0.9),
+		]);
+		const candidates = poolCandidates(
+			{
+				query: "query.json",
+				prompt: "alpha",
+				promptEmbedding: [1, 0],
+				userTimestamp: 20,
+				expandedRounds: [],
+			},
+			{ index, rounds, seed: 1, cosineTopN: 2, keywordTopN: 0, cap: 1 },
+		);
+		expect(candidates).toEqual(["a.json"]);
+	});
+
 	it("defaults sessions to <corpus>/sessions and writes .local pool plus worksheet with excerpts", async () => {
 		const root = tmpDir();
 		const corpusDir = path.join(root, "snapshot-a");

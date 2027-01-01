@@ -12,8 +12,11 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { createRoundFilePath } from "../lib/hash.ts";
+import { expandIndexSqliteArtifact } from "../lib/index-sqlite-migrate.ts";
+import { encodeVectorBlob } from "../lib/index-sqlite-vector.ts";
 import { appendIndexRowsToSqlite } from "../lib/index-sqlite-write.ts";
 import type { RoundData } from "../lib/round-data.ts";
 import { loadSemblrConfig } from "../lib/semblr-config.ts";
@@ -217,6 +220,12 @@ describe("eval-retrieval hybrid tests", () => {
 	const testConfig = { ...loadSemblrConfig(), hybridSemanticWeight: 0.1 };
 
 	// claim: issue164-SC-3/per-mode-metrics-with-per-mode-n/by-mode-carries-one-entry-per-declared-mode-each-counted-by-its-evaluated-query-rows
+	// claim: issue-182-SC-5/3/hybrid-eval-full-row-reads-use-derived-vectors
+	// claim text: hybrid eval candidate identities and filtering use derived full rows
+	// claim: issue-182-SC-8/4/hybrid-eval-derived-order-remains-deterministic
+	// claim text: derived full-row values preserve hybrid eval ordering and per-mode outcomes
+	// claim: issue-182-BR-8/BVR-4/hybrid-eval-numeric-outcomes-are-rounding-only
+	// claim text: hybrid eval numeric outcomes retain accepted float32 rounding and round identity
 	it("SC-3: golden reports carry one by_mode entry per declared mode with that mode's evaluated query count", async () => {
 		const root = tmpDir();
 		const { corpusDir, roundsDir } = scaffold(root);
@@ -243,6 +252,17 @@ describe("eval-retrieval hybrid tests", () => {
 			row([1, 0.2], `${fileB}:prompt`),
 			row([1, 0.3], `${fileC}:prompt`),
 		]);
+		const artifact = path.join(roundsDir, "index.host-h.sqlite");
+		expandIndexSqliteArtifact(artifact);
+		const db = new DatabaseSync(artifact);
+		try {
+			db.prepare("UPDATE index_rows SET vector_blob = ? WHERE file_path = ?").run(
+				encodeVectorBlob([0, 0.3]),
+				`${fileA}:prompt`,
+			);
+		} finally {
+			db.close();
+		}
 		const goldenFile = writeGoldenLabels(root, [
 			{ query: fileA, prompt: roundA.userPrompt, mode: "similarity", labels: ["not-in-index.json"] },
 			{ query: fileB, prompt: roundB.userPrompt, mode: "similarity", labels: ["not-in-index.json"] },
@@ -264,6 +284,11 @@ describe("eval-retrieval hybrid tests", () => {
 		expect(Object.keys(result.by_mode).sort()).toEqual(["hybrid", "similarity"]);
 		expect(result.by_mode.similarity.per_query).toHaveLength(2);
 		expect(result.by_mode.hybrid.per_query).toHaveLength(1);
+		const derivedQuery = result.by_mode.similarity.per_query.find(
+			(entry: { query: string }) => entry.query === fileB,
+		);
+		expect(derivedQuery.top5[0].file).toBe(fileA);
+		expect(derivedQuery.top5[0].score).toBeCloseTo(0.2 * Math.fround(0.3), 12);
 	});
 
 	// claim: issue164-SC-1/hybrid-ranks-through-production-blend/bm25-of-the-raw-prompt-is-blended-into-collect-search-round-scores-at-the-configured-semantic-weight
