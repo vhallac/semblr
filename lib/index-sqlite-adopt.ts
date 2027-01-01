@@ -5,9 +5,14 @@ import { load } from "sqlite-vec";
 import { splitVectorIndexMetadata } from "./index-io.ts";
 import { LEGACY_INDEX_FILENAME } from "./index-shards.ts";
 import { metadataFromRow, ownSqliteArtifactPath } from "./index-sqlite.ts";
-import { encodeVectorBlob, hasVectorBlobColumn } from "./index-sqlite-vector.ts";
 import type { RecoveryLockAcquire } from "./index-sqlite-recovery.ts";
 import { discardCorruptArtifactGuarded, isOwnArtifactHealthy } from "./index-sqlite-recovery.ts";
+import {
+	assertVectorBlobSchema,
+	decodeVectorRow,
+	encodeVectorBlob,
+	hasVectorBlobColumn,
+} from "./index-sqlite-vector.ts";
 import type { IndexEntry } from "./index-storage.ts";
 
 /**
@@ -481,14 +486,21 @@ export function readOwnIndexSqlite(roundsDir: string, opts: AdoptAndConvertOptio
 	if (!fsImpl.existsSync(ownPath)) return [];
 	const db = new DatabaseSync(ownPath, { allowExtension: true, readOnly: true });
 	try {
-		const rows = db.prepare("SELECT file_path, model, vector, embedding_input_hash FROM index_rows").all() as Record<
-			string,
-			unknown
-		>[];
+		const columns = db.prepare("PRAGMA table_info(index_rows)").all() as Array<{
+			name?: unknown;
+			type?: unknown;
+			notnull?: unknown;
+		}>;
+		assertVectorBlobSchema(columns);
+		const hasVectorBlob = hasVectorBlobColumn(columns);
+		const vectorSelection = hasVectorBlob ? ", vector_blob" : "";
+		const rows = db
+			.prepare(`SELECT file_path, model, vector, embedding_input_hash${vectorSelection} FROM index_rows`)
+			.all() as Record<string, unknown>[];
 		return rows.map((row) => {
 			const entry: IndexEntry = {
 				...metadataFromRow(row),
-				vector: JSON.parse(String(row.vector)) as number[],
+				vector: decodeVectorRow(row, hasVectorBlob),
 			};
 			const hash = row.embedding_input_hash;
 			if (typeof hash === "string" && hash !== "") entry.embeddingInputHash = hash;

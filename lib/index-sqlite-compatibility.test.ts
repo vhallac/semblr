@@ -10,8 +10,7 @@ import {
 	queryIndexSqlite,
 	queryIndexSqliteRounds,
 } from "./index-sqlite-query.ts";
-import { decodeVectorBlob, encodeVectorBlob } from "./index-sqlite-vector.ts";
-import { appendIndexRowsToSqlite } from "./index-sqlite-write.ts";
+import { appendIndexRowsToSqlite, readIndexSqliteRows } from "./index-sqlite-write.ts";
 
 const HOST = "host-a";
 const FOREIGN_HOST = "host-b";
@@ -81,7 +80,7 @@ function updateDerived(host: string, filePath: string, blob: Uint8Array | null):
 
 describe("Issue #181/#182 mixed-schema compatibility", () => {
 	// claim: issue-181-SC-6/4/mixed-old-expanded-artifacts-use-current-json
-	// claim text: old and expanded artifacts retain current original payloads for full-row reads; legacy round reads remain JSON
+	// claim text: legacy JSON-only artifacts retain current original payloads for full-row reads
 	// claim: issue-182-SC-3/3/derived-row-reads-are-authoritative
 	// claim text: row-ranked consumers use required derived vectors without changing accepted ordering
 	// scenario: Scenario: Row, round, and full-row parity stay within accepted bounds
@@ -100,7 +99,11 @@ describe("Issue #181/#182 mixed-schema compatibility", () => {
 	//   Given identical copies of the named parity fixture
 	//   When admitted row vectors are compared
 	//   Then every nonempty cosine pair differs by at most 0.00001
-	it("uses derived row and round vectors while retaining JSON full-row compatibility", () => {
+	// claim: issue-182-SC-5/3/full-row-reads-use-required-derived-vectors
+	// claim text: merged and own full-row reads use derived vectors without changing identities or metadata
+	// claim: issue-182-BR-8/BVR-4/full-row-parity-is-rounding-only
+	// claim text: full-row identities and metadata match and vectors differ only by accepted float32 rounding
+	it("uses derived row, round, and full-row vectors while retaining legacy JSON compatibility", () => {
 		appendHost(HOST, [{ filePath: "rounds/old.json:prompt", vector: [1, 0], model: "m" }]);
 		appendHost(FOREIGN_HOST, [
 			{ filePath: "rounds/expanded.json:prompt", vector: [0.8, 0.6], model: "m" },
@@ -128,13 +131,13 @@ describe("Issue #181/#182 mixed-schema compatibility", () => {
 		const merged = loadIndexSqliteMerged(tempDir, { hostname: HOST });
 		expect(merged.map((entry) => [entry.filePath, entry.vector])).toEqual([
 			["rounds/old.json:prompt", [1, 0]],
-			["rounds/expanded.json:prompt", [0.8, 0.6]],
+			["rounds/expanded.json:prompt", [Math.fround(0.8), Math.fround(0.6)]],
 			["rounds/expanded.json:response", [0, 1]],
 		]);
 		const foreign = loadForeignIndexSqlite(tempDir, { hostname: HOST });
 		expect(foreign).toHaveLength(1);
 		expect(foreign[0]?.entries.map((entry) => entry.vector)).toEqual([
-			[0.8, 0.6],
+			[Math.fround(0.8), Math.fround(0.6)],
 			[0, 1],
 		]);
 	});
@@ -181,25 +184,18 @@ describe("Issue #181/#182 mixed-schema compatibility", () => {
 		expect(hasBlobColumn(HOST)).toBe(false);
 	});
 
-	// claim: issue-181-EXT-10/E4b/pre-expand-json-write-remains-readable-and-stale
-	// claim text: a pre-expand JSON-only write remains readable through full-row reads and its stale or missing derived value is detectable
-	it("keeps stale or missing derived values detectable for JSON full-row reads", () => {
-		appendHost(HOST, [
-			{ filePath: "rounds/stale.json:prompt", vector: [1, 0], model: "m" },
-			{ filePath: "rounds/missing.json:prompt", vector: [0, 1], model: "missing" },
-		]);
+	// claim: issue-182-EXT-6/E3a/missing-required-derived-full-row-fails
+	// claim text: full-row reads fail without JSON fallback when a required derived value is missing
+	// claim: issue-182-EXT-8/E3a/malformed-required-derived-full-row-fails
+	// claim text: full-row reads fail without JSON fallback when a required derived value is malformed
+	it("fails full-row reads for missing or malformed required derived values", () => {
+		appendHost(HOST, [{ filePath: "rounds/full-row.json:prompt", vector: [1, 0], model: "m" }]);
 		expandHost(HOST);
-		updateDerived(HOST, "rounds/stale.json:prompt", encodeVectorBlob([0, 1]));
-		updateDerived(HOST, "rounds/missing.json:prompt", null);
+		updateDerived(HOST, "rounds/full-row.json:prompt", null);
+		expect(() => readIndexSqliteRows(artifact(HOST))).toThrow(/missing required vector_blob/);
 
-		const staleBlob = storedDerived(HOST, "rounds/stale.json:prompt");
-		expect(staleBlob).not.toBeNull();
-		expect(decodeVectorBlob(staleBlob ?? new Uint8Array())).toEqual([0, 1]);
-		expect(storedDerived(HOST, "rounds/missing.json:prompt")).toBeNull();
-
-		const merged = loadIndexSqliteMerged(tempDir, { hostname: HOST });
-		expect(merged.find((entry) => entry.filePath === "rounds/stale.json:prompt")?.vector).toEqual([1, 0]);
-		expect(merged.find((entry) => entry.filePath === "rounds/missing.json:prompt")?.vector).toEqual([0, 1]);
+		updateDerived(HOST, "rounds/full-row.json:prompt", new Uint8Array([0, 0, 0]));
+		expect(() => readIndexSqliteRows(artifact(HOST))).toThrow(/vector_blob/);
 	});
 
 	// claim: issue-182-EXT-6/E3a/missing-required-derived-row-fails

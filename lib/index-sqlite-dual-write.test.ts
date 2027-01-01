@@ -95,6 +95,10 @@ function writeImportMarker(root: string): void {
 }
 
 describe("issue-181 compatible dual-write paths", () => {
+	// claim: issue-182-SC-6/3/own-artifacts-dual-write-transactionally
+	// claim text: own artifacts commit original JSON and derived BLOBs in one transaction
+	// claim: issue-182-BR-3/BVR-1/metadata-hashes-and-markers-are-preserved
+	// claim text: rewrite, adoption, and recovery preserve metadata, hashes, and import markers
 	// claim: issue-181-SC-5/4/dual-writes-rewrite-adoption-and-recovery-through-an-expanded-own-artifact
 	// claim text: Expanded own artifacts retain original payloads, metadata, import markers, and required preserved rows while every affected row has its derived representation.
 	// scenario: Scenario: Rewrite, adopt, or recover through an expanded own artifact

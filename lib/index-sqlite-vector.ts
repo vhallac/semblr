@@ -2,9 +2,9 @@
  * Shared codec and schema primitives for SQLite index vectors.
  *
  * Issue #181 stores the original vector as JSON and, on expanded artifacts,
- * also stores a derived little-endian float32 BLOB. Production reads remain
- * JSON-authoritative during the compatibility stage; this module only provides
- * the shared representation and schema rules used by migration and write code.
+ * also stores a derived little-endian float32 BLOB. Read paths select the derived
+ * representation for expanded artifacts and retain JSON decoding for legacy
+ * JSON-only artifacts; this module provides the shared representation and schema rules.
  */
 
 export interface SqliteColumnInfo {
@@ -25,11 +25,7 @@ export function hasVectorBlobColumn(columns: readonly SqliteColumnInfo[]): boole
 
 /** Whether a vector_blob column has the required nullable BLOB shape. */
 export function isVectorBlobSchema(column: SqliteColumnInfo | undefined): boolean {
-	return (
-		column !== undefined &&
-		String(column.type).toUpperCase() === "BLOB" &&
-		Number(column.notnull) === 0
-	);
+	return column !== undefined && String(column.type).toUpperCase() === "BLOB" && Number(column.notnull) === 0;
 }
 
 /** Reject an invalid derived-vector column while allowing an old JSON-only schema. */
@@ -88,4 +84,12 @@ export function vectorBlobFromValue(value: unknown): Uint8Array | null {
 	if (value instanceof Uint8Array) return value;
 	if (value instanceof ArrayBuffer) return new Uint8Array(value);
 	throw new Error("malformed vector_blob: expected bytes or NULL");
+}
+
+/** Decode a full-row vector using the artifact's schema-selected representation. */
+export function decodeVectorRow(row: { vector?: unknown; vector_blob?: unknown }, hasVectorBlob: boolean): number[] {
+	if (!hasVectorBlob) return parseVectorJson(row.vector);
+	const blob = vectorBlobFromValue(row.vector_blob);
+	if (blob === null) throw new Error("missing required vector_blob");
+	return decodeVectorBlob(blob);
 }
