@@ -8,6 +8,7 @@ import { verifyMigration } from "../scripts/migrate.ts";
 import {
 	expandIndexSqliteArtifact,
 	framedFingerprint,
+	rollbackIndexSqliteArtifact,
 	snapshotFingerprint,
 	verifyIndexSqliteBackfill,
 } from "./index-sqlite-migrate.ts";
@@ -316,8 +317,34 @@ describe("compatible SQLite BLOB expansion", () => {
 		expect(verification.errors).toEqual([]);
 	});
 
+	// claim: issue-182-SC-2/2/rollback-derivative-restores-json-only-schema
+	// claim text: rollback rehearsal removes only the derived column on a derivative while retaining original rows, rowids, metadata, and markers
+	it("rolls back a derivative to JSON-only media without changing original rows or markers", () => {
+		const filePath = path.join(tempDir(), "rollback.sqlite");
+		createArtifact(
+			filePath,
+			[
+				{ filePath: "a", vector: "[1]", blob: bytes("0000803f") },
+				{ filePath: "b", vector: "[]", blob: new Uint8Array() },
+			],
+			true,
+		);
+		const before = rowSnapshot(filePath);
+		const beforeMarker = importMarker(filePath);
+
+		expect(rollbackIndexSqliteArtifact(filePath)).toMatchObject({ rolledBack: true, retries: 0 });
+		expect(blobColumn(filePath)).toBeUndefined();
+		expect(rowSnapshot(filePath)).toEqual(before);
+		expect(importMarker(filePath)).toEqual(beforeMarker);
+
+		const rolledBackBytes = fs.readFileSync(filePath);
+		expect(rollbackIndexSqliteArtifact(filePath)).toMatchObject({ rolledBack: false, retries: 0 });
+		expect(fs.readFileSync(filePath)).toEqual(rolledBackBytes);
+	});
+
 	// claim: issue-181-EXT-2/E2a/malformed-nonempty-vector-rolls-back-completely
 	// claim text: a malformed nonempty vector rolls back the schema and every derived update without changing the source
+
 	it("rolls back the schema and every derived update for a malformed nonempty vector", () => {
 		const filePath = path.join(tempDir(), "malformed.sqlite");
 		createArtifact(filePath, [

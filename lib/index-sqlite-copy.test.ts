@@ -111,6 +111,8 @@ describe("consistent SQLite derivative copying", () => {
 		}
 	});
 
+	// claim: issue-182-EXT-4/E2a/source-change-during-copy-aborts-without-live-changes
+	// claim text: a source change during WAL-inclusive copying aborts and removes the derivative without modifying the source
 	// claim: issue-181-EXT-1/E1a/aborts-and-removes-the-derivative-when-the-source-changes-during-copying
 	// claim text: a source change during copying aborts without leaving a derivative or modifying the source
 	// scenario: Scenario: Abort when derivative copying is unsafe
@@ -143,6 +145,8 @@ describe("consistent SQLite derivative copying", () => {
 		}
 	});
 
+	// claim: issue-182-EXT-4/E2a/busy-source-aborts-without-live-changes
+	// claim text: a busy source aborts the rehearsal copy without leaving a derivative or changing the source
 	// claim: issue-181-EXT-1/E1a/aborts-a-busy-source-without-leaving-a-derivative
 	// claim text: a busy source aborts without leaving a derivative or modifying the source
 	// scenario: Scenario: Abort when derivative copying is unsafe
@@ -169,6 +173,8 @@ describe("consistent SQLite derivative copying", () => {
 		}
 	});
 
+	// claim: issue-182-EXT-4/E2a/backup-failure-aborts-without-live-changes
+	// claim text: a backup copy failure aborts and requests a fresh derivative without modifying the source
 	// claim: issue-181-EXT-1/E1a/aborts-a-copy-failure-and-requests-a-fresh-derivative
 	// claim text: a copy failure aborts and requests a fresh derivative without modifying the source
 	// scenario: Scenario: Abort when derivative copying is unsafe

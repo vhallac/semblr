@@ -29,6 +29,21 @@ export interface ExpandIndexSqliteResult {
 	retries: number;
 }
 
+/** Options for an explicitly requested derivative rollback. */
+export interface RollbackIndexSqliteOptions {
+	/** SQLite busy timeout in milliseconds. */
+	busyTimeoutMs?: number;
+}
+
+/** Outcome of one derivative-only rollback attempt. */
+export interface RollbackIndexSqliteResult {
+	artifactPath: string;
+	/** Whether the derived column was removed from this derivative. */
+	rolledBack: boolean;
+	/** Number of snapshot/contention retries before the returned outcome. */
+	retries: number;
+}
+
 /** Read-only verification of every derived value in one SQLite artifact. */
 export interface IndexSqliteBackfillVerification {
 	artifactPath: string;
@@ -384,4 +399,56 @@ export function expandIndexSqliteArtifact(
 		}
 	}
 	throw new Error(`SQLite expansion did not stabilize after ${MAX_ATTEMPTS} attempts`);
+}
+
+/**
+ * Restore the JSON-only #181 schema on an explicitly selected derivative.
+ * Original JSON values, metadata, markers, and rowids are retained; the live
+ * source is never opened by this operation unless the caller explicitly passes
+ * it, so migration callers must continue to enforce derivative disjointness.
+ */
+export function rollbackIndexSqliteArtifact(
+	artifactPath: string,
+	options: RollbackIndexSqliteOptions = {},
+): RollbackIndexSqliteResult {
+	if (!fs.existsSync(artifactPath)) throw new Error(`SQLite artifact does not exist: ${artifactPath}`);
+	const busyTimeoutMs = options.busyTimeoutMs ?? DEFAULT_BUSY_TIMEOUT_MS;
+	let retries = 0;
+
+	for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+		const snapshot = readSnapshotFromPath(artifactPath, busyTimeoutMs);
+		const db = new DatabaseSync(artifactPath);
+		let transaction = false;
+		try {
+			db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
+			db.exec("BEGIN IMMEDIATE");
+			transaction = true;
+			const fresh = readSnapshot(db);
+			if (fresh.fingerprint !== snapshot.fingerprint) {
+				db.exec("ROLLBACK");
+				transaction = false;
+				retries++;
+				continue;
+			}
+			if (!fresh.hasVectorBlob) {
+				db.exec("ROLLBACK");
+				transaction = false;
+				return { artifactPath, rolledBack: false, retries };
+			}
+			db.exec("ALTER TABLE index_rows DROP COLUMN vector_blob");
+			db.exec("COMMIT");
+			transaction = false;
+			return { artifactPath, rolledBack: true, retries };
+		} catch (error) {
+			if (transaction) rollbackQuietly(db);
+			if (isBusyError(error) && attempt + 1 < MAX_ATTEMPTS) {
+				retries++;
+				continue;
+			}
+			throw error;
+		} finally {
+			closeQuietly(db);
+		}
+	}
+	throw new Error(`SQLite rollback did not stabilize after ${MAX_ATTEMPTS} attempts`);
 }
