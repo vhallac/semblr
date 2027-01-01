@@ -173,7 +173,7 @@ export async function runDigestSession(options: DigestSessionOptions = {}): Prom
 		// Refresh existing set after potential deletions — the merged shard
 		// view, so a round another host embedded is not embedded twice.
 		const freshExisting = new Set(
-			index.readMergedEntries().map((e) => path.basename(indexRoundFileFromPath(e.filePath))),
+			index.readMergedMetadata().map((e) => path.basename(indexRoundFileFromPath(e.filePath))),
 		);
 		if (freshExisting.has(roundFile)) {
 			skipped++;
@@ -216,7 +216,7 @@ export async function runDigestSession(options: DigestSessionOptions = {}): Prom
 	}
 
 	out.log(`\n✅ Done. ${embedded} new rounds embedded, ${skipped} already in index.`);
-	out.log(`   Index: ${index.ownArtifactPath} (${index.readMergedEntries().length} vectors)`);
+	out.log(`   Index: ${index.ownArtifactPath} (${index.readMergedMetadata().length} vectors)`);
 	return 0;
 }
 

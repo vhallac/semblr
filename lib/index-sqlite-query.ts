@@ -484,6 +484,63 @@ export function loadForeignIndexSqlite(
 	return result;
 }
 
+/** One foreign SQLite artifact with metadata-only rows. */
+export interface ForeignIndexMetadataArtifact {
+	/** Absolute path of the foreign artifact. */
+	path: string;
+	/** Basename of the artifact. */
+	name: string;
+	/** Metadata rows; no vector payload is selected or decoded. */
+	entries: IndexEntryMetadata[];
+}
+
+/**
+ * Metadata-only foreign read for reference probes and backlog descriptions.
+ * Artifact discovery, ordering, schema checks, read-only opens, and corrupt
+ * artifact warnings match {@link loadForeignIndexSqlite}; only file path and
+ * model columns are fetched.
+ */
+export function loadForeignIndexSqliteMetadata(
+	roundsDir: string,
+	opts: QuerySqliteIndexBaseOptions = {},
+): ForeignIndexMetadataArtifact[] {
+	const warn = opts.warn ?? console.warn;
+	const fsImpl = opts.fsImpl ?? fs;
+	const { artifacts } = resolveIndexArtifacts(roundsDir, {
+		configuredHostId: opts.configuredHostId,
+		hostname: opts.hostname,
+		fsImpl,
+	});
+	const foreign = artifacts
+		.filter((artifact) => artifact.ownership === "foreign")
+		.sort((a, b) => a.name.localeCompare(b.name));
+	const result: ForeignIndexMetadataArtifact[] = [];
+	for (const artifact of foreign) {
+		if (!fsImpl.existsSync(artifact.path)) continue;
+		try {
+			const db = new DatabaseSync(artifact.path, { allowExtension: true, readOnly: true });
+			try {
+				const columns = db.prepare("PRAGMA table_info(index_rows)").all() as Array<{
+					name?: unknown;
+					type?: unknown;
+					notnull?: unknown;
+				}>;
+				assertVectorBlobSchema(columns);
+				const rows = db.prepare("SELECT file_path, model FROM index_rows ORDER BY rowid").all() as Array<{
+					file_path: unknown;
+					model: unknown;
+				}>;
+				result.push({ path: artifact.path, name: artifact.name, entries: rows.map(metadataFromRow) });
+			} finally {
+				db.close();
+			}
+		} catch (err) {
+			warn(`Skipping corrupt index artifact ${artifact.path}: ${err instanceof Error ? err.message : String(err)}`);
+		}
+	}
+	return result;
+}
+
 /**
  * Foreign SQLite artifacts that still hold a row for `filename` (own and
  * legacy excluded) — the DB form of the CSV shard's
@@ -496,7 +553,7 @@ export function foreignSqliteShardsReferencing(
 	opts: QuerySqliteIndexBaseOptions = {},
 ): string[] {
 	const base = filename.split(path.sep).pop() ?? filename;
-	return loadForeignIndexSqlite(roundsDir, opts)
+	return loadForeignIndexSqliteMetadata(roundsDir, opts)
 		.filter((artifact) =>
 			artifact.entries.some((entry) => path.basename(indexRoundFileFromPath(entry.filePath)) === base),
 		)

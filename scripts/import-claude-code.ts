@@ -22,7 +22,7 @@ import { type ClaudeRound, claudeRoundFileName, parseClaudeCodeJsonl } from "../
 import { type EmbeddingModelRegistry, embedText, normalize } from "../lib/embed.ts";
 import { indexRoundFileFromPath } from "../lib/index-io.ts";
 import { ensureOwnIndexArtifact } from "../lib/index-sqlite-adopt.ts";
-import { loadIndexSqliteMerged } from "../lib/index-sqlite-query.ts";
+import { loadIndexSqliteMergedMetadata } from "../lib/index-sqlite-query.ts";
 import {
 	resolveScriptApiKey,
 	resolveScriptConfig,
@@ -128,7 +128,7 @@ export async function runImportClaudeCode(options: ImportClaudeCodeOptions = {})
 	// script's own appends (now SQLite rows via the appendRow seam) must be
 	// visible to it, or a re-import re-embeds everything.
 	const indexed = new Set(
-		loadIndexSqliteMerged(index.shardRoot, { configuredHostId: config.hostId }).map((entry) =>
+		loadIndexSqliteMergedMetadata(index.shardRoot, { configuredHostId: config.hostId }).map((entry) =>
 			path.basename(indexRoundFileFromPath(entry.filePath)),
 		),
 	);
@@ -206,7 +206,7 @@ export async function runImportClaudeCode(options: ImportClaudeCodeOptions = {})
 	const started = Date.now();
 	await Promise.all(workers);
 	const elapsed = ((Date.now() - started) / 1000).toFixed(1);
-	const vectors = index.readMergedEntries().length;
+	const vectors = index.readMergedMetadata().length;
 	const roundFiles = f.existsSync(roundsDir)
 		? f.readdirSync(roundsDir).filter((rf) => rf.endsWith(".json")).length
 		: 0;

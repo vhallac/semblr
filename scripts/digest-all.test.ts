@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { LEGACY_BM25_FILENAME, loadBm25Index, ownBm25IndexPath } from "../lib/bm25-index.ts";
 import { computeContentHash } from "../lib/hash.ts";
 import { ownSqliteArtifactPath } from "../lib/index-sqlite.ts";
+import { expandIndexSqliteArtifact } from "../lib/index-sqlite-migrate.ts";
 import {
 	appendIndexRowsToSqlite,
 	countIndexSqliteRows,
@@ -1350,6 +1351,12 @@ describe("digest-all script", () => {
 		expect(logs.stdout.join("\n")).toContain("0 swept from rounds dir");
 	});
 
+	// claim: issue-182-SC-5/3/digest-full-row-healing-uses-derived-vectors
+	// claim text: digest sweep healing reuses derived vectors without changing row identity or metadata
+	// claim: issue-182-SC-8/4/digest-sweep-row-order-and-identities-remain-unchanged
+	// claim text: digest sweep healing leaves existing row order and identities unchanged
+	// claim: issue-182-BR-3/BVR-1/digest-healing-preserves-metadata-hashes-and-markers
+	// claim text: digest sweep healing preserves row hashes and the existing round marker state
 	it("sweep heals a marker-less round that already has rows, reusing the :response vector without embedding", async () => {
 		const root = tmpDir();
 		const sessionsDir = tmpDir();
@@ -1367,9 +1374,27 @@ describe("digest-all script", () => {
 		);
 		appendIndexRowsToSqlite(roundsDir, [
 			{ filePath: `${roundFile}:prompt`, vector: [0.25, 0.5], model: "openai/text-embedding-3-small" },
-			{ filePath: `${roundFile}:response`, vector: [0.75, 0.125], model: "openai/text-embedding-3-small" },
+			{
+				filePath: `${roundFile}:response`,
+				vector: [0.75, 0.125],
+				model: "openai/text-embedding-3-small",
+				embeddingInputHash: "response-hash",
+			},
 		]);
+		expect(expandIndexSqliteArtifact(indexPath).schemaAdded).toBe(true);
+		const db = new DatabaseSync(indexPath);
+		try {
+			db.prepare("UPDATE index_rows SET vector = ? WHERE file_path = ?").run(
+				JSON.stringify([9, 9]),
+				`${roundFile}:response`,
+			);
+		} finally {
+			db.close();
+		}
 		const rowsBefore = readIndexSqliteRows(indexPath);
+		expect(rowsBefore.find((entry) => entry.filePath === `${roundFile}:response`)?.embeddingInputHash).toBe(
+			"response-hash",
+		);
 
 		const fetchImpl = vi.fn(async () => new Response("should not be called")) as typeof fetch;
 		const logs = logger();

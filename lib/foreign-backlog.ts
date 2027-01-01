@@ -3,7 +3,7 @@ import * as path from "node:path";
 import { indexRoundFileFromPath } from "./index-io.ts";
 import { FOREIGN_BACKLOG_FILENAME } from "./index-shards.ts";
 import type { IndexSqliteFs } from "./index-sqlite.ts";
-import { loadForeignIndexSqlite } from "./index-sqlite-query.ts";
+import { loadForeignIndexSqliteMetadata } from "./index-sqlite-query.ts";
 import { acquireIndexLock } from "./index-storage.ts";
 
 /**
@@ -123,13 +123,13 @@ export interface DescribeForeignSqliteOptions {
  * backlog payload of a SQLite-store rewrite. Own and legacy artifacts are
  * excluded (the own artifact was just rewritten; legacy CSV shards are not
  * foreign SQLite work). Corrupt foreign artifacts are skipped by
- * {@link loadForeignIndexSqlite}'s warning path.
+ * {@link loadForeignIndexSqliteMetadata}'s warning path.
  */
 export function describeForeignIndexArtifacts(
 	shardRoot: string,
 	opts: DescribeForeignSqliteOptions = {},
 ): ForeignShardDescription[] {
-	return loadForeignIndexSqlite(shardRoot, {
+	return loadForeignIndexSqliteMetadata(shardRoot, {
 		configuredHostId: opts.configuredHostId,
 		hostname: opts.hostname,
 		fsImpl: opts.fsImpl,

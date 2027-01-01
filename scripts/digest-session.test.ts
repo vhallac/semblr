@@ -7,6 +7,7 @@ import { loadBm25Index, ownBm25IndexPath } from "../lib/bm25-index.ts";
 import { computeContentHash } from "../lib/hash.ts";
 import { encodeVectorIndexLine } from "../lib/index-io.ts";
 import { ownSqliteArtifactPath } from "../lib/index-sqlite.ts";
+import { expandIndexSqliteArtifact } from "../lib/index-sqlite-migrate.ts";
 import { appendIndexRowToSqlite, countIndexSqliteRows, readIndexSqliteRows } from "../lib/index-sqlite-write.ts";
 import { hashEmbeddingInput } from "../lib/round-capture.ts";
 import { embed, isMainModule, normalize, runDigestSession } from "./digest-session.ts";
@@ -138,6 +139,41 @@ describe("digest-session script", () => {
 
 		expect(secondFetch).not.toHaveBeenCalled();
 		expect(countIndexSqliteRows(indexPath)).toBe(2);
+	});
+
+	// claim: issue-182-SC-8/4/digest-session-metadata-skip-preserves-idempotency
+	// claim text: digest-session metadata skip probes retain already-indexed behavior without reading vectors
+	// claim: issue-182-BR-3/BVR-1/digest-session-metadata-preserves-round-identity
+	// claim text: metadata skip and count probes retain round file identity and model metadata
+	it("uses metadata-only skip and count probes when a derived payload is missing", async () => {
+		const root = tmpDir();
+		const sessionFile = path.join(root, "session.jsonl");
+		const roundsDir = path.join(root, "rounds");
+		writeSession(sessionFile, "metadata probe prompt", "metadata probe response");
+		const roundFile = `${computeContentHash("metadata probe prompt", "metadata probe response", [])}.json`;
+		const indexPath = ownSqliteArtifactPath(roundsDir);
+		appendIndexRowToSqlite(roundsDir, {
+			filePath: `${roundFile}:prompt`,
+			vector: [1],
+			model: "openai/text-embedding-3-small",
+		});
+		expect(expandIndexSqliteArtifact(indexPath).schemaAdded).toBe(true);
+		const db = new DatabaseSync(indexPath);
+		try {
+			db.prepare("UPDATE index_rows SET vector_blob = NULL WHERE file_path = ?").run(`${roundFile}:prompt`);
+		} finally {
+			db.close();
+		}
+		const logs = logger();
+		const fetchImpl = vi.fn(async () => new Response("should not be called")) as typeof fetch;
+
+		await expect(
+			runDigestSession({ sessionFile, roundsDir, apiKey: "key", fetchImpl, stdout: logs.out, stderr: logs.err }),
+		).resolves.toBe(0);
+
+		expect(fetchImpl).not.toHaveBeenCalled();
+		expect(logs.stdout.join("\n")).toContain("0 new rounds embedded, 1 already in index");
+		expect(logs.stdout.join("\n")).toContain("1 vectors");
 	});
 
 	it("uses shared config for script rounds dir, embedding endpoint, model, and clipping", async () => {
