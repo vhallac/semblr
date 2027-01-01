@@ -665,15 +665,22 @@ function roundGroupBranches(
 ): Array<{ sql: string; args: unknown[] }> {
 	const { sql: modelPredicate, args: modelArgs } = modelPredicateSql(model, fallbackModel);
 	const scopeArgs = opts.scopeRoundFiles ? [...opts.scopeRoundFiles] : [];
+	const queryVectorJson = JSON.stringify(queryVector);
+	const queryVectorBlob = encodeVectorBlob(queryVector);
 	// The scope filter runs in the final SELECT (on the derived round key),
 	// never in `cand` — filtering candidates before the merge-key dedupe
 	// would resurrect duplicate rows the dedupe is meant to drop.
 
-	return schemas.map(({ name, order }) => {
+	return schemas.map(({ name, order, hasVectorBlob }) => {
+		const vectorGuard = hasVectorBlob ? DERIVED_DIMENSION_GUARD : DIMENSION_GUARD;
+		const vectorSelection = hasVectorBlob
+			? "vector_blob AS vector, 1 AS vector_derived"
+			: "vector, 0 AS vector_derived";
+		const queryVectorValue = hasVectorBlob ? queryVectorBlob : queryVectorJson;
 		const sql = `WITH cand AS (
-			SELECT file_path, model, vector, embedding_input_hash, rowid AS src_rowid
+			SELECT file_path, model, ${vectorSelection}, embedding_input_hash, rowid AS src_rowid
 			FROM "${name}".index_rows
-			WHERE ${modelPredicate} AND ${DIMENSION_GUARD}
+			WHERE ${modelPredicate} AND ${vectorGuard}
 		), ranked AS (
 			SELECT *, row_number() OVER (
 				PARTITION BY merge_key(file_path, model) ORDER BY src_rowid
@@ -683,7 +690,7 @@ function roundGroupBranches(
 			) AS best_rn
 			FROM cand
 		)
-		SELECT ${ROUND_KEY_SELECT}, file_path, model, vector, embedding_input_hash, dist, ${order} AS src_order, src_rowid
+		SELECT ${ROUND_KEY_SELECT}, file_path, model, vector, vector_derived, embedding_input_hash, dist, ${order} AS src_order, src_rowid
 		FROM (
 			SELECT *, vec_distance_cosine(?, vector) AS dist FROM ranked
 		)
@@ -693,14 +700,7 @@ function roundGroupBranches(
 		LIMIT ?`;
 		return {
 			sql,
-			args: [
-				...modelArgs,
-				queryVector.length,
-				JSON.stringify(queryVector),
-				JSON.stringify(queryVector),
-				...scopeArgs,
-				opts.limit,
-			],
+			args: [...modelArgs, queryVector.length, queryVectorValue, queryVectorValue, ...scopeArgs, opts.limit],
 		};
 	});
 }

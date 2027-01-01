@@ -81,7 +81,7 @@ function updateDerived(host: string, filePath: string, blob: Uint8Array | null):
 
 describe("Issue #181/#182 mixed-schema compatibility", () => {
 	// claim: issue-181-SC-6/4/mixed-old-expanded-artifacts-use-current-json
-	// claim text: old and expanded artifacts retain current original payloads for round and full-row reads
+	// claim text: old and expanded artifacts retain current original payloads for full-row reads; legacy round reads remain JSON
 	// claim: issue-182-SC-3/3/derived-row-reads-are-authoritative
 	// claim text: row-ranked consumers use required derived vectors without changing accepted ordering
 	// scenario: Scenario: Row, round, and full-row parity stay within accepted bounds
@@ -100,7 +100,7 @@ describe("Issue #181/#182 mixed-schema compatibility", () => {
 	//   Given identical copies of the named parity fixture
 	//   When admitted row vectors are compared
 	//   Then every nonempty cosine pair differs by at most 0.00001
-	it("uses derived row vectors while retaining JSON round and full-row compatibility", () => {
+	it("uses derived row and round vectors while retaining JSON full-row compatibility", () => {
 		appendHost(HOST, [{ filePath: "rounds/old.json:prompt", vector: [1, 0], model: "m" }]);
 		appendHost(FOREIGN_HOST, [
 			{ filePath: "rounds/expanded.json:prompt", vector: [0.8, 0.6], model: "m" },
@@ -123,7 +123,7 @@ describe("Issue #181/#182 mixed-schema compatibility", () => {
 			limit: 10,
 		});
 		expect(rounds.map((round) => round.roundFile)).toEqual(["rounds/old.json", "rounds/expanded.json"]);
-		expect(rounds[1]?.entry.vector).toEqual([0.8, 0.6]);
+		expect(rounds[1]?.entry.vector).toEqual([Math.fround(0.8), Math.fround(0.6)]);
 
 		const merged = loadIndexSqliteMerged(tempDir, { hostname: HOST });
 		expect(merged.map((entry) => [entry.filePath, entry.vector])).toEqual([
@@ -230,6 +230,38 @@ describe("Issue #181/#182 mixed-schema compatibility", () => {
 		updateDerived(HOST, "rounds/malformed-row.json:prompt", new Uint8Array([0, 0, 0]));
 
 		expect(() => queryIndexSqlite(tempDir, new Map([["m", [1, 0]]]), { hostname: HOST, limit: 10 })).toThrow(
+			/divisible by 4|vector_blob/i,
+		);
+	});
+
+	// claim: issue-182-EXT-6/E3a/missing-required-derived-round-fails
+	// claim text: a missing required derived value fails the round read without fallback
+	// scenario: Scenario: Missing derived values block cutover without fallback
+	//   Given an original vector is present but its required derived value is missing
+	//   When a required round read runs
+	//   Then the read fails and no result is served through silent fallback
+	it("fails a round read when a required derived value is missing", () => {
+		appendHost(HOST, [{ filePath: "rounds/missing-round.json:prompt", vector: [1, 0], model: "m" }]);
+		expandHost(HOST);
+		updateDerived(HOST, "rounds/missing-round.json:prompt", null);
+
+		expect(() => queryIndexSqliteRounds(tempDir, new Map([["m", [1, 0]]]), { hostname: HOST, limit: 10 })).toThrow(
+			/NULL|vector_blob/i,
+		);
+	});
+
+	// claim: issue-182-EXT-8/E3a/malformed-required-derived-round-fails
+	// claim text: a malformed required derived value fails the round read without fallback
+	// scenario: Scenario: Malformed derived values abort atomically
+	//   Given a required nonempty derived value has an invalid byte length
+	//   When a required round read runs
+	//   Then the read fails and no result is served through silent fallback
+	it("fails a round read when a required derived value is malformed", () => {
+		appendHost(HOST, [{ filePath: "rounds/malformed-round.json:prompt", vector: [1, 0], model: "m" }]);
+		expandHost(HOST);
+		updateDerived(HOST, "rounds/malformed-round.json:prompt", new Uint8Array([0, 0, 0]));
+
+		expect(() => queryIndexSqliteRounds(tempDir, new Map([["m", [1, 0]]]), { hostname: HOST, limit: 10 })).toThrow(
 			/divisible by 4|vector_blob/i,
 		);
 	});
