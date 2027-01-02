@@ -3,6 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { StatementSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { expandIndexSqliteArtifact } from "./index-sqlite-migrate.ts";
 import {
 	countIndexedRoundsSqlite,
 	distinctIndexModelsSqlite,
@@ -34,6 +35,10 @@ function appendHost(host: string, rows: Array<{ filePath: string; vector: number
 		rows.map((row) => ({ ...row })),
 		{ hostname: host },
 	);
+}
+
+function expandHost(host: string): void {
+	expect(expandIndexSqliteArtifact(path.join(tempDir, `index.${host}.sqlite`)).schemaAdded).toBe(true);
 }
 
 function readBytes(filePath: string): Buffer {
@@ -212,12 +217,20 @@ describe("queryIndexSqlite — per-model behavior across mismatched shards (EXT-
 });
 
 describe("queryIndexSqlite — merged-read dedupe (issue #149, OI-4)", () => {
+	// claim: issue-182-SC-8/4/derived-row-dedupe-order-and-limit-rules-remain-unchanged
+	// claim text: row-ranked filters, dedupe, limits, and deterministic tie-breaks remain unchanged with derived vectors
+	// scenario: Scenario: Row, round, and full-row parity stay within accepted bounds
+	//   Given identical query vectors, model filters, dedupe, limits, and tie-breaks
+	//   When row-ranked reads run on derived artifacts
+	//   Then ordered outcomes retain the named filter, dedupe, limit, and tie-break rules
 	it("returns a round embedded by two hosts once, first artifact in sorted order winning", () => {
 		// Same labeled row in both artifacts with different vectors; the
 		// artifact sorting first (index.hosta.sqlite) is the winner, exactly
 		// as the CSV path's dedupe-then-score reads the merged shard set.
 		appendHost("hosta", [{ filePath: "dup.json:prompt", vector: [1, 0, 0], model: "alpha" }]);
 		appendHost("hostb", [{ filePath: "dup.json:prompt", vector: [0.6, 0.8, 0], model: "alpha" }]);
+		expandHost("hosta");
+		expandHost("hostb");
 
 		const results = queryIndexSqlite(tempDir, new Map([["alpha", [1, 0, 0]]]), {
 			limit: 5,

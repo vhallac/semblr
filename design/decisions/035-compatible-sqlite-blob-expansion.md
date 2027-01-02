@@ -1,13 +1,15 @@
-# 035 — Compatible SQLite BLOB expansion with JSON-authoritative reads
+# 035 — Compatible SQLite BLOB expansion and derived-authoritative reads
 
-**Status:** proposed — JSON-authoritative compatibility stage; no live apply or production cutover is approved.
+**Status:** proposed — Issue #182 derived-authoritative implementation; no live apply, production cutover, or #183 JSON removal is approved.
 
 ## Context
 
 Issue #181 adds an additive derived representation to the per-host SQLite
 embedding index so a later format switch does not require a flag-day rewrite.
 Decision 033 remains the artifact, ownership, discovery, and retrieval design;
-its temporary #181 amendment keeps the original JSON `vector` authoritative.
+its #181 amendment introduced dual-format storage, and its #182 amendment makes
+derived BLOBs authoritative for required reads on expanded artifacts while
+retaining original JSON for dual-write and rollback.
 The durable implementation findings from the completed remediation units are:
 
 - consistent SQLite derivatives must include committed WAL rows and abort when
@@ -33,55 +35,67 @@ The durable implementation findings from the completed remediation units are:
 
 ## Decision
 
-**Use a temporary dual-format, JSON-authoritative expansion stage.** Expand
+**Use dual-format storage with derived-authoritative expanded reads.** Expand
 only an explicitly selected derivative or a separately approved own artifact.
 Keep the original JSON payloads, metadata, import markers, label/model
 idempotency, and existing recovery exceptions unchanged. Dual-write derived
 little-endian float32 BLOBs on expanded own append/upsert, rewrite, adoption,
-and recovery paths; do not implicitly expand old artifacts.
+and recovery paths; do not implicitly expand old artifacts. Required row,
+round, ranking, filtering, and full-row reads use derived BLOBs on expanded
+artifacts; legacy JSON-only artifacts continue to use original JSON. Missing
+or malformed required derived values fail without fallback, and stale values
+block verification and preflight.
 
 **Rehearse through one standing `just migrate` entry.** The default copies a
-consistent derivative, expands and verifies it, and reports the result. Live
-apply requires a separate exact per-artifact `--approve` decision. Unsafe copy,
-failed verification, malformed input, or failed expansion aborts without a
-partial source change; failed derivative verification blocks apply and the
-later switch.
+consistent, WAL-inclusive derivative, expands and verifies it, and reports the
+result. `--preflight` requires explicit per-host `--attestation` JSON and checks
+host/version, writer, backfill, derivative, and dual-writer gates before writes;
+`--rollback` rehearses JSON-only rollback on a derivative and cannot be
+combined with live apply. Live apply requires a separate exact per-artifact
+`--approve` decision. Unsafe copy, failed verification, malformed input, or
+failed expansion aborts without a partial source change; failed derivative
+verification blocks apply and the later switch.
 
-**Preserve mixed deployment and foreign ownership.** Production reads use the
-current JSON in old and expanded artifacts. Missing or stale derived values are
-resynchronized from current JSON only through approved migration. Foreign
-artifacts are never written; their owner and row count are reported and
-backlog failures remain advisory.
+**Preserve mixed deployment and foreign ownership.** Expanded and legacy
+artifacts can be read together with the existing named read rules. Missing or
+stale derived values are resynchronized from current JSON only through
+approved migration; expanded required reads do not silently fall back. Foreign
+artifacts are never written; their owner and row count are reported and backlog
+failures remain advisory.
 
-**Gate any later switch on offline evidence.** The named `issue-181-parity-v1`
-fixture and its committed report provide ordered-ID, paired-cosine, Q4-B,
-failure-atomicity, and frozen-selection/budget checks. BLOB-authoritative
-production reads, JSON removal, and Issue #182 are not approved by this
+**Gate any later switch on offline evidence.** The named `issue-182-parity-v1`
+fixture and its committed reports provide ordered-ID, paired-cosine, Q4-B,
+failure-atomicity, rollback-media, and frozen-selection/budget checks. Live
+apply, production cutover, JSON removal, and #183 are not approved by this
 proposal.
 
 ## Consequences
 
-The stage permits rolling deployment without changing retrieval semantics,
-but it also retains two representations temporarily. A pre-expand writer can
-make a derived value stale; JSON remains readable and the approved migration
-is the resynchronization mechanism. Q4-B admission/budget changes are explicit
-boundary outcomes, not silent equivalence; frozen selection and budget
-differences remain blocking.
+The stage permits rolling deployment without changing accepted retrieval
+semantics, but it retains two representations. Expanded reads use float32-derived
+values, so accepted numeric rounding is explicit; legacy JSON-only reads remain
+available. A pre-expand writer can make a derived value stale: expanded required
+reads fail closed for missing or malformed values, verification blocks stale
+values, and approved migration is the resynchronization mechanism. Q4-B
+admission/budget changes are explicit boundary outcomes, not silent equivalence;
+frozen selection and budget differences remain blocking.
 
 ## Enforced by
 
-- invariant | consistent derivative, alias rejection (including symlinked
-  roots and atomic-temp names), bounded fingerprints, and unsafe-source abort
-  (<lib/index-sqlite-copy.test.ts — issue-181-EXT-1, EXT-13, R2-F1, R3-F1>;
-  <scripts/migrate.test.ts — issue-181-EXT-13>)
-- invariant | rowid-aware revalidation, no-op write-lock revalidation, and
-  concurrent-write preservation (<lib/index-sqlite-migrate.test.ts —
-  issue-181-EXT-14, EXT-11, R2-F2>; <scripts/migrate.test.ts — issue-181-EXT-14>)
-- invariant | transactional backfill, rollback, no-op, and resynchronization (<lib/index-sqlite-migrate.test.ts — issue-181-SC-2, EXT-2–EXT-5, BR-1>)
-- invariant | derivative rehearsal, separate approval, foreign reporting, backlog outcomes, failed-verification disposal, post-apply revalidation gates, and backlog-clear warnings (<scripts/migrate.test.ts — issue-181-SC-1, SC-7, EXT-7, EXT-8, EXT-15, R2-F2, R2-F4, R3-F2>; <lib/foreign-backlog.test.ts — issue-181-EXT-15>; <lib/script-config.test.ts — issue-181-EXT-15>)
-- invariant | append/upsert and rewrite/adoption/recovery dual-write (<lib/index-sqlite-write.test.ts — issue-181-SC-4>; <lib/index-sqlite-dual-write.test.ts — issue-181-SC-5>)
-- invariant | mixed-schema JSON reads and empty/stale/missing derived handling (<lib/index-sqlite-compatibility.test.ts — issue-181-SC-6, EXT-6, EXT-9, EXT-10>)
+- invariant | derived row/round/full-row reads, mixed-schema behavior, and
+  missing/malformed fail-closed handling (<lib/index-sqlite-compatibility.test.ts —
+  issue-182-SC-3, SC-4, SC-5, EXT-6, EXT-8>)
+- invariant | transactional original+derived dual-write and metadata/hash/marker
+  preservation (<lib/index-sqlite-dual-write.test.ts — issue-182-SC-6, BR-3>)
+- invariant | preflight gates, foreign ownership, advisory backlog, and separate
+  live approval (<scripts/migrate.test.ts — issue-182-SC-1, SC-7, EXT-1, EXT-2,
+  EXT-3, BR-4, BR-12>)
+- invariant | WAL-inclusive copying, derivative rollback, concurrent-source
+  preservation, and fresh-derivative retry (<lib/index-sqlite-copy.test.ts —
+  issue-182-EXT-4>; <scripts/migrate.test.ts — issue-182-SC-2, EXT-5, EXT-9, EXT-10>)
+- acceptance | named parity, Q4-B, failure atomicity, rollback media, and frozen
+  evaluation (<scripts/issue-182-acceptance.test.ts — issue-182-SC-3–SC-12,
+  EXT-4–EXT-13, BR-6–BR-9, BR-11, GUAR-1>)
 - invariant | atomic migration and acceptance report publication (<scripts/migrate.test.ts — issue-181-EXT-16>; <scripts/issue-181-acceptance.test.ts — issue-181-EXT-17>)
-- acceptance | named-fixture parity, Q4-B, atomicity, and frozen evaluation (<scripts/issue-181-acceptance.test.ts — issue-181-SC-3, EXT-12, BR-2–BR-4>)
 
-The complete claim-to-block account is in `docs/issue-181-claim-coverage.md`.
+The complete claim-to-block account is in `docs/issue-182-claim-coverage.md`.

@@ -3,6 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { ownSqliteArtifactPath } from "../lib/index-sqlite.ts";
+import { expandIndexSqliteArtifact } from "../lib/index-sqlite-migrate.ts";
 import { appendIndexRowToSqlite, readIndexSqliteRows } from "../lib/index-sqlite-write.ts";
 import type { SemblrConfig } from "../lib/semblr-config.ts";
 import {
@@ -197,6 +198,12 @@ describe("pruneRecoveryDuplicates shard awareness (#149)", () => {
 		expect(fs.readFileSync(legacyToolIndex, "utf-8")).toBe(legacyBefore);
 	});
 
+	// claim: issue-182-SC-5/3/prune-full-row-reads-use-derived-vectors
+	// claim text: prune maintenance reads derived own rows without changing duplicate identity
+	// claim: issue-182-SC-8/4/prune-rewrite-retains-row-rules
+	// claim text: derived prune rewrites retain ownership, retention, and concurrent-row rules
+	// claim: issue-182-BR-8/BVR-4/prune-rewrite-parity-is-rounding-only
+	// claim text: prune rewrites preserve row identities and accepted float32 rounding
 	it("prunes only the duplicates this host owns and cleans its own artifact", async () => {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "prune-shards-"));
 		dirs.push(dir);
@@ -214,6 +221,7 @@ describe("pruneRecoveryDuplicates shard awareness (#149)", () => {
 		);
 
 		seedArtifactRows(dir, "host-a", [row("live.json"), row("dup.json"), row("live2.json"), row("dup2.json")]);
+		expandIndexSqliteArtifact(ownSqliteArtifactPath(dir, { hostname: "host-a" }));
 		const foreignArtifact = path.join(dir, "index.host-b.sqlite");
 		appendIndexRowToSqlite(dir, row("dup.json"), { hostname: "host-b" });
 		const foreignBefore = fs.readFileSync(foreignArtifact, "utf-8");

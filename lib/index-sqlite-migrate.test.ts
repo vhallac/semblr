@@ -6,12 +6,13 @@ import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { verifyMigration } from "../scripts/migrate.ts";
 import {
-	decodeVectorBlob,
-	encodeVectorBlob,
 	expandIndexSqliteArtifact,
 	framedFingerprint,
+	rollbackIndexSqliteArtifact,
 	snapshotFingerprint,
+	verifyIndexSqliteBackfill,
 } from "./index-sqlite-migrate.ts";
+import { decodeVectorBlob, encodeVectorBlob } from "./index-sqlite-vector.ts";
 
 const dirs: string[] = [];
 
@@ -316,8 +317,34 @@ describe("compatible SQLite BLOB expansion", () => {
 		expect(verification.errors).toEqual([]);
 	});
 
+	// claim: issue-182-SC-2/2/rollback-derivative-restores-json-only-schema
+	// claim text: rollback rehearsal removes only the derived column on a derivative while retaining original rows, rowids, metadata, and markers
+	it("rolls back a derivative to JSON-only media without changing original rows or markers", () => {
+		const filePath = path.join(tempDir(), "rollback.sqlite");
+		createArtifact(
+			filePath,
+			[
+				{ filePath: "a", vector: "[1]", blob: bytes("0000803f") },
+				{ filePath: "b", vector: "[]", blob: new Uint8Array() },
+			],
+			true,
+		);
+		const before = rowSnapshot(filePath);
+		const beforeMarker = importMarker(filePath);
+
+		expect(rollbackIndexSqliteArtifact(filePath)).toMatchObject({ rolledBack: true, retries: 0 });
+		expect(blobColumn(filePath)).toBeUndefined();
+		expect(rowSnapshot(filePath)).toEqual(before);
+		expect(importMarker(filePath)).toEqual(beforeMarker);
+
+		const rolledBackBytes = fs.readFileSync(filePath);
+		expect(rollbackIndexSqliteArtifact(filePath)).toMatchObject({ rolledBack: false, retries: 0 });
+		expect(fs.readFileSync(filePath)).toEqual(rolledBackBytes);
+	});
+
 	// claim: issue-181-EXT-2/E2a/malformed-nonempty-vector-rolls-back-completely
 	// claim text: a malformed nonempty vector rolls back the schema and every derived update without changing the source
+
 	it("rolls back the schema and every derived update for a malformed nonempty vector", () => {
 		const filePath = path.join(tempDir(), "malformed.sqlite");
 		createArtifact(filePath, [
@@ -471,6 +498,72 @@ describe("bounded snapshot fingerprinting", () => {
 			spy.mockRestore();
 		}
 	}, 20_000);
+});
+
+describe("read-only backfill verification", () => {
+	// claim: issue-182-BR-1/BVR-1/complete-current-backfill-boundaries
+	// claim text: complete verification requires a nullable BLOB column and non-NULL values with zero length exactly for empty vectors and valid dimensions for nonempty vectors
+	it("enforces completeness boundaries without changing the artifact", () => {
+		const complete = path.join(tempDir(), "complete.sqlite");
+		createArtifact(
+			complete,
+			[
+				{ filePath: "empty", vector: "[]", blob: new Uint8Array() },
+				{ filePath: "nonempty", vector: "[1,0.5]", blob: encodeVectorBlob([1, 0.5]), hash: "hash" },
+			],
+			true,
+		);
+		expect(verifyIndexSqliteBackfill(complete)).toMatchObject({
+			rows: 2,
+			complete: true,
+			current: true,
+			verified: true,
+			errors: [],
+		});
+
+		const missing = path.join(tempDir(), "missing.sqlite");
+		createArtifact(missing, [{ filePath: "missing", vector: "[1]", blob: null }], true);
+		expect(verifyIndexSqliteBackfill(missing)).toMatchObject({ complete: false, current: false, verified: false });
+
+		const malformed = path.join(tempDir(), "malformed.sqlite");
+		createArtifact(malformed, [{ filePath: "malformed", vector: "[1]", blob: new Uint8Array([0, 0, 0]) }], true);
+		expect(verifyIndexSqliteBackfill(malformed)).toMatchObject({ complete: false, current: false, verified: false });
+
+		const unexpanded = path.join(tempDir(), "unexpanded.sqlite");
+		createArtifact(unexpanded, [{ filePath: "old", vector: "[1]" }]);
+		expect(verifyIndexSqliteBackfill(unexpanded)).toMatchObject({ complete: false, current: false, verified: false });
+	});
+
+	// claim: issue-182-BR-2/BVR-1/current-lanes-match-current-original
+	// claim text: current lanes equal the expected float32 rounding of the current original vector and stale lanes are rejected
+	it("distinguishes current lanes from stale lanes", () => {
+		const current = path.join(tempDir(), "current.sqlite");
+		createArtifact(current, [{ filePath: "current", vector: "[1,0.5]", blob: encodeVectorBlob([1, 0.5]) }], true);
+		expect(verifyIndexSqliteBackfill(current)).toMatchObject({ complete: true, current: true, verified: true });
+
+		const stale = path.join(tempDir(), "stale.sqlite");
+		createArtifact(stale, [{ filePath: "stale", vector: "[1,0.5]", blob: encodeVectorBlob([9, 9]) }], true);
+		const result = verifyIndexSqliteBackfill(stale);
+		expect(result).toMatchObject({ complete: true, current: false, verified: false });
+		expect(result.errors.join("\n")).toContain("stale derived vector");
+	});
+
+	// claim: issue-182-BR-3/BVR-1/preserves-metadata-hashes-and-markers
+	// claim text: read-only backfill verification preserves original metadata, embedding hashes, and import markers
+	it("preserves metadata hashes and markers during verification", () => {
+		const filePath = path.join(tempDir(), "metadata.sqlite");
+		createArtifact(
+			filePath,
+			[{ filePath: "metadata", vector: "[1]", hash: "embedding-hash", blob: encodeVectorBlob([1]) }],
+			true,
+		);
+		const beforeRows = originalRows(filePath);
+		const beforeMarker = importMarker(filePath);
+
+		expect(verifyIndexSqliteBackfill(filePath).verified).toBe(true);
+		expect(originalRows(filePath)).toEqual(beforeRows);
+		expect(importMarker(filePath)).toEqual(beforeMarker);
+	});
 });
 
 describe("independent fingerprint reference", () => {

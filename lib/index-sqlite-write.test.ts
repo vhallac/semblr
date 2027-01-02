@@ -472,6 +472,31 @@ describe("wholesale rewrite (issue #158 unit-018)", () => {
 		expect(rows).toEqual([{ filePath: "r1.json:prompt", vector: [0.7], model: "m1" }]);
 	});
 
+	// claim: issue-182-EXT-9/E3b/concurrent-expanded-rows-survive-canonical-baseline-rewrite
+	// claim text: concurrent committed rows and both representations survive without rounded baseline false diffs
+	it("canonicalizes expanded rewrite baselines without false vector differences", () => {
+		const opts = { configuredHostId: "cowork" };
+		const artifact = path.join(tempDir, "index.cowork.sqlite");
+		appendIndexRowToSqlite(tempDir, { filePath: "base.json:prompt", vector: [0.1], model: "m1" }, opts);
+		expect(expandIndexSqliteArtifact(artifact).schemaAdded).toBe(true);
+		const baseline = readIndexSqliteRows(artifact).map((entry) => ({
+			filePath: entry.filePath,
+			vector: entry.vector,
+			model: entry.model,
+		}));
+
+		appendIndexRowToSqlite(tempDir, { filePath: "live.json:prompt", vector: [0.2], model: "m1" }, opts);
+		rewriteOwnIndexSqlite(tempDir, [{ filePath: "base.json:prompt", vector: [0.5], model: "m1" }], {
+			...opts,
+			baselineEntries: baseline,
+		});
+
+		const rows = readIndexSqliteRows(artifact);
+		expect(rows).toHaveLength(2);
+		expect(rows.find((row) => row.filePath === "base.json:prompt")?.vector).toEqual([0.5]);
+		expect(rows.find((row) => row.filePath === "live.json:prompt")?.vector).toEqual([Math.fround(0.2)]);
+	});
+
 	it("without a baseline, the rewrite is a plain replacement", () => {
 		const opts = { configuredHostId: "cowork" };
 		appendIndexRowToSqlite(tempDir, { filePath: "old.json:prompt", vector: [0.1], model: "m1" }, opts);

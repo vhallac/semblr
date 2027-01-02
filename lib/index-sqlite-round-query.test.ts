@@ -4,7 +4,9 @@ import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { load } from "sqlite-vec";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { expandIndexSqliteArtifact } from "./index-sqlite-migrate.ts";
 import { queryIndexSqlite, queryIndexSqliteRounds } from "./index-sqlite-query.ts";
+import { encodeVectorBlob } from "./index-sqlite-vector.ts";
 import { appendIndexRowsToSqlite } from "./index-sqlite-write.ts";
 
 /**
@@ -33,6 +35,19 @@ function writeOwnRows(rows: ReadonlyArray<{ filePath: string; vector: number[]; 
 		})),
 		{ hostname: HOST },
 	);
+}
+
+function expandOwn(): void {
+	expect(expandIndexSqliteArtifact(path.join(tempDir, `index.${HOST}.sqlite`)).schemaAdded).toBe(true);
+}
+
+function updateOwnDerived(filePath: string, blob: Uint8Array): void {
+	const db = new DatabaseSync(path.join(tempDir, `index.${HOST}.sqlite`));
+	try {
+		db.prepare("UPDATE index_rows SET vector_blob = ? WHERE file_path = ?").run(blob, filePath);
+	} finally {
+		db.close();
+	}
 }
 
 /** Strip the label suffix exactly like indexRoundFileFromPath (basename-anchored). */
@@ -172,6 +187,45 @@ describe("queryIndexSqliteRounds — round-level budget (unit-015)", () => {
 		expect(a?.label).toBe(":prompt");
 	});
 
+	// claim: issue-182-SC-4/3/derived-round-reads-are-authoritative
+	// claim text: round-ranked consumers use required derived vectors without changing accepted grouping or ordering
+	// claim: issue-182-SC-9/4/named-round-fixture-retains-ordered-ids
+	// claim text: the named round fixture retains ordered IDs with derived vectors
+	// claim: issue-182-BR-6/BVR-3/derived-round-cosine-drift-is-bounded
+	// claim text: every admitted nonempty round cosine pair differs by at most 0.00001
+	// scenario: Scenario: Row, round, and full-row parity stay within accepted bounds
+	//   Given a named round fixture with derived vectors
+	//   When round-ranked reads run
+	//   Then ordered round IDs match and every admitted cosine pair stays within 0.00001
+	it("uses derived round vectors for scoring, grouping, and winning-row decoding", () => {
+		writeOwnRows([
+			{ filePath: "rounds/a.json:prompt", vector: [1, 0] },
+			{ filePath: "rounds/a.json:response", vector: [0, 1] },
+			{ filePath: "rounds/b.json:prompt", vector: [0.8, 0.6] },
+		]);
+		expandOwn();
+		// The original JSON would choose a:prompt (similarity 1) and b (0.8).
+		// Derived values instead choose a:response (similarity 1) and b (0).
+		updateOwnDerived("rounds/a.json:prompt", encodeVectorBlob([0, 1]));
+		updateOwnDerived("rounds/a.json:response", encodeVectorBlob([1, 0]));
+		updateOwnDerived("rounds/b.json:prompt", encodeVectorBlob([0, 1]));
+
+		const rounds = queryIndexSqliteRounds(tempDir, new Map([["m", [1, 0]]]), {
+			hostname: HOST,
+			limit: 5,
+			warn,
+		});
+		expect(
+			rounds.map((round) => [round.roundFile, round.label, Number(round.similarity.toFixed(6)), round.entry.vector]),
+		).toEqual([
+			["rounds/a.json", ":response", 1, [1, 0]],
+			["rounds/b.json", ":prompt", 0, [0, 1]],
+		]);
+		for (const [index, expected] of [1, 0].entries()) {
+			expect(Math.abs((rounds[index]?.similarity ?? Number.NaN) - expected)).toBeLessThanOrEqual(0.00001);
+		}
+	});
+
 	it("scopes to the given round files via SQL", () => {
 		writeOwnRows([
 			{ filePath: "rounds/a.json:prompt", vector: [1, 0, 0] },
@@ -188,34 +242,82 @@ describe("queryIndexSqliteRounds — round-level budget (unit-015)", () => {
 		expect(rounds.map((r) => r.roundFile)).toEqual(["rounds/b.json"]);
 	});
 
+	// claim: issue-182-SC-8/4/derived-round-dedupe-order-and-limit-rules-remain-unchanged
+	// claim text: round-ranked filters, dedupe, grouping, limits, and deterministic tie-breaks remain unchanged with derived vectors
+	// scenario: Scenario: Row, round, and full-row parity stay within accepted bounds
+	//   Given identical query vectors, model filters, scopes, dedupe, grouping, limits, and tie-breaks
+	//   When round-ranked reads run on derived artifacts
+	//   Then ordered outcomes retain the named rules
 	it("sees rows across every host's artifacts, deduped, foreign read-only", () => {
-		writeOwnRows([{ filePath: "rounds/own.json:prompt", vector: [1, 0, 0] }]);
+		writeOwnRows([
+			{ filePath: "rounds/own.json:prompt", vector: [1, 0, 0] },
+			{ filePath: "rounds/own.json:response", vector: [0, 1, 0] },
+			{ filePath: "rounds/excluded.json:prompt", vector: [1, 0, 0] },
+		]);
 		// A foreign artifact holding the same labeled row (duplicate — own
-		// wins, sorted order) plus a foreign-only round.
+		// wins, sorted order) plus a foreign-only round tied with the own round.
 		const foreignDir = fs.mkdtempSync(path.join(os.tmpdir(), "semblr-round-query-foreign-"));
 		try {
 			appendIndexRowsToSqlite(
 				foreignDir,
 				[
-					{ filePath: "rounds/own.json:prompt", vector: [1, 0, 0], model: "m" },
-					{ filePath: "rounds/foreign.json:prompt", vector: [0, 1, 0], model: "m" },
+					{ filePath: "rounds/own.json:prompt", vector: [0, 1, 0], model: "m" },
+					{ filePath: "rounds/foreign.json:prompt", vector: [1, 0, 0], model: "m" },
 				],
 				{ hostname: "host-b" },
 			);
 			for (const name of fs.readdirSync(foreignDir))
 				fs.copyFileSync(path.join(foreignDir, name), path.join(tempDir, name));
+			expandOwn();
+			expect(expandIndexSqliteArtifact(path.join(tempDir, "index.host-b.sqlite")).schemaAdded).toBe(true);
 
+			const scopeRoundFiles = new Set(["rounds/own.json", "rounds/foreign.json"]);
 			const rounds = queryIndexSqliteRounds(tempDir, new Map([["m", [1, 0, 0]]]), {
 				hostname: HOST,
 				limit: 10,
+				scopeRoundFiles,
 				warn,
 			});
-			expect(rounds.map((r) => r.roundFile).sort()).toEqual(["rounds/foreign.json", "rounds/own.json"]);
-			// The foreign artifact is untouched by the read.
+			expect(rounds.map((r) => [r.roundFile, r.label])).toEqual([
+				["rounds/foreign.json", ":prompt"],
+				["rounds/own.json", ":prompt"],
+			]);
+			expect(rounds.find((r) => r.roundFile === "rounds/own.json")?.entry.vector).toEqual([1, 0, 0]);
+			expect(rounds.map((r) => r.roundFile)).not.toContain("rounds/excluded.json");
+
+			// Equal scores retain sorted artifact order, and the limit counts distinct rounds.
+			const limited = queryIndexSqliteRounds(tempDir, new Map([["m", [1, 0, 0]]]), {
+				hostname: HOST,
+				limit: 1,
+				scopeRoundFiles,
+				warn,
+			});
+			expect(limited.map((r) => r.roundFile)).toEqual(["rounds/foreign.json"]);
+			// The foreign artifact is untouched by the reads.
 			expect(warnings).toEqual([]);
 		} finally {
 			fs.rmSync(foreignDir, { recursive: true, force: true });
 		}
+	});
+
+	// claim: issue-182-BR-7/BVR-3/empty-derived-round-row-is-skipped
+	// claim text: empty derived vectors stay skipped during round-ranked reads
+	// scenario: Scenario: Empty vectors remain skipped
+	//   Given a row has an empty original vector and a zero-length derived value
+	//   When a round-ranked query runs
+	//   Then that row contributes no result
+	it("skips empty derived rows during round retrieval", () => {
+		writeOwnRows([
+			{ filePath: "rounds/empty.json:prompt", vector: [] },
+			{ filePath: "rounds/nonempty.json:prompt", vector: [1, 0] },
+		]);
+		expandOwn();
+		const rounds = queryIndexSqliteRounds(tempDir, new Map([["m", [1, 0]]]), {
+			hostname: HOST,
+			limit: 10,
+			warn,
+		});
+		expect(rounds.map((round) => round.roundFile)).toEqual(["rounds/nonempty.json"]);
 	});
 
 	it("returns no rounds for non-positive limits, no query vectors, or an empty store", () => {

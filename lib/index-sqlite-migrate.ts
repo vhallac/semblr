@@ -1,6 +1,14 @@
 import { createHash, type Hash } from "node:crypto";
 import * as fs from "node:fs";
 import { DatabaseSync } from "node:sqlite";
+import {
+	assertVectorBlobSchema,
+	decodeVectorBlob,
+	encodeVectorBlob,
+	findVectorBlobColumn,
+	parseVectorJson,
+	vectorBlobFromValue,
+} from "./index-sqlite-vector.ts";
 
 /** Options for an explicitly requested artifact expansion. */
 export interface ExpandIndexSqliteOptions {
@@ -19,6 +27,34 @@ export interface ExpandIndexSqliteResult {
 	updatedRows: number;
 	/** Number of snapshot/contention retries before the returned outcome. */
 	retries: number;
+}
+
+/** Options for an explicitly requested derivative rollback. */
+export interface RollbackIndexSqliteOptions {
+	/** SQLite busy timeout in milliseconds. */
+	busyTimeoutMs?: number;
+}
+
+/** Outcome of one derivative-only rollback attempt. */
+export interface RollbackIndexSqliteResult {
+	artifactPath: string;
+	/** Whether the derived column was removed from this derivative. */
+	rolledBack: boolean;
+	/** Number of snapshot/contention retries before the returned outcome. */
+	retries: number;
+}
+
+/** Read-only verification of every derived value in one SQLite artifact. */
+export interface IndexSqliteBackfillVerification {
+	artifactPath: string;
+	rows: number;
+	/** Every row has a non-NULL, correctly sized derived value. */
+	complete: boolean;
+	/** Every derived value equals the current original vector's float32 encoding. */
+	current: boolean;
+	/** Both completeness and currency checks passed. */
+	verified: boolean;
+	errors: string[];
 }
 
 interface SnapshotRow {
@@ -68,34 +104,7 @@ function isBusyError(error: unknown): boolean {
 	);
 }
 
-/**
- * Encode a JSON vector as the issue-181 wire representation: consecutive
- * four-byte little-endian float32 lanes. Empty vectors have zero bytes.
- */
-export function encodeVectorBlob(vector: readonly number[]): Uint8Array {
-	if (!Array.isArray(vector)) throw new Error("malformed nonempty vector: expected an array");
-	const bytes = Buffer.alloc(vector.length * 4);
-	for (let index = 0; index < vector.length; index++) {
-		const value = vector[index];
-		if (typeof value !== "number" || !Number.isFinite(value)) {
-			throw new Error(`malformed nonempty vector at lane ${index}`);
-		}
-		const lane = Math.fround(value);
-		if (!Number.isFinite(lane)) throw new Error(`vector lane ${index} is outside float32 range`);
-		bytes.writeFloatLE(lane, index * 4);
-	}
-	return bytes;
-}
-
-/** Decode lanes directly; no JSON or base64 representation is involved. */
-export function decodeVectorBlob(blob: Uint8Array): number[] {
-	if (!(blob instanceof Uint8Array)) throw new Error("malformed vector_blob: expected bytes");
-	if (blob.byteLength % 4 !== 0) throw new Error("malformed vector_blob: byte length is not divisible by four");
-	const view = new DataView(blob.buffer, blob.byteOffset, blob.byteLength);
-	const vector: number[] = [];
-	for (let offset = 0; offset < blob.byteLength; offset += 4) vector.push(view.getFloat32(offset, true));
-	return vector;
-}
+export { decodeVectorBlob, encodeVectorBlob } from "./index-sqlite-vector.ts";
 
 function normalizedValue(value: unknown): unknown {
 	if (value instanceof Uint8Array) return { $blob: Buffer.from(value).toString("hex") };
@@ -157,12 +166,8 @@ export function snapshotFingerprint(
 function readSnapshot(db: DatabaseSync): ArtifactSnapshot {
 	const columns = db.prepare("PRAGMA table_info(index_rows)").all() as SnapshotRow[];
 	if (columns.length === 0) throw new Error("SQLite index_rows table is missing");
-	const blobColumn = columns.find((column) => column.name === "vector_blob");
-	if (blobColumn) {
-		if (String(blobColumn.type).toUpperCase() !== "BLOB" || Number(blobColumn.notnull) !== 0) {
-			throw new Error("vector_blob must be a nullable BLOB column");
-		}
-	}
+	assertVectorBlobSchema(columns);
+	const blobColumn = findVectorBlobColumn(columns);
 	const rows = db
 		.prepare("SELECT rowid, * FROM index_rows ORDER BY file_path, label, model, rowid")
 		.all() as SnapshotRow[];
@@ -205,36 +210,107 @@ function rowKey(row: SnapshotRow): [string, string, string | null] {
 	return [filePath, label, model];
 }
 
-function parseVector(row: SnapshotRow): number[] {
-	if (typeof row.vector !== "string") throw new Error("malformed nonempty vector: expected JSON text");
-	let parsed: unknown;
-	try {
-		parsed = JSON.parse(row.vector);
-	} catch (error) {
-		throw new Error("malformed nonempty vector: invalid JSON", { cause: error });
-	}
-	if (!Array.isArray(parsed)) throw new Error("malformed nonempty vector: expected a JSON array");
-	return parsed as number[];
-}
-
-function asBlob(value: unknown): Uint8Array | null {
-	if (value === null || value === undefined) return null;
-	if (value instanceof Uint8Array) return value;
-	if (value instanceof ArrayBuffer) return new Uint8Array(value);
-	throw new Error("malformed vector_blob: expected bytes or NULL");
-}
-
 function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
 	if (left.byteLength !== right.byteLength) return false;
 	for (let index = 0; index < left.byteLength; index++) if (left[index] !== right[index]) return false;
 	return true;
 }
 
+/**
+ * Verify an artifact without opening it read-write or changing any representation.
+ * A missing column/value, invalid dimension, malformed lane, or stale lane is an
+ * error; callers must not treat a JSON fallback as verification.
+ */
+export function verifyIndexSqliteBackfill(artifactPath: string): IndexSqliteBackfillVerification {
+	const errors: string[] = [];
+	let rows: SnapshotRow[] = [];
+	let complete = true;
+	let current = true;
+	let db: DatabaseSync | undefined;
+	try {
+		db = new DatabaseSync(artifactPath, { readOnly: true });
+		const columns = db.prepare("PRAGMA table_info(index_rows)").all() as SnapshotRow[];
+		if (columns.length === 0) throw new Error("SQLite index_rows table is missing");
+		assertVectorBlobSchema(columns);
+		rows = db
+			.prepare("SELECT rowid, * FROM index_rows ORDER BY file_path, label, model, rowid")
+			.all() as SnapshotRow[];
+		if (!findVectorBlobColumn(columns)) {
+			complete = false;
+			current = false;
+			errors.push("vector_blob column is missing");
+		} else {
+			for (const row of rows) {
+				const key = JSON.stringify([row.file_path, row.label, row.model]);
+				let expected: Uint8Array;
+				try {
+					expected = encodeVectorBlob(parseVectorJson(row.vector));
+				} catch (error) {
+					complete = false;
+					current = false;
+					errors.push(`${key}: ${errorMessage(error)}`);
+					continue;
+				}
+
+				let actual: Uint8Array | null;
+				try {
+					actual = vectorBlobFromValue(row.vector_blob);
+				} catch (error) {
+					complete = false;
+					current = false;
+					errors.push(`${key}: ${errorMessage(error)}`);
+					continue;
+				}
+				if (actual === null) {
+					complete = false;
+					current = false;
+					errors.push(`${key}: missing vector_blob`);
+					continue;
+				}
+				if (actual.byteLength !== expected.byteLength || actual.byteLength % 4 !== 0) {
+					complete = false;
+					current = false;
+					errors.push(
+						`${key}: dimension mismatch (expected ${expected.byteLength} bytes, received ${actual.byteLength})`,
+					);
+					continue;
+				}
+
+				const lanes = decodeVectorBlob(actual);
+				if (lanes.some((lane) => !Number.isFinite(lane))) {
+					complete = false;
+					current = false;
+					errors.push(`${key}: malformed vector_blob lane`);
+					continue;
+				}
+				if (!bytesEqual(actual, expected)) {
+					current = false;
+					errors.push(`${key}: stale derived vector`);
+				}
+			}
+		}
+	} catch (error) {
+		complete = false;
+		current = false;
+		errors.push(errorMessage(error));
+	} finally {
+		if (db) closeQuietly(db);
+	}
+	return {
+		artifactPath,
+		rows: rows.length,
+		complete,
+		current,
+		verified: complete && current && errors.length === 0,
+		errors,
+	};
+}
+
 function planExpansion(snapshot: ArtifactSnapshot): ExpansionPlan {
 	const updates: ExpansionPlan["updates"] = [];
 	for (const row of snapshot.rows) {
-		const expected = encodeVectorBlob(parseVector(row));
-		const current = snapshot.hasVectorBlob ? asBlob(row.vector_blob) : null;
+		const expected = encodeVectorBlob(parseVectorJson(row.vector));
+		const current = snapshot.hasVectorBlob ? vectorBlobFromValue(row.vector_blob) : null;
 		if (current !== null && bytesEqual(current, expected)) continue;
 		updates.push({ key: rowKey(row), blob: expected });
 	}
@@ -323,4 +399,56 @@ export function expandIndexSqliteArtifact(
 		}
 	}
 	throw new Error(`SQLite expansion did not stabilize after ${MAX_ATTEMPTS} attempts`);
+}
+
+/**
+ * Restore the JSON-only #181 schema on an explicitly selected derivative.
+ * Original JSON values, metadata, markers, and rowids are retained; the live
+ * source is never opened by this operation unless the caller explicitly passes
+ * it, so migration callers must continue to enforce derivative disjointness.
+ */
+export function rollbackIndexSqliteArtifact(
+	artifactPath: string,
+	options: RollbackIndexSqliteOptions = {},
+): RollbackIndexSqliteResult {
+	if (!fs.existsSync(artifactPath)) throw new Error(`SQLite artifact does not exist: ${artifactPath}`);
+	const busyTimeoutMs = options.busyTimeoutMs ?? DEFAULT_BUSY_TIMEOUT_MS;
+	let retries = 0;
+
+	for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+		const snapshot = readSnapshotFromPath(artifactPath, busyTimeoutMs);
+		const db = new DatabaseSync(artifactPath);
+		let transaction = false;
+		try {
+			db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
+			db.exec("BEGIN IMMEDIATE");
+			transaction = true;
+			const fresh = readSnapshot(db);
+			if (fresh.fingerprint !== snapshot.fingerprint) {
+				db.exec("ROLLBACK");
+				transaction = false;
+				retries++;
+				continue;
+			}
+			if (!fresh.hasVectorBlob) {
+				db.exec("ROLLBACK");
+				transaction = false;
+				return { artifactPath, rolledBack: false, retries };
+			}
+			db.exec("ALTER TABLE index_rows DROP COLUMN vector_blob");
+			db.exec("COMMIT");
+			transaction = false;
+			return { artifactPath, rolledBack: true, retries };
+		} catch (error) {
+			if (transaction) rollbackQuietly(db);
+			if (isBusyError(error) && attempt + 1 < MAX_ATTEMPTS) {
+				retries++;
+				continue;
+			}
+			throw error;
+		} finally {
+			closeQuietly(db);
+		}
+	}
+	throw new Error(`SQLite rollback did not stabilize after ${MAX_ATTEMPTS} attempts`);
 }

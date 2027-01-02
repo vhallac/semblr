@@ -10,8 +10,13 @@ import { clearForeignBacklog, describeForeignIndexArtifacts, recordForeignBacklo
 import type { VectorIndexEntry } from "./index-io.ts";
 import { LEGACY_INDEX_FILENAME } from "./index-shards.ts";
 import { ownSqliteArtifactPath } from "./index-sqlite.ts";
-import { foreignSqliteShardsReferencing, loadIndexSqliteMerged } from "./index-sqlite-query.ts";
+import {
+	foreignSqliteShardsReferencing,
+	loadIndexSqliteMerged,
+	loadIndexSqliteMergedMetadata,
+} from "./index-sqlite-query.ts";
 import { appendIndexRowToSqlite, migrateOwnIndexRowsSqlite } from "./index-sqlite-write.ts";
+import type { IndexEntryMetadata } from "./index-storage.ts";
 import { loadSemblrConfig, type SemblrConfig, type SemblrConfigDeps } from "./semblr-config.ts";
 
 export interface ScriptConfigOptions {
@@ -62,6 +67,8 @@ export interface ScriptIndexContext {
 	readonly ownArtifactPath: string;
 	/** Parsed vector entries across every host's SQLite artifacts (corrupt artifacts are skipped). */
 	readMergedEntries(): VectorIndexEntry[];
+	/** Merged file-path/model metadata without reading or decoding vector payloads. */
+	readMergedMetadata(): IndexEntryMetadata[];
 	/**
 	 * Rename the own artifact's rows that reference `oldRoundFile` to
 	 * `newRoundFile` (the stale-round-file migration, SQLite form — issue
@@ -103,6 +110,7 @@ export function resolveScriptIndexContext(
 			// legacy CSV shards stay out of surviving code (A-2) — an unadopted
 			// corpus is converted by the first write.
 			loadIndexSqliteMerged(shardRoot, { hostname: hostId }) as VectorIndexEntry[],
+		readMergedMetadata: () => loadIndexSqliteMergedMetadata(shardRoot, { hostname: hostId }),
 		migrateOwnRows: (oldRoundFile, newRoundFile) =>
 			// Issue #158 (unit-018): the migration is an atomic UPDATE on the own
 			// SQLite artifact; SQLite's write lock serializes it against concurrent

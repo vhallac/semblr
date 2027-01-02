@@ -7,7 +7,8 @@ import { claudeRoundFileName } from "../lib/claude-code.ts";
 import { encodeVectorIndexLine } from "../lib/index-io.ts";
 import { ownSqliteArtifactPath } from "../lib/index-sqlite.ts";
 import { CONVERTED_LEGACY_NAME } from "../lib/index-sqlite-adopt.ts";
-import { readIndexSqliteRows } from "../lib/index-sqlite-write.ts";
+import { expandIndexSqliteArtifact } from "../lib/index-sqlite-migrate.ts";
+import { appendIndexRowToSqlite, readIndexSqliteRows } from "../lib/index-sqlite-write.ts";
 import { isMainModule, runImportClaudeCode } from "./import-claude-code.ts";
 
 function tmpDir(): string {
@@ -370,6 +371,48 @@ describe("import-claude-code script", () => {
 
 		expect(secondFetch).not.toHaveBeenCalled();
 		expect(secondLogs.stdout.join("\n")).toContain("📊 New rounds to import: 0 (1 already indexed");
+	});
+
+	// claim: issue-182-SC-8/4/import-metadata-skip-preserves-idempotency
+	// claim text: import metadata skip probes retain already-indexed behavior without reading vectors
+	// claim: issue-182-BR-3/BVR-1/import-metadata-preserves-round-identity
+	// claim text: metadata skip and count probes retain round file identity and model metadata
+	it("uses metadata-only skip probes when a derived payload is missing", async () => {
+		const logs = logger();
+		const projectsDir = tmpDir();
+		const roundsDir = tmpDir();
+		const userPrompt = "Existing metadata probe prompt";
+		const responseSequence = "Existing metadata probe response is long enough to import.";
+		writeClaudeJsonl(path.join(projectsDir, "session.jsonl"), [
+			validUserEntry({
+				message: { role: "user", content: [{ type: "text", text: userPrompt }] },
+			}),
+			validAssistantEntry({
+				message: { role: "assistant", content: [{ type: "text", text: responseSequence }] },
+			}),
+		]);
+		const roundFile = claudeRoundFileName({ userPrompt, responseSequence });
+		const indexPath = ownSqliteArtifactPath(roundsDir);
+		appendIndexRowToSqlite(roundsDir, {
+			filePath: `${roundFile}:prompt`,
+			vector: [1],
+			model: "openai/text-embedding-3-small",
+		});
+		expect(expandIndexSqliteArtifact(indexPath).schemaAdded).toBe(true);
+		const db = new DatabaseSync(indexPath);
+		try {
+			db.prepare("UPDATE index_rows SET vector_blob = NULL WHERE file_path = ?").run(`${roundFile}:prompt`);
+		} finally {
+			db.close();
+		}
+		const fetchImpl = vi.fn(async () => new Response("should not be called")) as typeof fetch;
+
+		await expect(
+			runImportClaudeCode({ projectsDir, roundsDir, apiKey: "key", fetchImpl, stdout: logs.out, stderr: logs.err }),
+		).resolves.toBe(0);
+
+		expect(fetchImpl).not.toHaveBeenCalled();
+		expect(logs.stdout.join("\n")).toContain("📊 New rounds to import: 0 (1 already indexed");
 	});
 
 	it("skips sidechains by default", async () => {

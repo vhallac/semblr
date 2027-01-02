@@ -4,12 +4,16 @@ import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { readForeignBacklog, recordForeignBacklog } from "../lib/foreign-backlog.ts";
+import { expandIndexSqliteArtifact } from "../lib/index-sqlite-migrate.ts";
+import { encodeVectorBlob } from "../lib/index-sqlite-vector.ts";
 import { appendIndexRowsToSqlite, readIndexSqliteRows } from "../lib/index-sqlite-write.ts";
 import type { SemblrConfig } from "../lib/semblr-config.ts";
 import {
+	type CutoverHostAttestation,
 	type MigrationReport,
 	type RunMigrateOptions,
 	readArtifactSnapshot,
+	runCutoverPreflight,
 	runMigrate,
 	scriptSnapshotFingerprint,
 	verifyMigration,
@@ -77,6 +81,27 @@ function createForeignArtifact(config: SemblrConfig): void {
 	appendIndexRowsToSqlite(config.roundsDir, [{ filePath: "foreign.json:prompt", vector: [0, 1], model: "m" }], {
 		hostname: "host-b",
 	});
+}
+
+function cutoverAttestation(hostId: string, overrides: Partial<CutoverHostAttestation> = {}): CutoverHostAttestation {
+	return {
+		hostId,
+		version: "181",
+		preExpandWriter: false,
+		derivativeVerified: true,
+		dualWriterAttested: true,
+		...overrides,
+	};
+}
+
+function invokePreflight(config: SemblrConfig, attestations: readonly CutoverHostAttestation[]) {
+	const stdout: string[] = [];
+	const report = runCutoverPreflight({
+		config,
+		attestations,
+		stdout: { log: (line: string) => stdout.push(line) },
+	});
+	return { report, stdout };
 }
 
 function seedMigrationBacklog(config: SemblrConfig): void {
@@ -210,13 +235,15 @@ function seedImportMarker(artifactPath: string): void {
 	}
 }
 
-function mutateArtifact(artifactPath: string, mutation: "vector" | "marker"): void {
+function mutateArtifact(artifactPath: string, mutation: "vector" | "marker", revision = 0): void {
 	const db = new DatabaseSync(artifactPath);
 	try {
 		if (mutation === "vector") {
-			db.prepare("UPDATE index_rows SET vector = '[9,9]' WHERE file_path = ?").run("round-a.json:prompt");
+			const vector = revision === 0 ? "[9,9]" : `[${9 + revision},9]`;
+			db.prepare("UPDATE index_rows SET vector = ? WHERE file_path = ?").run(vector, "round-a.json:prompt");
 		} else {
-			db.prepare("UPDATE import_marker SET imported_at = 'tampered' WHERE id = 1").run();
+			const importedAt = revision === 0 ? "tampered" : `tampered-${revision}`;
+			db.prepare("UPDATE import_marker SET imported_at = ? WHERE id = 1").run(importedAt);
 		}
 	} finally {
 		db.close();
@@ -235,6 +262,212 @@ function failedVerification() {
 	};
 }
 
+describe("Issue #182 cutover preflight", () => {
+	// claim: issue-182-SC-1/1/reports-eligibility-only-when-every-gate-passes
+	// claim text: preflight reports every host, writer, backfill, derivative, dual-writer, and foreign gate and grants eligibility only when all pass
+	it("reports eligibility only when every host, writer, and backfill gate passes", () => {
+		const config = testConfig(tempDir());
+		createOwnArtifact(config);
+		const source = ownPath(config);
+		expandIndexSqliteArtifact(source);
+		const before = fs.readFileSync(source);
+
+		const { report, stdout } = invokePreflight(config, [cutoverAttestation(config.hostId)]);
+
+		expect(report.status).toBe("passed");
+		expect(report.cutover).toBe("eligible");
+		expect(report.formatSwitchBlocked).toBe(false);
+		expect(report.applyAllowed).toBe(false);
+		expect(report.liveApplyApproval).toBe("required");
+		expect(report.gates.map((gate) => gate.gate)).toEqual([
+			"hosts",
+			"writers",
+			"backfill",
+			"derivative_verification",
+			"dual_writers",
+			"foreign",
+		]);
+		expect(report.gates.every((gate) => gate.passed)).toBe(true);
+		expect(report.artifacts).toHaveLength(1);
+		expect(report.artifacts[0]).toMatchObject({
+			owner: config.hostId,
+			complete: true,
+			current: true,
+			verified: true,
+		});
+		expect(fs.readFileSync(source)).toEqual(before);
+		expect(JSON.parse(stdout.at(-1) ?? "null")).toEqual(report);
+	});
+
+	// claim: issue-182-EXT-2/E1b/preflight-reports-foreign-owner-and-count-without-writes
+	// claim text: preflight leaves a foreign artifact byte-identical and reports its owner, row count, and advisory backlog without letting backlog failure block an otherwise safe report
+	it("reports foreign owner and count while leaving bytes unchanged and backlog advisory", () => {
+		const config = testConfig(tempDir());
+		createOwnArtifact(config);
+		createForeignArtifact(config);
+		expandIndexSqliteArtifact(ownPath(config));
+		expandIndexSqliteArtifact(foreignPath(config));
+		fs.mkdirSync(path.join(config.roundsDir, "index.backlog.json"));
+		const foreign = foreignPath(config);
+		const before = fs.readFileSync(foreign);
+
+		const { report } = invokePreflight(config, [cutoverAttestation("host-a"), cutoverAttestation("host-b")]);
+
+		expect(report.status).toBe("passed");
+		expect(report.foreign).toEqual([
+			expect.objectContaining({ shard: "index.host-b.sqlite", owner: "host-b", rows: 1, unchanged: true }),
+		]);
+		expect(fs.readFileSync(foreign)).toEqual(before);
+	});
+
+	// claim: issue-182-EXT-1/E1a/unsafe-attestation-blocks-cutover
+	// claim text: a missing, wrong-version, or pre-expansion-writer attestation blocks cutover and leaves the source unchanged
+	it("blocks cutover for missing or unsafe host and writer attestations", () => {
+		const config = testConfig(tempDir());
+		createOwnArtifact(config);
+		const source = ownPath(config);
+		expandIndexSqliteArtifact(source);
+		const before = fs.readFileSync(source);
+
+		const missing = invokePreflight(config, []).report;
+		expect(missing.status).toBe("failed");
+		expect(missing.cutover).toBe("blocked");
+		expect(missing.formatSwitchBlocked).toBe(true);
+		expect(missing.applyAllowed).toBe(false);
+		expect(missing.gates.find((gate) => gate.gate === "hosts")?.passed).toBe(false);
+
+		const writer = invokePreflight(config, [cutoverAttestation(config.hostId, { preExpandWriter: true })]).report;
+		expect(writer.status).toBe("failed");
+		expect(writer.gates.find((gate) => gate.gate === "writers")?.passed).toBe(false);
+		expect(fs.readFileSync(source)).toEqual(before);
+	});
+
+	// claim: issue-182-EXT-6/E3a/preflight-blocks-missing-null-and-malformed-derived-values
+	// claim text: NULL, missing, and malformed required derived values block preflight without fallback or source changes
+	it("blocks NULL and malformed derived values without changing the source", () => {
+		const config = testConfig(tempDir());
+		createOwnArtifact(config);
+		const source = ownPath(config);
+		expandIndexSqliteArtifact(source);
+		const db = new DatabaseSync(source);
+		try {
+			db.prepare("UPDATE index_rows SET vector_blob = NULL WHERE file_path = ?").run("round-a.json:prompt");
+		} finally {
+			db.close();
+		}
+		const nullBefore = fs.readFileSync(source);
+
+		const missing = invokePreflight(config, [cutoverAttestation(config.hostId)]).report;
+		expect(missing.status).toBe("failed");
+		expect(missing.artifacts[0]).toMatchObject({ complete: false, current: false, verified: false });
+		expect(missing.gates.find((gate) => gate.gate === "backfill")?.passed).toBe(false);
+		expect(missing.error).toContain("missing vector_blob");
+		expect(fs.readFileSync(source)).toEqual(nullBefore);
+
+		const malformedDb = new DatabaseSync(source);
+		try {
+			malformedDb
+				.prepare("UPDATE index_rows SET vector_blob = ? WHERE file_path = ?")
+				.run(new Uint8Array([0, 0, 0]), "round-a.json:prompt");
+		} finally {
+			malformedDb.close();
+		}
+		const malformedBefore = fs.readFileSync(source);
+		const malformed = invokePreflight(config, [cutoverAttestation(config.hostId)]).report;
+		expect(malformed.status).toBe("failed");
+		expect(malformed.error).toContain("dimension mismatch");
+		expect(fs.readFileSync(source)).toEqual(malformedBefore);
+	});
+
+	// claim: issue-182-EXT-7/E3a/preflight-blocks-stale-derived-values
+	// claim text: a stale required derived value blocks preflight without fallback or partial conversion
+	it("blocks stale derived values without changing the source", () => {
+		const config = testConfig(tempDir());
+		createOwnArtifact(config);
+		const source = ownPath(config);
+		expandIndexSqliteArtifact(source);
+		const db = new DatabaseSync(source);
+		try {
+			db.prepare("UPDATE index_rows SET vector_blob = ? WHERE file_path = ?").run(
+				encodeVectorBlob([9, 9]),
+				"round-a.json:prompt",
+			);
+		} finally {
+			db.close();
+		}
+		const before = fs.readFileSync(source);
+
+		const { report } = invokePreflight(config, [cutoverAttestation(config.hostId)]);
+
+		expect(report.status).toBe("failed");
+		expect(report.artifacts[0]).toMatchObject({ complete: true, current: false, verified: false });
+		expect(report.error).toContain("stale derived vector");
+		expect(fs.readFileSync(source)).toEqual(before);
+	});
+
+	// claim: issue-182-BR-4/BVR-1/verified-requires-derivative-checks-and-dual-writers
+	// claim text: an artifact is verified only when its current backfill also has derivative-check and later dual-writer attestations
+	it("requires derivative verification and dual-writer attestation for verified artifacts", () => {
+		const config = testConfig(tempDir());
+		createOwnArtifact(config);
+		expandIndexSqliteArtifact(ownPath(config));
+
+		const noDerivative = invokePreflight(config, [
+			cutoverAttestation(config.hostId, { derivativeVerified: false }),
+		]).report;
+		expect(noDerivative.gates.find((gate) => gate.gate === "derivative_verification")?.passed).toBe(false);
+		expect(noDerivative.artifacts[0]?.verified).toBe(false);
+		expect(noDerivative.gates.find((gate) => gate.gate === "backfill")?.passed).toBe(true);
+
+		const noDualWriter = invokePreflight(config, [
+			cutoverAttestation(config.hostId, { dualWriterAttested: false }),
+		]).report;
+		expect(noDualWriter.gates.find((gate) => gate.gate === "dual_writers")?.passed).toBe(false);
+		expect(noDualWriter.artifacts[0]?.verified).toBe(false);
+	});
+
+	// claim: issue-182-EXT-1/E1a/production-entry-blocked-preflight-leaves-sources-and-backlog-untouched
+	// claim text: the standing migration entry runs a blocked opt-in preflight before any source, derivative, or backlog write
+	it("blocks the standing entry before backlog or derivative writes when preflight fails", async () => {
+		const config = testConfig(tempDir());
+		createOwnArtifact(config);
+		const source = ownPath(config);
+		seedMigrationBacklog(config);
+		const sourceBefore = fs.readFileSync(source);
+		const backlogPath = path.join(config.roundsDir, "index.backlog.json");
+		const backlogBefore = fs.readFileSync(backlogPath);
+
+		const { code, report } = await invoke(config, ["--preflight"]);
+
+		expect(code).toBe(1);
+		expect(report.preflight?.status).toBe("failed");
+		expect(report.applyAllowed).toBe(false);
+		expect(report.derivativePath).toBeUndefined();
+		expect(fs.readFileSync(source)).toEqual(sourceBefore);
+		expect(fs.readFileSync(backlogPath)).toEqual(backlogBefore);
+	});
+
+	// claim: issue-182-BR-12/BVR-5/passed-preflight-never-authorizes-live-apply
+	// claim text: a passed production-entry preflight remains offline evidence and cannot bypass separate live approval
+	it("does not let a passed preflight authorize an unapproved live apply", async () => {
+		const config = testConfig(tempDir());
+		createOwnArtifact(config);
+		const source = ownPath(config);
+		expandIndexSqliteArtifact(source);
+		const before = fs.readFileSync(source);
+		const attestation = JSON.stringify(cutoverAttestation(config.hostId));
+
+		const { code, report } = await invoke(config, ["--apply", "--preflight", "--attestation", attestation]);
+
+		expect(code).toBe(1);
+		expect(report.preflight?.status).toBe("passed");
+		expect(report.preflight?.applyAllowed).toBe(false);
+		expect(report.applyAllowed).toBe(false);
+		expect(report.liveExpansion).toBeUndefined();
+		expect(fs.readFileSync(source)).toEqual(before);
+	});
+});
+
 describe("standing migration rehearsal and approval gate", () => {
 	it("exposes one parameterized just migrate entry", () => {
 		const justfile = fs.readFileSync(new URL("../justfile", import.meta.url), "utf8");
@@ -242,6 +475,8 @@ describe("standing migration rehearsal and approval gate", () => {
 		expect(justfile).toContain("npx tsx scripts/migrate.ts {{args}}");
 	});
 
+	// claim: issue-182-SC-2/2/cutover-rehearsal-includes-committed-wal-rows
+	// claim text: cutover rehearsal includes committed WAL rows on a derivative and leaves the source artifact and sidecars unchanged
 	// claim: issue-181-SC-1/1/consistent-derivative-rehearsal
 	// claim text: a standing migration rehearsal copies every committed source row, expands only the derivative, and reports retention and retrieval verification while leaving the source unchanged
 	// scenario: an own artifact with committed WAL rows is rehearsed through just migrate
@@ -286,6 +521,46 @@ describe("standing migration rehearsal and approval gate", () => {
 			expect(fs.readFileSync(source)).toEqual(sourceBefore);
 			expect(fs.readFileSync(`${source}-wal`)).toEqual(walBefore);
 			expect(JSON.parse(fs.readFileSync(report.reportPath as string, "utf8")).status).toBe("passed");
+		} finally {
+			writer.close();
+		}
+	});
+
+	// claim: issue-182-SC-2/2/rollback-rehearsal-uses-wal-inclusive-derivative
+	// claim text: rollback rehearsal copies committed WAL rows into a JSON-only derivative and leaves the expanded source untouched
+	it("rehearses JSON-only rollback on a WAL-inclusive derivative without changing the source", async () => {
+		const config = testConfig(tempDir());
+		createOwnArtifact(config);
+		const source = ownPath(config);
+		const writer = new DatabaseSync(source);
+		try {
+			writer.exec("PRAGMA journal_mode=WAL");
+			writer
+				.prepare(
+					"INSERT INTO index_rows(file_path, label, model, vector, embedding_input_hash) VALUES (?, ?, ?, ?, ?)",
+				)
+				.run("round-wal.json:prompt", "prompt", "m", "[0,1]", "wal-hash");
+			expandIndexSqliteArtifact(source);
+			const sourceBefore = fs.readFileSync(source);
+			const walBefore = fs.existsSync(`${source}-wal`) ? fs.readFileSync(`${source}-wal`) : undefined;
+
+			const { code, report } = await invoke(config, ["--rollback"]);
+
+			expect(code).toBe(0);
+			expect(report.rehearsal).toBe("rollback");
+			expect(report.rollback?.rolledBack).toBe(true);
+			expect(report.verification?.passed).toBe(true);
+			const derivative = report.derivativePath as string;
+			expect(blobColumn(derivative)).toBeUndefined();
+			expect(readIndexSqliteRows(derivative)).toEqual(
+				expect.arrayContaining([
+					{ filePath: "round-a.json:prompt", vector: [1, 0], model: "m" },
+					{ filePath: "round-wal.json:prompt", vector: [0, 1], model: "m", embeddingInputHash: "wal-hash" },
+				]),
+			);
+			expect(blobColumn(source)).toBeDefined();
+			expect(fs.readFileSync(source)).toEqual(sourceBefore);
+			if (walBefore) expect(fs.readFileSync(`${source}-wal`)).toEqual(walBefore);
 		} finally {
 			writer.close();
 		}
@@ -352,6 +627,8 @@ describe("standing migration rehearsal and approval gate", () => {
 		}
 	}, 30_000);
 
+	// claim: issue-182-BR-12/BVR-5/live-resynchronization-requires-separate-exact-approval
+	// claim text: migration remains check/rehearse and a live resynchronization without exact own-artifact approval is blocked
 	// claim: issue-181-SC-7/5/refuses-live-apply-without-separate-explicit-approval
 	// claim text: live expansion requires separate explicit approval and leaves the source unchanged when approval is missing
 	// scenario: Scenario: Apply a separately approved expansion - unapproved attempt
@@ -401,6 +678,8 @@ describe("standing migration rehearsal and approval gate", () => {
 		);
 	});
 
+	// claim: issue-182-EXT-3/E1b/backlog-failure-remains-advisory
+	// claim text: backlog recording or clearing failure remains advisory and does not fail an otherwise safe migration
 	// claim: issue-181-EXT-7/E2e/keeps-backlog-failures-advisory
 	// claim text: an unusable advisory backlog does not fail the own-artifact operation or approved apply
 	// scenario: Scenario: Leave a foreign artifact unchanged during migration
@@ -540,6 +819,8 @@ describe("standing migration rehearsal and approval gate", () => {
 		);
 	});
 
+	// claim: issue-182-SC-7/3/approved-apply-writes-only-own-artifact
+	// claim text: an approved migration changes only the approved own artifact and preserves the foreign artifact bytes
 	// claim: issue-181-EXT-15/E4f/successful-apply-clears-own-only
 	// claim text: only a successful approved live apply clears the completed own backlog entry and preserves unrelated pending entries
 	// scenario: an approved live expansion completes with own and unrelated pending entries
@@ -622,6 +903,8 @@ describe("standing migration rehearsal and approval gate", () => {
 		);
 	});
 
+	// claim: issue-182-EXT-3/E1b/only-owner-may-apply-foreign-artifact
+	// claim text: migration approval cannot target a foreign artifact and leaves both owners' artifacts unchanged
 	it("refuses approval of a foreign artifact", async () => {
 		const config = testConfig(tempDir());
 		createOwnArtifact(config);
@@ -638,6 +921,8 @@ describe("standing migration rehearsal and approval gate", () => {
 		expect(fs.readFileSync(foreign)).toEqual(foreignBefore);
 	});
 
+	// claim: issue-182-EXT-5/E2b/failed-cutover-verification-discards-derivative
+	// claim text: failed cutover verification discards the derivative and closes apply and format-switch gates without changing the source
 	// claim: issue-181-EXT-8/E3a/failed-verification-discards-and-blocks
 	// claim text: failed derivative verification discards the derivative and blocks both live apply and the later format switch without changing the source
 	// scenario: derivative verification fails during rehearsal and during an attempted approved apply
@@ -660,6 +945,25 @@ describe("standing migration rehearsal and approval gate", () => {
 		expect(apply.code).toBe(1);
 		expect(apply.report.applyAllowed).toBe(false);
 		expect(apply.report.formatSwitchBlocked).toBe(true);
+		expect(fs.readFileSync(source)).toEqual(before);
+	});
+
+	// claim: issue-182-EXT-5/E2b/failed-rollback-verification-discards-derivative
+	// claim text: failed rollback verification discards the JSON-only derivative and blocks deployment while leaving the source unchanged
+	it("discards a derivative when rollback verification fails", async () => {
+		const config = testConfig(tempDir());
+		createOwnArtifact(config);
+		const source = ownPath(config);
+		expandIndexSqliteArtifact(source);
+		const before = fs.readFileSync(source);
+
+		const { code, report } = await invoke(config, ["--rollback"], { verifyRollback: failedVerification });
+
+		expect(code).toBe(1);
+		expect(report.derivativeDiscarded).toBe(true);
+		expect(fs.existsSync(report.derivativePath as string)).toBe(false);
+		expect(report.applyAllowed).toBe(false);
+		expect(report.formatSwitchBlocked).toBe(true);
 		expect(fs.readFileSync(source)).toEqual(before);
 	});
 
@@ -808,6 +1112,68 @@ describe("standing migration rehearsal and approval gate", () => {
 		expect(fs.readdirSync(runDir).filter((file) => file.includes(".tmp."))).toEqual([]);
 		expect(blobColumn(source)).toMatchObject({ type: "BLOB", notnull: 0 });
 	});
+	// claim: issue-182-EXT-9/E3b/concurrent-dual-written-row-survives-verification
+	// claim: issue-182-EXT-10/E3b/source-change-during-verification-requires-fresh-derivative
+	// claim text: a committed dual-written source row survives verification, and a source change rejects the old derivative and retries on a fresh derivative
+	it("retries a changed source on a fresh derivative and preserves dual-written rows", async () => {
+		const config = testConfig(tempDir());
+		createOwnArtifact(config);
+		const source = ownPath(config);
+		expandIndexSqliteArtifact(source);
+		let firstDerivative: string | undefined;
+		let injectedBytes: Buffer | undefined;
+		let calls = 0;
+
+		const { code, report } = await invoke(config, [], {
+			verifyExpansion: (baselinePath, expandedPath) => {
+				calls++;
+				if (calls === 1) {
+					firstDerivative = expandedPath;
+					appendIndexRowsToSqlite(
+						config.roundsDir,
+						[
+							{
+								filePath: "round-concurrent.json:prompt",
+								vector: [0.25, 0.75],
+								model: "m",
+								embeddingInputHash: "concurrent-hash",
+							},
+						],
+						{ hostname: config.hostId },
+					);
+					injectedBytes = fs.readFileSync(source);
+				}
+				return verifyMigration(baselinePath, expandedPath);
+			},
+		});
+
+		expect(code).toBe(0);
+		expect(calls).toBe(2);
+		expect(report.rehearsalRetries).toBe(1);
+		expect(firstDerivative).toBeDefined();
+		expect(fs.existsSync(firstDerivative as string)).toBe(false);
+		expect(report.derivativePath).not.toBe(firstDerivative);
+		expect(readIndexSqliteRows(report.derivativePath as string)).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({
+					filePath: "round-concurrent.json:prompt",
+					embeddingInputHash: "concurrent-hash",
+				}),
+			]),
+		);
+		expect(injectedBytes).toBeDefined();
+		expect(fs.readFileSync(source)).toEqual(injectedBytes as Buffer);
+		const db = new DatabaseSync(source, { readOnly: true });
+		try {
+			const row = db
+				.prepare("SELECT vector, vector_blob FROM index_rows WHERE file_path = ?")
+				.get("round-concurrent.json:prompt") as { vector: string; vector_blob: Uint8Array };
+			expect(row.vector).toBe("[0.25,0.75]");
+			expect(Buffer.from(row.vector_blob).equals(Buffer.from(encodeVectorBlob([0.25, 0.75])))).toBe(true);
+		} finally {
+			db.close();
+		}
+	});
 });
 
 describe("real migration verification against mutated derivatives", () => {
@@ -906,10 +1272,11 @@ describe("script source revalidation", () => {
 		const source = ownPath(config);
 		seedImportMarker(source);
 		let injectedBytes: Buffer | undefined;
+		let revision = 0;
 
 		const { code, report } = await invoke(config, [], {
 			verifyExpansion: (baselinePath, expandedPath) => {
-				mutateArtifact(source, mutation);
+				mutateArtifact(source, mutation, revision++);
 				injectedBytes = fs.readFileSync(source);
 				return verifyMigration(baselinePath, expandedPath);
 			},
@@ -918,6 +1285,7 @@ describe("script source revalidation", () => {
 		expect(injectedBytes).toBeDefined();
 		expect(code).toBe(1);
 		expect(report.status).toBe("failed");
+		expect(report.rehearsalRetries).toBe(2);
 		expect(report.error).toContain("source changed during rehearsal");
 		expect(report.derivativeDiscarded).toBe(true);
 		expect(fs.existsSync(report.derivativePath as string)).toBe(false);

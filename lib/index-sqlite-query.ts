@@ -4,6 +4,14 @@ import { DatabaseSync } from "node:sqlite";
 import { load } from "sqlite-vec";
 import { dedupeIndexEntries, indexRoundFileFromPath, indexRowMergeKey } from "./index-io.ts";
 import { type IndexSqliteFs, labelSuffixSql, metadataFromRow, resolveIndexArtifacts } from "./index-sqlite.ts";
+import {
+	assertVectorBlobSchema,
+	decodeVectorBlob,
+	encodeVectorBlob,
+	hasVectorBlobColumn,
+	parseVectorJson,
+	vectorBlobFromValue,
+} from "./index-sqlite-vector.ts";
 import { readIndexSqliteRows } from "./index-sqlite-write.ts";
 import type { IndexEntry, IndexEntryMetadata } from "./index-storage.ts";
 
@@ -109,10 +117,17 @@ export interface QuerySqliteRoundsOptions extends QuerySqliteIndexBaseOptions {
 	scopeRoundFiles?: ReadonlySet<string>;
 }
 
+interface QueryableSchema {
+	name: string;
+	order: number;
+	hasVectorBlob: boolean;
+}
+
 interface RawQueryRow {
 	file_path: unknown;
 	model: unknown;
 	vector: unknown;
+	vector_derived?: unknown;
 	embedding_input_hash: unknown;
 	dist: unknown;
 	src_order: unknown;
@@ -148,6 +163,18 @@ function readOnlyUri(artifactPath: string): string {
 
 /** `vector <> '[]'` mirrors the CSV path's skip: an empty vector never matches a non-empty query vector's dimension. */
 const DIMENSION_GUARD = `(length(vector) - length(replace(vector, ',', '')) + 1) = ? AND vector <> '[]'`;
+
+/**
+ * Derived rows use their byte length for the dimension guard. Invalid required
+ * representations stay eligible for sqlite-vec to reject; only valid empty and
+ * valid dimension-mismatched rows are skipped.
+ */
+const DERIVED_DIMENSION_GUARD = `(
+	vector_blob IS NULL
+	OR typeof(vector_blob) != 'blob'
+	OR length(vector_blob) % 4 != 0
+	OR (length(vector_blob) > 0 AND length(vector_blob) = ? * 4)
+)`;
 
 /**
  * Round key of an index row — the row's `file_path` with the label suffix
@@ -457,6 +484,63 @@ export function loadForeignIndexSqlite(
 	return result;
 }
 
+/** One foreign SQLite artifact with metadata-only rows. */
+export interface ForeignIndexMetadataArtifact {
+	/** Absolute path of the foreign artifact. */
+	path: string;
+	/** Basename of the artifact. */
+	name: string;
+	/** Metadata rows; no vector payload is selected or decoded. */
+	entries: IndexEntryMetadata[];
+}
+
+/**
+ * Metadata-only foreign read for reference probes and backlog descriptions.
+ * Artifact discovery, ordering, schema checks, read-only opens, and corrupt
+ * artifact warnings match {@link loadForeignIndexSqlite}; only file path and
+ * model columns are fetched.
+ */
+export function loadForeignIndexSqliteMetadata(
+	roundsDir: string,
+	opts: QuerySqliteIndexBaseOptions = {},
+): ForeignIndexMetadataArtifact[] {
+	const warn = opts.warn ?? console.warn;
+	const fsImpl = opts.fsImpl ?? fs;
+	const { artifacts } = resolveIndexArtifacts(roundsDir, {
+		configuredHostId: opts.configuredHostId,
+		hostname: opts.hostname,
+		fsImpl,
+	});
+	const foreign = artifacts
+		.filter((artifact) => artifact.ownership === "foreign")
+		.sort((a, b) => a.name.localeCompare(b.name));
+	const result: ForeignIndexMetadataArtifact[] = [];
+	for (const artifact of foreign) {
+		if (!fsImpl.existsSync(artifact.path)) continue;
+		try {
+			const db = new DatabaseSync(artifact.path, { allowExtension: true, readOnly: true });
+			try {
+				const columns = db.prepare("PRAGMA table_info(index_rows)").all() as Array<{
+					name?: unknown;
+					type?: unknown;
+					notnull?: unknown;
+				}>;
+				assertVectorBlobSchema(columns);
+				const rows = db.prepare("SELECT file_path, model FROM index_rows ORDER BY rowid").all() as Array<{
+					file_path: unknown;
+					model: unknown;
+				}>;
+				result.push({ path: artifact.path, name: artifact.name, entries: rows.map(metadataFromRow) });
+			} finally {
+				db.close();
+			}
+		} catch (err) {
+			warn(`Skipping corrupt index artifact ${artifact.path}: ${err instanceof Error ? err.message : String(err)}`);
+		}
+	}
+	return result;
+}
+
 /**
  * Foreign SQLite artifacts that still hold a row for `filename` (own and
  * legacy excluded) — the DB form of the CSV shard's
@@ -469,7 +553,7 @@ export function foreignSqliteShardsReferencing(
 	opts: QuerySqliteIndexBaseOptions = {},
 ): string[] {
 	const base = filename.split(path.sep).pop() ?? filename;
-	return loadForeignIndexSqlite(roundsDir, opts)
+	return loadForeignIndexSqliteMetadata(roundsDir, opts)
 		.filter((artifact) =>
 			artifact.entries.some((entry) => path.basename(indexRoundFileFromPath(entry.filePath)) === base),
 		)
@@ -491,7 +575,7 @@ function scoringSort(rows: Array<{ similarity: number; srcOrder: number; srcRowI
 function openQueryableArtifacts(
 	roundsDir: string,
 	opts: QuerySqliteIndexBaseOptions,
-): { db: DatabaseSync; schemas: Array<{ name: string; order: number }>; fallbackModel: string } | null {
+): { db: DatabaseSync; schemas: QueryableSchema[]; fallbackModel: string } | null {
 	const warn = opts.warn ?? console.warn;
 	const fsImpl = opts.fsImpl ?? fs;
 
@@ -517,13 +601,18 @@ function openQueryableArtifacts(
 			indexRowMergeKey(String(filePath), typeof model === "string" ? model : ""),
 		);
 
-		const schemas: Array<{ name: string; order: number }> = [];
+		const schemas: QueryableSchema[] = [];
 		for (const artifact of queryable) {
 			const name = `artifact${schemas.length}`;
 			try {
 				db.exec(`ATTACH DATABASE '${readOnlyUri(artifact.path)}' AS "${name}"`);
 				db.prepare(`SELECT 1 FROM "${name}".index_rows LIMIT 0`).all();
-				schemas.push({ name, order: schemas.length });
+				const columns: Array<{ name?: unknown; type?: unknown; notnull?: unknown }> = [];
+				for (const column of db.prepare(`PRAGMA "${name}".table_info(index_rows)`).iterate()) {
+					columns.push(column);
+				}
+				assertVectorBlobSchema(columns);
+				schemas.push({ name, order: schemas.length, hasVectorBlob: hasVectorBlobColumn(columns) });
 			} catch (err) {
 				try {
 					db.exec(`DETACH DATABASE "${name}"`);
@@ -625,7 +714,7 @@ export function queryIndexSqliteRounds(
  * GROUP BY round file keeping the best (first) row per round, LIMIT counts
  * the DISTINCT ROUNDS — the budget is pushed down, never over-fetched. */
 function roundGroupBranches(
-	schemas: ReadonlyArray<{ name: string; order: number }>,
+	schemas: ReadonlyArray<QueryableSchema>,
 	fallbackModel: string,
 	model: string,
 	queryVector: number[],
@@ -633,15 +722,22 @@ function roundGroupBranches(
 ): Array<{ sql: string; args: unknown[] }> {
 	const { sql: modelPredicate, args: modelArgs } = modelPredicateSql(model, fallbackModel);
 	const scopeArgs = opts.scopeRoundFiles ? [...opts.scopeRoundFiles] : [];
+	const queryVectorJson = JSON.stringify(queryVector);
+	const queryVectorBlob = encodeVectorBlob(queryVector);
 	// The scope filter runs in the final SELECT (on the derived round key),
 	// never in `cand` — filtering candidates before the merge-key dedupe
 	// would resurrect duplicate rows the dedupe is meant to drop.
 
-	return schemas.map(({ name, order }) => {
+	return schemas.map(({ name, order, hasVectorBlob }) => {
+		const vectorGuard = hasVectorBlob ? DERIVED_DIMENSION_GUARD : DIMENSION_GUARD;
+		const vectorSelection = hasVectorBlob
+			? "vector_blob AS vector, 1 AS vector_derived"
+			: "vector, 0 AS vector_derived";
+		const queryVectorValue = hasVectorBlob ? queryVectorBlob : queryVectorJson;
 		const sql = `WITH cand AS (
-			SELECT file_path, model, vector, embedding_input_hash, rowid AS src_rowid
+			SELECT file_path, model, ${vectorSelection}, embedding_input_hash, rowid AS src_rowid
 			FROM "${name}".index_rows
-			WHERE ${modelPredicate} AND ${DIMENSION_GUARD}
+			WHERE ${modelPredicate} AND ${vectorGuard}
 		), ranked AS (
 			SELECT *, row_number() OVER (
 				PARTITION BY merge_key(file_path, model) ORDER BY src_rowid
@@ -651,7 +747,7 @@ function roundGroupBranches(
 			) AS best_rn
 			FROM cand
 		)
-		SELECT ${ROUND_KEY_SELECT}, file_path, model, vector, embedding_input_hash, dist, ${order} AS src_order, src_rowid
+		SELECT ${ROUND_KEY_SELECT}, file_path, model, vector, vector_derived, embedding_input_hash, dist, ${order} AS src_order, src_rowid
 		FROM (
 			SELECT *, vec_distance_cosine(?, vector) AS dist FROM ranked
 		)
@@ -661,37 +757,36 @@ function roundGroupBranches(
 		LIMIT ?`;
 		return {
 			sql,
-			args: [
-				...modelArgs,
-				queryVector.length,
-				JSON.stringify(queryVector),
-				JSON.stringify(queryVector),
-				...scopeArgs,
-				opts.limit,
-			],
+			args: [...modelArgs, queryVector.length, queryVectorValue, queryVectorValue, ...scopeArgs, opts.limit],
 		};
 	});
 }
 
 function queryOneModel(
 	db: DatabaseSync,
-	schemas: ReadonlyArray<{ name: string; order: number }>,
+	schemas: ReadonlyArray<QueryableSchema>,
 	model: string,
 	queryVector: number[],
 	fallbackModel: string,
 	limit: number,
 ): ScoredQueryRow[] {
 	const queryVectorJson = JSON.stringify(queryVector);
+	const queryVectorBlob = encodeVectorBlob(queryVector);
 	const { sql: modelPredicate, args: modelArgs } = modelPredicateSql(model, fallbackModel);
-	const branches = schemas.map(({ name, order }) => {
+	const branches = schemas.map(({ name, order, hasVectorBlob }) => {
+		const vectorColumn = hasVectorBlob ? "vector_blob" : "vector";
+		const vectorGuard = hasVectorBlob ? DERIVED_DIMENSION_GUARD : DIMENSION_GUARD;
+		const vectorSelection = hasVectorBlob
+			? "vector_blob AS vector, 1 AS vector_derived"
+			: "vector, 0 AS vector_derived";
 		return {
 			order,
-			sql: `SELECT file_path, model, vector, embedding_input_hash,
-				vec_distance_cosine(?, vector) AS dist,
+			sql: `SELECT file_path, model, ${vectorSelection}, embedding_input_hash,
+				vec_distance_cosine(?, ${vectorColumn}) AS dist,
 				${order} AS src_order, rowid AS src_rowid
 				FROM "${name}".index_rows
-				WHERE ${modelPredicate} AND ${DIMENSION_GUARD}`,
-			args: [queryVectorJson, ...modelArgs, queryVector.length],
+				WHERE ${modelPredicate} AND ${vectorGuard}`,
+			args: [hasVectorBlob ? queryVectorBlob : queryVectorJson, ...modelArgs, queryVector.length],
 		};
 	});
 
@@ -703,7 +798,7 @@ function queryOneModel(
 		) AS rn
 		FROM cand
 	)
-	SELECT file_path, model, vector, embedding_input_hash, dist, src_order, src_rowid
+	SELECT file_path, model, vector, vector_derived, embedding_input_hash, dist, src_order, src_rowid
 	FROM ded
 	WHERE rn = 1
 	ORDER BY dist ASC, src_order ASC, src_rowid ASC
@@ -718,9 +813,17 @@ function queryOneModel(
 }
 
 function toScoredRow(row: RawQueryRow): ScoredQueryRow {
+	let vector: number[];
+	if (row.vector_derived === 1) {
+		const blob = vectorBlobFromValue(row.vector);
+		if (blob === null) throw new Error("missing required vector_blob");
+		vector = decodeVectorBlob(blob);
+	} else {
+		vector = parseVectorJson(row.vector);
+	}
 	const entry: IndexEntry = {
 		...metadataFromRow(row),
-		vector: JSON.parse(String(row.vector)) as number[],
+		vector,
 	};
 	const hash = row.embedding_input_hash;
 	if (typeof hash === "string" && hash !== "") entry.embeddingInputHash = hash;

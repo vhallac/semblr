@@ -1,9 +1,12 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import { ownSqliteArtifactPath } from "../lib/index-sqlite.ts";
-import { appendIndexRowToSqlite, readIndexSqliteRows } from "../lib/index-sqlite-write.ts";
+import { expandIndexSqliteArtifact } from "../lib/index-sqlite-migrate.ts";
+import { encodeVectorBlob } from "../lib/index-sqlite-vector.ts";
+import { appendIndexRowToSqlite, readIndexSqliteRows, rewriteOwnIndexSqlite } from "../lib/index-sqlite-write.ts";
 import { runEraseShortEmbeddings } from "./erase-short-embeddings.ts";
 
 describe("erase-short-embeddings", () => {
@@ -185,6 +188,50 @@ describe("erase-short-embeddings", () => {
 		const retained = retainedRows(dir);
 		expect(retained).toHaveLength(2);
 
+		fs.rmSync(dir, { recursive: true, force: true });
+	});
+
+	// claim: issue-182-SC-5/3/maintenance-full-row-reads-use-derived-vectors
+	// claim text: maintenance rewrite baselines use derived full rows without changing row identity
+	// claim: issue-182-SC-8/4/maintenance-rewrite-preserves-concurrent-row-rules
+	// claim text: derived fresh rows retain rewrite baseline identity and concurrent-row preservation rules
+	// claim: issue-182-BR-8/BVR-4/maintenance-rewrite-parity-is-rounding-only
+	// claim text: maintenance rewrites preserve identities and accepted float32 rounding without partial writes
+	it("uses derived fresh rows and aborts malformed maintenance baselines atomically", () => {
+		const dir = makeTempDir();
+		seedIndexRows(dir, [
+			{ roundFile: "base.json", suffix: "prompt" },
+			{ roundFile: "live.json", suffix: "prompt" },
+		]);
+		const artifact = artifactPath(dir);
+		expandIndexSqliteArtifact(artifact);
+		const baseline = readIndexSqliteRows(artifact).map((entry) => ({
+			filePath: entry.filePath,
+			vector: entry.vector,
+			model: entry.model,
+			embeddingInputHash: entry.embeddingInputHash,
+		}));
+		const updateBlob = (filePath: string, blob: Uint8Array) => {
+			const db = new DatabaseSync(artifact);
+			try {
+				db.prepare("UPDATE index_rows SET vector_blob = ? WHERE file_path = ?").run(blob, filePath);
+			} finally {
+				db.close();
+			}
+		};
+		updateBlob("live.json:prompt", encodeVectorBlob([0.7, 0.8]));
+
+		rewriteOwnIndexSqlite(dir, [], { configuredHostId: HOST, baselineEntries: baseline });
+		expect(readIndexSqliteRows(artifact)).toEqual([
+			{ filePath: "live.json:prompt", vector: [Math.fround(0.7), Math.fround(0.8)] },
+		]);
+
+		updateBlob("live.json:prompt", new Uint8Array([0, 0, 0]));
+		const before = fs.readFileSync(artifact);
+		expect(() => rewriteOwnIndexSqlite(dir, [], { configuredHostId: HOST, baselineEntries: baseline })).toThrow(
+			/vector_blob/,
+		);
+		expect(fs.readFileSync(artifact)).toEqual(before);
 		fs.rmSync(dir, { recursive: true, force: true });
 	});
 

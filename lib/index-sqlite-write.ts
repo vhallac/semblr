@@ -3,12 +3,18 @@ import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { load } from "sqlite-vec";
 import { metadataFromRow, ownSqliteArtifactPath } from "./index-sqlite.ts";
-import { encodeVectorBlob } from "./index-sqlite-migrate.ts";
 import {
 	discardCorruptArtifactGuarded,
 	isOwnArtifactHealthy,
 	type RecoveryLockAcquire,
 } from "./index-sqlite-recovery.ts";
+import {
+	assertVectorBlobSchema,
+	decodeVectorBlob,
+	decodeVectorRow,
+	encodeVectorBlob,
+	hasVectorBlobColumn,
+} from "./index-sqlite-vector.ts";
 import type { IndexEntry, IndexEntryMetadata } from "./index-storage.ts";
 
 /**
@@ -106,10 +112,10 @@ function splitLabel(filePath: string): string {
 	return match?.[1] ?? "";
 }
 
-function rowToEntry(row: Record<string, unknown>): IndexEntry {
+function rowToEntry(row: Record<string, unknown>, hasVectorBlob: boolean): IndexEntry {
 	const entry: IndexEntry = {
 		...metadataFromRow(row),
-		vector: JSON.parse(String(row.vector)) as number[],
+		vector: decodeVectorRow(row, hasVectorBlob),
 	};
 	const hash = row.embedding_input_hash;
 	if (typeof hash === "string" && hash !== "") entry.embeddingInputHash = hash;
@@ -221,7 +227,7 @@ export function appendIndexRowsToSqlite(
 	try {
 		db.exec("BEGIN IMMEDIATE");
 		const columns = db.prepare("PRAGMA table_info(index_rows)").all() as Array<{ name: unknown }>;
-		const hasVectorBlob = columns.some((column) => column.name === "vector_blob");
+		const hasVectorBlob = hasVectorBlobColumn(columns);
 		const upsert = db.prepare(
 			hasVectorBlob
 				? `INSERT INTO index_rows (file_path, label, model, vector, embedding_input_hash, vector_blob)
@@ -280,14 +286,17 @@ export interface RewriteOwnIndexOptions extends AppendIndexRowsOptions {
  * semantics suffice (no duplicate lines to count).
  */
 function rowIndexKey(row: IndexSqliteWriteRow): string {
-	return JSON.stringify([row.filePath, row.model ?? "", row.vector, row.embeddingInputHash ?? null]);
+	// Baseline snapshots and fresh rows can use different representations;
+	// compare both in the canonical float32 domain used by derived vectors.
+	const vector = decodeVectorBlob(encodeVectorBlob(row.vector));
+	return JSON.stringify([row.filePath, row.model ?? "", vector, row.embeddingInputHash ?? null]);
 }
 
-function storedRowToWriteRow(row: Record<string, unknown>): IndexSqliteWriteRow {
+function storedRowToWriteRow(row: Record<string, unknown>, hasVectorBlob: boolean): IndexSqliteWriteRow {
 	const hash = row.embedding_input_hash;
 	const writeRow: IndexSqliteWriteRow = {
 		...metadataFromRow(row),
-		vector: JSON.parse(String(row.vector)) as number[],
+		vector: decodeVectorRow(row, hasVectorBlob),
 	};
 	if (typeof hash === "string" && hash !== "") writeRow.embeddingInputHash = hash;
 	return writeRow;
@@ -312,20 +321,26 @@ export function rewriteOwnIndexSqlite(
 	const { db, ownPath } = openOwnIndexSqlite(roundsDir, opts);
 	try {
 		db.exec("BEGIN IMMEDIATE");
+		const columns = db.prepare("PRAGMA table_info(index_rows)").all() as Array<{
+			name?: unknown;
+			type?: unknown;
+			notnull?: unknown;
+		}>;
+		assertVectorBlobSchema(columns);
+		const hasVectorBlob = hasVectorBlobColumn(columns);
+		const vectorSelection = hasVectorBlob ? ", vector_blob" : "";
 		const finalRows: IndexSqliteWriteRow[] = [...entries];
 		if (opts.baselineEntries) {
 			const baselineKeys = new Set(opts.baselineEntries.map(rowIndexKey));
 			const freshRows = db
-				.prepare("SELECT file_path, model, vector, embedding_input_hash FROM index_rows")
+				.prepare(`SELECT file_path, model, vector, embedding_input_hash${vectorSelection} FROM index_rows`)
 				.all() as Record<string, unknown>[];
 			for (const row of freshRows) {
-				const candidate = storedRowToWriteRow(row);
+				const candidate = storedRowToWriteRow(row, hasVectorBlob);
 				if (!baselineKeys.has(rowIndexKey(candidate))) finalRows.push(candidate);
 			}
 		}
 		db.exec("DELETE FROM index_rows");
-		const columns = db.prepare("PRAGMA table_info(index_rows)").all() as Array<{ name: unknown }>;
-		const hasVectorBlob = columns.some((column) => column.name === "vector_blob");
 		const upsert = db.prepare(
 			hasVectorBlob
 				? `INSERT INTO index_rows (file_path, label, model, vector, embedding_input_hash, vector_blob)
@@ -414,11 +429,18 @@ export function readIndexSqliteRows(artifactPath: string): IndexEntry[] {
 	if (!fs.existsSync(artifactPath)) return [];
 	const db = new DatabaseSync(artifactPath, { allowExtension: true, readOnly: true });
 	try {
-		const rows = db.prepare("SELECT file_path, model, vector, embedding_input_hash FROM index_rows").all() as Record<
-			string,
-			unknown
-		>[];
-		return rows.map(rowToEntry);
+		const columns = db.prepare("PRAGMA table_info(index_rows)").all() as Array<{
+			name?: unknown;
+			type?: unknown;
+			notnull?: unknown;
+		}>;
+		assertVectorBlobSchema(columns);
+		const hasVectorBlob = hasVectorBlobColumn(columns);
+		const vectorSelection = hasVectorBlob ? ", vector_blob" : "";
+		const rows = db
+			.prepare(`SELECT file_path, model, vector, embedding_input_hash${vectorSelection} FROM index_rows`)
+			.all() as Record<string, unknown>[];
+		return rows.map((row) => rowToEntry(row, hasVectorBlob));
 	} catch (err) {
 		// A corrupt artifact must not crash readers that treat it as empty;
 		// the recovery path (unit-008) decides what a missing table means.

@@ -140,16 +140,14 @@ treatment, while legacy adoption and BM25 remain out of scope. R9.F2 makes the
 inline own-artifact label guard metadata-only, removing the resolved inline
 full-row exception described above.
 
-## Temporary amendment (Issue #181 — dual-format JSON-authoritative stage)
+## Temporary amendment (Issue #181 — dual-format expansion)
 
 For Issue #181, an own SQLite artifact may additionally have a nullable
-`vector_blob BLOB` column. This supplements the schema above; it does not
-replace the authoritative JSON `vector` column or approve a later format
-switch.
+`vector_blob BLOB` column. The original JSON `vector` remains stored for
+compatibility and rollback. The #181 JSON-authoritative read rule was a
+temporary compatibility stage and is superseded for expanded artifacts by the
+#182 amendment below.
 
-- **JSON remains authoritative.** Production reads, ranking, filtering, and
-  full-row paths use the current original JSON `vector` for both old and
-  expanded artifacts. BLOB ranking is confined to offline parity probes.
 - **Expanded own artifacts dual-write.** Append/upsert, wholesale rewrite,
   legacy adoption, and recovery rebuild write the original JSON and derived
   little-endian float32 BLOB together in the existing transaction. Unexpanded
@@ -168,6 +166,34 @@ switch.
   an already-current run is a byte-identical no-op, and malformed or failed
   expansion rolls back without changing the source.
 
-This is a temporary compatibility stage for #181. BLOB-authoritative
-production reads, JSON removal, and Issue #182 remain out of scope; the
-proposed compatible-expansion decision is recorded in decision 035.
+## Amendment (Issue #182 — derived-authoritative reads with original dual-write)
+
+For expanded own artifacts, required row-ranked, round-ranked, ranking,
+filtering, merged full-row, eval, and maintenance reads use the derived
+little-endian float32 `vector_blob` as the authoritative vector. Legacy
+JSON-only artifacts continue to decode the original JSON `vector`; there is
+no implicit schema expansion. The original JSON `vector` is retained and
+written transactionally with the derived BLOB on every own append/upsert,
+rewrite, adoption, and recovery path, preserving rollback media.
+
+- **Required derived values fail closed.** Missing or malformed derived
+  values fail the required read without JSON fallback; empty derived values
+  remain skipped. Cutover verification and preflight reject missing, stale,
+  or malformed values and block deployment.
+- **Mixed deployments preserve read rules.** Expanded and legacy artifacts
+  can be read together with the existing model fallback, filters, dedupe,
+  grouping, limits, tie-breaks, metadata, hashes, and markers.
+- **Rehearsal and rollback remain derivative-only.** `just migrate`
+  defaults to WAL-inclusive consistent derivatives. `--preflight` requires
+  explicit per-host `--attestation` evidence; `--rollback` rehearses JSON-only
+  rollback on a derivative and cannot be combined with live apply. Failed
+  verification discards the derivative and blocks cutover.
+- **Live apply remains separately approved.** A passed rehearsal, preflight,
+  acceptance report, PR, or merge does not approve live apply or production
+  cutover. Exact `--apply --approve <own-artifact>` approval remains required;
+  JSON removal and Issue #183 are not approved.
+
+The offline `issue-182-parity-v1` acceptance evidence and the claim blocks
+recorded in `docs/issue-182-claim-coverage.md` are the verification account;
+they are not live deployment approval. Decision 035 records the compatible
+expansion and cutover boundary.

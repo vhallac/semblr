@@ -72,13 +72,21 @@ erase-short-embeddings *args:
 query query *args:
     echo "search interactions for '{{query}}'" | pi --print --no-builtin-tools -e ./src/semblr.ts
 
-# Rehearse compatible SQLite BLOB expansion on a consistent derivative.
+# Rehearse derived-authoritative BLOB expansion on a consistent derivative.
 # Default is check/rehearse; live apply requires separate per-artifact approval.
+# Optional offline gates:
+#   just migrate --preflight --attestation '<host-attestation-json>'
+#   just migrate --rollback
 # Usage: just migrate
 #        just migrate --apply --approve /path/to/rounds/index.<hostId>.sqlite
 migrate *args:
     SEMBLR_ROUNDS_DIR="{{SEMBLR_ROUNDS_DIR}}" \
         npx tsx scripts/migrate.ts {{args}}
+
+# Run offline Issue #182 acceptance probes and write JSON/Markdown reports.
+# No live artifact access, apply, or approval is permitted.
+issue-182-acceptance *args:
+    npx tsx scripts/issue-182-acceptance.ts {{args}}
 
 # Create a frozen local corpus snapshot for retrieval evaluation
 # Usage: just snapshot

@@ -12,8 +12,8 @@ One indexed line per decision. Newest at the top.
 
 ## Multi-host index layout
 
-- 035 — Compatible SQLite BLOB expansion with JSON-authoritative reads — proposed
-- 033 — SQLite per-host embedding-index artifact — accepted (temporarily amended for Issue #181's dual-format JSON-authoritative stage)
+- 035 — Compatible SQLite BLOB expansion and derived-authoritative reads — proposed (Issue #182 implementation; no live cutover or #183 approval)
+- 033 — SQLite per-host embedding-index artifact — accepted (amended for Issue #181 dual-write and Issue #182 derived-authoritative/original-dual-write storage)
 - 026 — Per-host keyword indexes: BM25 and tool-index shards — accepted
 - 025 — Foreign shards are read-only; shared round files are kept and reported — accepted (amended for SQLite, PR #174 R5.F1: marker-based adoption replaces claim-by-rename)
 - 024 — Legacy index adoption by rename and shard discovery exclusions — accepted (amended by #158: import-on-first-write)

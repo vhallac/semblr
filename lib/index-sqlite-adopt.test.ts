@@ -11,6 +11,7 @@ import {
 	forEachIndexLine,
 	readOwnIndexSqlite,
 } from "./index-sqlite-adopt.ts";
+import { expandIndexSqliteArtifact } from "./index-sqlite-migrate.ts";
 import {
 	appendIndexRowToSqlite,
 	countIndexSqliteRows,
@@ -262,6 +263,33 @@ describe("SQLite artifact wins over legacy CSV (EXT-2)", () => {
 		expect(rows).toEqual([{ filePath: "aaa111.json:prompt", vector: [0.1, 0.2], model: "m1" }]);
 		// The CSV is gone from the read path — a CSV-only read finds nothing.
 		expect(fs.existsSync(path.join(tempDir, "index.csv"))).toBe(false);
+	});
+
+	// claim: issue-182-SC-5/3/own-full-row-reads-use-derived-vectors
+	// claim text: own full-row reads return derived values with metadata and hashes intact
+	// claim: issue-182-BR-8/BVR-4/own-full-row-parity-is-rounding-only
+	// claim text: own full-row identities and metadata are preserved with accepted float32 rounding
+	it("readOwnIndexSqlite uses derived vectors for expanded artifacts", () => {
+		appendIndexRowToSqlite(
+			tempDir,
+			{
+				filePath: "expanded.json:prompt",
+				vector: [0.1, 0.2],
+				model: "m1",
+				embeddingInputHash: "hash-expanded",
+			},
+			HOST,
+		);
+		expect(expandIndexSqliteArtifact(path.join(tempDir, OWN_ARTIFACT)).schemaAdded).toBe(true);
+
+		expect(readOwnIndexSqlite(tempDir, HOST)).toEqual([
+			{
+				filePath: "expanded.json:prompt",
+				vector: [Math.fround(0.1), Math.fround(0.2)],
+				model: "m1",
+				embeddingInputHash: "hash-expanded",
+			},
+		]);
 	});
 
 	it("readOwnIndexSqlite preserves vectors and hashes for legacy and current models", () => {

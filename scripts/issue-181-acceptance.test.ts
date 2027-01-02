@@ -11,7 +11,9 @@ import {
 } from "./issue-181-acceptance.ts";
 
 const dirs: string[] = [];
-const loadOptions = { tags: ["load"] };
+// These offline probes archive a base revision and run SQLite fixtures; they are
+// intentionally opt-in because they are CPU/I/O intensive under parallel verification.
+const loadOptions = { tags: ["load"], timeout: 30_000 };
 
 function tempDir(): string {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "issue-181-acceptance-test-"));
