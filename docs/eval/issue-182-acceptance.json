@@ -1,0 +1,971 @@
+{
+  "fixture": "issue-182-parity-v1",
+  "baseRevision": "198483ffc697ad99ddc0124f671d3db196b65b1a",
+  "matrices": {
+    "181-legacy": {
+      "accepted": true,
+      "variants": {
+        "full": {
+          "accepted": true,
+          "row": {
+            "accepted": true,
+            "orderedIdsMatch": true,
+            "maxCosineDrift": 0,
+            "differences": []
+          },
+          "round": {
+            "accepted": true,
+            "orderedIdsMatch": true,
+            "maxCosineDrift": 0,
+            "differences": []
+          },
+          "roundWinners": {
+            "accepted": true,
+            "differences": []
+          },
+          "differences": [],
+          "rowCount": 10,
+          "roundCount": 7
+        },
+        "limited": {
+          "accepted": true,
+          "row": {
+            "accepted": true,
+            "orderedIdsMatch": true,
+            "maxCosineDrift": 0,
+            "differences": []
+          },
+          "round": {
+            "accepted": true,
+            "orderedIdsMatch": true,
+            "maxCosineDrift": 0,
+            "differences": []
+          },
+          "roundWinners": {
+            "accepted": true,
+            "differences": []
+          },
+          "differences": [],
+          "rowCount": 3,
+          "roundCount": 2
+        },
+        "scoped": {
+          "accepted": true,
+          "row": {
+            "accepted": true,
+            "orderedIdsMatch": true,
+            "maxCosineDrift": 0,
+            "differences": []
+          },
+          "round": {
+            "accepted": true,
+            "orderedIdsMatch": true,
+            "maxCosineDrift": 0,
+            "differences": []
+          },
+          "roundWinners": {
+            "accepted": true,
+            "differences": []
+          },
+          "differences": [],
+          "rowCount": 10,
+          "roundCount": 2
+        },
+        "modelFiltered": {
+          "accepted": true,
+          "row": {
+            "accepted": true,
+            "orderedIdsMatch": true,
+            "maxCosineDrift": 0,
+            "differences": []
+          },
+          "round": {
+            "accepted": true,
+            "orderedIdsMatch": true,
+            "maxCosineDrift": 0,
+            "differences": []
+          },
+          "roundWinners": {
+            "accepted": true,
+            "differences": []
+          },
+          "differences": [],
+          "rowCount": 7,
+          "roundCount": 6
+        }
+      },
+      "fullRow": {
+        "accepted": true,
+        "orderedIdsMatch": true,
+        "metadata": {
+          "accepted": true,
+          "differences": []
+        },
+        "vectors": {
+          "accepted": true,
+          "maxDrift": 0,
+          "differences": []
+        },
+        "differences": []
+      },
+      "fullRowRaw": {
+        "accepted": true,
+        "orderedIdsMatch": true,
+        "metadata": {
+          "accepted": true,
+          "differences": []
+        },
+        "vectors": {
+          "accepted": true,
+          "maxDrift": 0,
+          "differences": []
+        },
+        "differences": []
+      },
+      "cosine": {
+        "accepted": true,
+        "orderedIdsMatch": true,
+        "maxCosineDrift": 0,
+        "differences": [],
+        "pairCount": 10
+      },
+      "checks": {
+        "rowLimit": true,
+        "roundLimit": true,
+        "scope": true,
+        "dedupe": true,
+        "grouping": true,
+        "tieBreak": true,
+        "emptySkipped": true,
+        "modelFilter": true,
+        "beyondTopK": true
+      },
+      "differences": [],
+      "rowCount": 10,
+      "roundCount": 7,
+      "fullRowCount": 11,
+      "cosinePairCount": 10
+    },
+    "182-derived": {
+      "accepted": true,
+      "variants": {
+        "full": {
+          "accepted": true,
+          "row": {
+            "accepted": true,
+            "orderedIdsMatch": true,
+            "maxCosineDrift": 0,
+            "differences": []
+          },
+          "round": {
+            "accepted": true,
+            "orderedIdsMatch": true,
+            "maxCosineDrift": 0,
+            "differences": []
+          },
+          "roundWinners": {
+            "accepted": true,
+            "differences": []
+          },
+          "differences": [],
+          "rowCount": 10,
+          "roundCount": 7
+        },
+        "limited": {
+          "accepted": true,
+          "row": {
+            "accepted": true,
+            "orderedIdsMatch": true,
+            "maxCosineDrift": 0,
+            "differences": []
+          },
+          "round": {
+            "accepted": true,
+            "orderedIdsMatch": true,
+            "maxCosineDrift": 0,
+            "differences": []
+          },
+          "roundWinners": {
+            "accepted": true,
+            "differences": []
+          },
+          "differences": [],
+          "rowCount": 3,
+          "roundCount": 2
+        },
+        "scoped": {
+          "accepted": true,
+          "row": {
+            "accepted": true,
+            "orderedIdsMatch": true,
+            "maxCosineDrift": 0,
+            "differences": []
+          },
+          "round": {
+            "accepted": true,
+            "orderedIdsMatch": true,
+            "maxCosineDrift": 0,
+            "differences": []
+          },
+          "roundWinners": {
+            "accepted": true,
+            "differences": []
+          },
+          "differences": [],
+          "rowCount": 10,
+          "roundCount": 2
+        },
+        "modelFiltered": {
+          "accepted": true,
+          "row": {
+            "accepted": true,
+            "orderedIdsMatch": true,
+            "maxCosineDrift": 0,
+            "differences": []
+          },
+          "round": {
+            "accepted": true,
+            "orderedIdsMatch": true,
+            "maxCosineDrift": 0,
+            "differences": []
+          },
+          "roundWinners": {
+            "accepted": true,
+            "differences": []
+          },
+          "differences": [],
+          "rowCount": 7,
+          "roundCount": 6
+        }
+      },
+      "fullRow": {
+        "accepted": true,
+        "orderedIdsMatch": true,
+        "metadata": {
+          "accepted": true,
+          "differences": []
+        },
+        "vectors": {
+          "accepted": true,
+          "maxDrift": 2.384185793236071e-8,
+          "differences": []
+        },
+        "differences": []
+      },
+      "fullRowRaw": {
+        "accepted": true,
+        "orderedIdsMatch": true,
+        "metadata": {
+          "accepted": true,
+          "differences": []
+        },
+        "vectors": {
+          "accepted": true,
+          "maxDrift": 2.384185793236071e-8,
+          "differences": []
+        },
+        "differences": []
+      },
+      "cosine": {
+        "accepted": true,
+        "orderedIdsMatch": true,
+        "maxCosineDrift": 9.536742839877377e-9,
+        "differences": [],
+        "pairCount": 10
+      },
+      "checks": {
+        "rowLimit": true,
+        "roundLimit": true,
+        "scope": true,
+        "dedupe": true,
+        "grouping": true,
+        "tieBreak": true,
+        "emptySkipped": true,
+        "modelFilter": true,
+        "beyondTopK": true
+      },
+      "differences": [],
+      "rowCount": 10,
+      "roundCount": 7,
+      "fullRowCount": 11,
+      "cosinePairCount": 10
+    },
+    "mixed-own": {
+      "accepted": true,
+      "variants": {
+        "full": {
+          "accepted": true,
+          "row": {
+            "accepted": true,
+            "orderedIdsMatch": true,
+            "maxCosineDrift": 0,
+            "differences": []
+          },
+          "round": {
+            "accepted": true,
+            "orderedIdsMatch": true,
+            "maxCosineDrift": 0,
+            "differences": []
+          },
+          "roundWinners": {
+            "accepted": true,
+            "differences": []
+          },
+          "differences": [],
+          "rowCount": 10,
+          "roundCount": 7
+        },
+        "limited": {
+          "accepted": true,
+          "row": {
+            "accepted": true,
+            "orderedIdsMatch": true,
+            "maxCosineDrift": 0,
+            "differences": []
+          },
+          "round": {
+            "accepted": true,
+            "orderedIdsMatch": true,
+            "maxCosineDrift": 0,
+            "differences": []
+          },
+          "roundWinners": {
+            "accepted": true,
+            "differences": []
+          },
+          "differences": [],
+          "rowCount": 3,
+          "roundCount": 2
+        },
+        "scoped": {
+          "accepted": true,
+          "row": {
+            "accepted": true,
+            "orderedIdsMatch": true,
+            "maxCosineDrift": 0,
+            "differences": []
+          },
+          "round": {
+            "accepted": true,
+            "orderedIdsMatch": true,
+            "maxCosineDrift": 0,
+            "differences": []
+          },
+          "roundWinners": {
+            "accepted": true,
+            "differences": []
+          },
+          "differences": [],
+          "rowCount": 10,
+          "roundCount": 2
+        },
+        "modelFiltered": {
+          "accepted": true,
+          "row": {
+            "accepted": true,
+            "orderedIdsMatch": true,
+            "maxCosineDrift": 0,
+            "differences": []
+          },
+          "round": {
+            "accepted": true,
+            "orderedIdsMatch": true,
+            "maxCosineDrift": 0,
+            "differences": []
+          },
+          "roundWinners": {
+            "accepted": true,
+            "differences": []
+          },
+          "differences": [],
+          "rowCount": 7,
+          "roundCount": 6
+        }
+      },
+      "fullRow": {
+        "accepted": true,
+        "orderedIdsMatch": true,
+        "metadata": {
+          "accepted": true,
+          "differences": []
+        },
+        "vectors": {
+          "accepted": true,
+          "maxDrift": 2.384185793236071e-8,
+          "differences": []
+        },
+        "differences": []
+      },
+      "fullRowRaw": {
+        "accepted": true,
+        "orderedIdsMatch": true,
+        "metadata": {
+          "accepted": true,
+          "differences": []
+        },
+        "vectors": {
+          "accepted": true,
+          "maxDrift": 2.384185793236071e-8,
+          "differences": []
+        },
+        "differences": []
+      },
+      "cosine": {
+        "accepted": true,
+        "orderedIdsMatch": true,
+        "maxCosineDrift": 9.536742839877377e-9,
+        "differences": [],
+        "pairCount": 10
+      },
+      "checks": {
+        "rowLimit": true,
+        "roundLimit": true,
+        "scope": true,
+        "dedupe": true,
+        "grouping": true,
+        "tieBreak": true,
+        "emptySkipped": true,
+        "modelFilter": true,
+        "beyondTopK": true
+      },
+      "differences": [],
+      "rowCount": 10,
+      "roundCount": 7,
+      "fullRowCount": 11,
+      "cosinePairCount": 10
+    },
+    "mixed-foreign": {
+      "accepted": true,
+      "variants": {
+        "full": {
+          "accepted": true,
+          "row": {
+            "accepted": true,
+            "orderedIdsMatch": true,
+            "maxCosineDrift": 0,
+            "differences": []
+          },
+          "round": {
+            "accepted": true,
+            "orderedIdsMatch": true,
+            "maxCosineDrift": 0,
+            "differences": []
+          },
+          "roundWinners": {
+            "accepted": true,
+            "differences": []
+          },
+          "differences": [],
+          "rowCount": 10,
+          "roundCount": 7
+        },
+        "limited": {
+          "accepted": true,
+          "row": {
+            "accepted": true,
+            "orderedIdsMatch": true,
+            "maxCosineDrift": 0,
+            "differences": []
+          },
+          "round": {
+            "accepted": true,
+            "orderedIdsMatch": true,
+            "maxCosineDrift": 0,
+            "differences": []
+          },
+          "roundWinners": {
+            "accepted": true,
+            "differences": []
+          },
+          "differences": [],
+          "rowCount": 3,
+          "roundCount": 2
+        },
+        "scoped": {
+          "accepted": true,
+          "row": {
+            "accepted": true,
+            "orderedIdsMatch": true,
+            "maxCosineDrift": 0,
+            "differences": []
+          },
+          "round": {
+            "accepted": true,
+            "orderedIdsMatch": true,
+            "maxCosineDrift": 0,
+            "differences": []
+          },
+          "roundWinners": {
+            "accepted": true,
+            "differences": []
+          },
+          "differences": [],
+          "rowCount": 10,
+          "roundCount": 2
+        },
+        "modelFiltered": {
+          "accepted": true,
+          "row": {
+            "accepted": true,
+            "orderedIdsMatch": true,
+            "maxCosineDrift": 0,
+            "differences": []
+          },
+          "round": {
+            "accepted": true,
+            "orderedIdsMatch": true,
+            "maxCosineDrift": 0,
+            "differences": []
+          },
+          "roundWinners": {
+            "accepted": true,
+            "differences": []
+          },
+          "differences": [],
+          "rowCount": 7,
+          "roundCount": 6
+        }
+      },
+      "fullRow": {
+        "accepted": true,
+        "orderedIdsMatch": true,
+        "metadata": {
+          "accepted": true,
+          "differences": []
+        },
+        "vectors": {
+          "accepted": true,
+          "maxDrift": 2.384185793236071e-8,
+          "differences": []
+        },
+        "differences": []
+      },
+      "fullRowRaw": {
+        "accepted": true,
+        "orderedIdsMatch": true,
+        "metadata": {
+          "accepted": true,
+          "differences": []
+        },
+        "vectors": {
+          "accepted": true,
+          "maxDrift": 2.384185793236071e-8,
+          "differences": []
+        },
+        "differences": []
+      },
+      "cosine": {
+        "accepted": true,
+        "orderedIdsMatch": true,
+        "maxCosineDrift": 9.536742839877377e-9,
+        "differences": [],
+        "pairCount": 10
+      },
+      "checks": {
+        "rowLimit": true,
+        "roundLimit": true,
+        "scope": true,
+        "dedupe": true,
+        "grouping": true,
+        "tieBreak": true,
+        "emptySkipped": true,
+        "modelFilter": true,
+        "beyondTopK": true
+      },
+      "differences": [],
+      "rowCount": 10,
+      "roundCount": 7,
+      "fullRowCount": 11,
+      "cosinePairCount": 10
+    },
+    "cross-revision": {
+      "accepted": true,
+      "variants": {
+        "full": {
+          "accepted": true,
+          "row": {
+            "accepted": true,
+            "orderedIdsMatch": true,
+            "maxCosineDrift": 0,
+            "differences": []
+          },
+          "round": {
+            "accepted": true,
+            "orderedIdsMatch": true,
+            "maxCosineDrift": 0,
+            "differences": []
+          },
+          "roundWinners": {
+            "accepted": true,
+            "differences": []
+          },
+          "differences": [],
+          "rowCount": 10,
+          "roundCount": 7
+        },
+        "limited": {
+          "accepted": true,
+          "row": {
+            "accepted": true,
+            "orderedIdsMatch": true,
+            "maxCosineDrift": 0,
+            "differences": []
+          },
+          "round": {
+            "accepted": true,
+            "orderedIdsMatch": true,
+            "maxCosineDrift": 0,
+            "differences": []
+          },
+          "roundWinners": {
+            "accepted": true,
+            "differences": []
+          },
+          "differences": [],
+          "rowCount": 3,
+          "roundCount": 2
+        },
+        "scoped": {
+          "accepted": true,
+          "row": {
+            "accepted": true,
+            "orderedIdsMatch": true,
+            "maxCosineDrift": 0,
+            "differences": []
+          },
+          "round": {
+            "accepted": true,
+            "orderedIdsMatch": true,
+            "maxCosineDrift": 0,
+            "differences": []
+          },
+          "roundWinners": {
+            "accepted": true,
+            "differences": []
+          },
+          "differences": [],
+          "rowCount": 10,
+          "roundCount": 2
+        },
+        "modelFiltered": {
+          "accepted": true,
+          "row": {
+            "accepted": true,
+            "orderedIdsMatch": true,
+            "maxCosineDrift": 0,
+            "differences": []
+          },
+          "round": {
+            "accepted": true,
+            "orderedIdsMatch": true,
+            "maxCosineDrift": 0,
+            "differences": []
+          },
+          "roundWinners": {
+            "accepted": true,
+            "differences": []
+          },
+          "differences": [],
+          "rowCount": 7,
+          "roundCount": 6
+        }
+      },
+      "fullRow": {
+        "accepted": true,
+        "orderedIdsMatch": true,
+        "metadata": {
+          "accepted": true,
+          "differences": []
+        },
+        "vectors": {
+          "accepted": true,
+          "maxDrift": 2.384185793236071e-8,
+          "differences": []
+        },
+        "differences": []
+      },
+      "fullRowRaw": {
+        "accepted": true,
+        "orderedIdsMatch": true,
+        "metadata": {
+          "accepted": true,
+          "differences": []
+        },
+        "vectors": {
+          "accepted": true,
+          "maxDrift": 2.384185793236071e-8,
+          "differences": []
+        },
+        "differences": []
+      },
+      "cosine": {
+        "accepted": true,
+        "orderedIdsMatch": true,
+        "maxCosineDrift": 9.536742839877377e-9,
+        "differences": [],
+        "pairCount": 10
+      },
+      "checks": {
+        "rowLimit": true,
+        "roundLimit": true,
+        "scope": true,
+        "dedupe": true,
+        "grouping": true,
+        "tieBreak": true,
+        "emptySkipped": true,
+        "modelFilter": true,
+        "beyondTopK": true
+      },
+      "differences": [],
+      "rowCount": 10,
+      "roundCount": 7,
+      "fullRowCount": 11,
+      "cosinePairCount": 10
+    }
+  },
+  "q4b": {
+    "admission": {
+      "kind": "admission",
+      "baseScore": 0.29999549999999997,
+      "derivedScore": 0.3000045,
+      "cosineDrift": 0.000009000000000036756,
+      "baseOutcome": "rejected",
+      "derivedOutcome": "selected",
+      "difference": "admission changed",
+      "accepted": true,
+      "expectedBaseOutcome": "rejected",
+      "expectedDerivedOutcome": "selected",
+      "expectationMatch": true,
+      "errors": []
+    },
+    "budget": {
+      "kind": "budget",
+      "baseScore": 0.4749955,
+      "derivedScore": 0.4750045,
+      "cosineDrift": 0.000008999999999981245,
+      "baseOutcome": 199,
+      "derivedOutcome": 200,
+      "difference": "budget changed",
+      "accepted": true,
+      "expectedBaseOutcome": 199,
+      "expectedDerivedOutcome": 200,
+      "expectationMatch": true,
+      "errors": []
+    },
+    "accepted": true,
+    "matrices": {
+      "181-legacy": {
+        "admission": {
+          "kind": "admission",
+          "baseScore": 0.29999549999999997,
+          "derivedScore": 0.3000045,
+          "cosineDrift": 0.000009000000000036756,
+          "baseOutcome": "rejected",
+          "derivedOutcome": "selected",
+          "difference": "admission changed",
+          "accepted": true,
+          "expectedBaseOutcome": "rejected",
+          "expectedDerivedOutcome": "selected",
+          "expectationMatch": true,
+          "errors": []
+        },
+        "budget": {
+          "kind": "budget",
+          "baseScore": 0.4749955,
+          "derivedScore": 0.4750045,
+          "cosineDrift": 0.000008999999999981245,
+          "baseOutcome": 199,
+          "derivedOutcome": 200,
+          "difference": "budget changed",
+          "accepted": true,
+          "expectedBaseOutcome": 199,
+          "expectedDerivedOutcome": 200,
+          "expectationMatch": true,
+          "errors": []
+        },
+        "accepted": true
+      },
+      "182-derived": {
+        "admission": {
+          "kind": "admission",
+          "baseScore": 0.29999549999999997,
+          "derivedScore": 0.3000045,
+          "cosineDrift": 0.000009000000000036756,
+          "baseOutcome": "rejected",
+          "derivedOutcome": "selected",
+          "difference": "admission changed",
+          "accepted": true,
+          "expectedBaseOutcome": "rejected",
+          "expectedDerivedOutcome": "selected",
+          "expectationMatch": true,
+          "errors": []
+        },
+        "budget": {
+          "kind": "budget",
+          "baseScore": 0.4749955,
+          "derivedScore": 0.4750045,
+          "cosineDrift": 0.000008999999999981245,
+          "baseOutcome": 199,
+          "derivedOutcome": 200,
+          "difference": "budget changed",
+          "accepted": true,
+          "expectedBaseOutcome": 199,
+          "expectedDerivedOutcome": 200,
+          "expectationMatch": true,
+          "errors": []
+        },
+        "accepted": true
+      },
+      "mixed-own": {
+        "admission": {
+          "kind": "admission",
+          "baseScore": 0.29999549999999997,
+          "derivedScore": 0.3000045,
+          "cosineDrift": 0.000009000000000036756,
+          "baseOutcome": "rejected",
+          "derivedOutcome": "selected",
+          "difference": "admission changed",
+          "accepted": true,
+          "expectedBaseOutcome": "rejected",
+          "expectedDerivedOutcome": "selected",
+          "expectationMatch": true,
+          "errors": []
+        },
+        "budget": {
+          "kind": "budget",
+          "baseScore": 0.4749955,
+          "derivedScore": 0.4750045,
+          "cosineDrift": 0.000008999999999981245,
+          "baseOutcome": 199,
+          "derivedOutcome": 200,
+          "difference": "budget changed",
+          "accepted": true,
+          "expectedBaseOutcome": 199,
+          "expectedDerivedOutcome": 200,
+          "expectationMatch": true,
+          "errors": []
+        },
+        "accepted": true
+      },
+      "mixed-foreign": {
+        "admission": {
+          "kind": "admission",
+          "baseScore": 0.29999549999999997,
+          "derivedScore": 0.3000045,
+          "cosineDrift": 0.000009000000000036756,
+          "baseOutcome": "rejected",
+          "derivedOutcome": "selected",
+          "difference": "admission changed",
+          "accepted": true,
+          "expectedBaseOutcome": "rejected",
+          "expectedDerivedOutcome": "selected",
+          "expectationMatch": true,
+          "errors": []
+        },
+        "budget": {
+          "kind": "budget",
+          "baseScore": 0.4749955,
+          "derivedScore": 0.4750045,
+          "cosineDrift": 0.000008999999999981245,
+          "baseOutcome": 199,
+          "derivedOutcome": 200,
+          "difference": "budget changed",
+          "accepted": true,
+          "expectedBaseOutcome": 199,
+          "expectedDerivedOutcome": 200,
+          "expectationMatch": true,
+          "errors": []
+        },
+        "accepted": true
+      },
+      "cross-revision": {
+        "admission": {
+          "kind": "admission",
+          "baseScore": 0.29999549999999997,
+          "derivedScore": 0.3000045,
+          "cosineDrift": 0.000009000000000036756,
+          "baseOutcome": "rejected",
+          "derivedOutcome": "selected",
+          "difference": "admission changed",
+          "accepted": true,
+          "expectedBaseOutcome": "rejected",
+          "expectedDerivedOutcome": "selected",
+          "expectationMatch": true,
+          "errors": []
+        },
+        "budget": {
+          "kind": "budget",
+          "baseScore": 0.4749955,
+          "derivedScore": 0.4750045,
+          "cosineDrift": 0.000008999999999981245,
+          "baseOutcome": 199,
+          "derivedOutcome": 200,
+          "difference": "budget changed",
+          "accepted": true,
+          "expectedBaseOutcome": 199,
+          "expectedDerivedOutcome": 200,
+          "expectationMatch": true,
+          "errors": []
+        },
+        "accepted": true
+      }
+    }
+  },
+  "failureAtomicity": {
+    "malformedRollback": "passed: malformed nonempty vector rolled back byte-identically",
+    "missingDerivedBlocked": "passed: missing derived value blocked the required read without fallback",
+    "malformedDerivedBlocked": "passed: malformed derived value blocked the required read without fallback",
+    "forcedFailureRollback": "passed: forced update failure left no schema or row changes",
+    "concurrentWriter": "passed: concurrent commit preserved and expansion retried current state",
+    "unsafeCopyBlocked": "passed: backup copy failure aborted without live changes"
+  },
+  "rollback": {
+    "accepted": true,
+    "differences": [],
+    "rollbackMediaRestored": "passed: JSON-only rollback media restored with verified original rows",
+    "failedVerificationDiscardsDerivative": "passed: failed verification discarded the derivative and blocked live apply",
+    "damagedBackupRestored": "passed: writers stayed stopped; damaged media was rejected and a consistent backup restored current original values",
+    "currentOriginalValuesRestored": "passed: current dual-written original values survived rollback rehearsal",
+    "liveApplyApproved": false
+  },
+  "frozenGoldenEval": {
+    "accepted": true,
+    "differences": [],
+    "corpus_hash": "cf63fd19d149f42bb31bff33533505637b1210d661f302ce9e78c56a6b8e86df",
+    "labels_snapshot_hash": "cf63fd19d149f42bb31bff33533505637b1210d661f302ce9e78c56a6b8e86df",
+    "baseline": [
+      {
+        "query": "query.json",
+        "selection": [
+          "a.json",
+          "b.json"
+        ],
+        "budget": 10240
+      }
+    ],
+    "derived": [
+      {
+        "query": "query.json",
+        "selection": [
+          "a.json",
+          "b.json"
+        ],
+        "budget": 10240
+      }
+    ],
+    "baselineMetrics": {
+      "hit_at_5": 1,
+      "recall_at_5": 1,
+      "mrr": 1
+    },
+    "derivedMetrics": {
+      "hit_at_5": 1,
+      "recall_at_5": 1,
+      "mrr": 1
+    }
+  },
+  "liveApplyApproved": false,
+  "liveApplyAttempted": false,
+  "cutover": "accepted",
+  "differences": []
+}

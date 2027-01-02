@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
 	type AcceptanceReport,
+	compareFrozenSnapshot,
 	ISSUE_182_BASE_REVISION,
 	ISSUE_182_COSINE_LIMIT,
 	ISSUE_182_PARITY_FIXTURE,
@@ -178,7 +179,7 @@ describe("Issue #182 offline acceptance", () => {
 	//   When the operator requests acceptance evidence
 	//   Then machine-readable and Markdown reports are emitted
 	//   And any disallowed difference blocks acceptance
-	it("parity emits acceptance evidence", () => {
+	it("failure-safe parity emits acceptance evidence", () => {
 		const outputDir = tempDir();
 		const outFile = path.join(outputDir, "acceptance.json");
 		const markdownFile = path.join(outputDir, "acceptance.md");
@@ -189,7 +190,41 @@ describe("Issue #182 offline acceptance", () => {
 		expect(markdown).toContain(report.fixture);
 		expect(markdown).toContain("## Named matrices");
 		expect(markdown).toContain("## Q4-B");
+		expect(markdown).toContain("## Failure atomicity");
+		expect(markdown).toContain("## Rollback media");
+		expect(markdown).toContain("## Frozen golden eval");
 		expect(markdown).toContain("cross-revision");
+
+		const priorReport = `${JSON.stringify({ previous: true }, null, 2)}\n`;
+		const priorMarkdown = "prior complete markdown\n";
+		fs.writeFileSync(outFile, priorReport);
+		fs.writeFileSync(markdownFile, priorMarkdown);
+		const reportTmpPath = `${outFile}.tmp.${process.pid}`;
+		const failingFs = new Proxy(fs, {
+			get(target, property, receiver) {
+				if (property === "writeFileSync") {
+					return (...args: unknown[]) => {
+						if (args[0] === reportTmpPath) {
+							fs.writeFileSync(reportTmpPath, "partial");
+							throw new Error("injected acceptance report failure");
+						}
+						return Reflect.apply(Reflect.get(target, property, receiver), target, args);
+					};
+				}
+				const value = Reflect.get(target, property, receiver);
+				return typeof value === "function" ? (...args: unknown[]) => Reflect.apply(value, target, args) : value;
+			},
+		}) as typeof fs;
+		expect(() => writeAcceptanceReports(report, outFile, markdownFile, failingFs)).toThrow(
+			"injected acceptance report failure",
+		);
+		expect(fs.readFileSync(outFile, "utf8")).toBe(priorReport);
+		expect(fs.readFileSync(markdownFile, "utf8")).toBe(priorMarkdown);
+		expect(fs.readdirSync(outputDir).filter((file) => file.includes(".tmp."))).toEqual([]);
+		writeAcceptanceReports(report, outFile, markdownFile);
+		expect(fs.readFileSync(outFile, "utf8")).toBe(`${JSON.stringify(report, null, 2)}\n`);
+		expect(fs.readFileSync(markdownFile, "utf8")).toBe(renderAcceptanceReport(report));
+		expect(fs.readdirSync(outputDir).filter((file) => file.includes(".tmp."))).toEqual([]);
 	});
 
 	// claim: issue-182-EXT-11/E4a/parity-blocks-ordered-id-mismatch
@@ -214,5 +249,86 @@ describe("Issue #182 offline acceptance", () => {
 		writeAcceptanceReports(failing, outFile, markdownFile);
 		expect(JSON.parse(fs.readFileSync(outFile, "utf8"))).toMatchObject({ cutover: "blocked" });
 		expect(fs.readFileSync(markdownFile, "utf8")).toContain("Blocking differences");
+	});
+
+	// claim: issue-182-EXT-8/E3a/malformed-derived-values-abort-atomically
+	// claim text: Malformed required derived values fail without changing committed state or falling back
+	// claim: issue-182-BR-11/BVR-5/malformed-nonempty-vectors-abort-atomically
+	// claim text: Malformed nonempty derived vectors abort atomically
+	// claim: issue-182-EXT-6/E3a/missing-derived-value-blocks-without-fallback
+	// claim text: Missing required derived values block the read without partial conversion or fallback
+	// claim: issue-182-EXT-4/E2a/unsafe-copy-aborts-without-live-changes
+	// claim text: Backup copy failure aborts without changing live state
+	// claim: issue-182-EXT-9/E3b/concurrent-dual-written-rows-survive
+	// claim text: Concurrent committed rows and both representations survive verification
+	it("failure atomicity blocks malformed and missing derived values", () => {
+		expect(report.failureAtomicity.malformedRollback).toContain("byte-identically");
+		expect(report.failureAtomicity.missingDerivedBlocked).toContain("missing derived value");
+		expect(report.failureAtomicity.malformedDerivedBlocked).toContain("malformed derived value");
+		expect(report.failureAtomicity.forcedFailureRollback).toContain("no schema or row changes");
+		expect(report.failureAtomicity.concurrentWriter).toContain("concurrent commit preserved");
+		expect(report.failureAtomicity.unsafeCopyBlocked).toContain("without live changes");
+		expect(report.liveApplyApproved).toBe(false);
+		expect(report.liveApplyAttempted).toBe(false);
+	});
+
+	// claim: issue-182-SC-12/5/retains-verified-rollback-media
+	// claim text: Fully verified cutover preserves service and rollback media
+	// claim: issue-182-EXT-5/E2b/failed-rollback-verification-discards-derivative
+	// claim text: Failed rollback verification discards the derivative and blocks deployment
+	// claim: issue-182-EXT-12/E5a/failed-post-deployment-verification-restores-current-original-values
+	// claim text: Failed post-deployment verification restores current original values before service resumes
+	// claim: issue-182-EXT-13/E5b/damage-restores-consistent-backup-with-writers-stopped
+	// claim text: Damage stops writers and restores a consistent backup before verification passes
+	// claim: issue-182-GUAR-1/GUAR/derived-authoritative-with-original-value-rollback
+	// claim text: Authoritative derived vectors retain original-value rollback without losing accepted parity
+	it("rollback restores verified media and discards failed derivatives", () => {
+		expect(report.rollback.accepted).toBe(true);
+		expect(report.rollback.differences).toEqual([]);
+		expect(report.rollback.rollbackMediaRestored).toContain("JSON-only");
+		expect(report.rollback.failedVerificationDiscardsDerivative).toContain("discarded");
+		expect(report.rollback.damagedBackupRestored).toContain("consistent backup");
+		expect(report.rollback.currentOriginalValuesRestored).toContain("current dual-written");
+		expect(report.rollback.liveApplyApproved).toBe(false);
+	});
+
+	// claim: issue-182-BR-9/BVR-4/frozen-eval-reuses-workload-labels-and-corpus-hash
+	// claim text: Frozen eval reuses the #181 workload and labels, records the decision-029 corpus hash, and has zero selection or budget diffs
+	it("frozen golden eval records corpus identity and zero diffs", () => {
+		expect(report.frozenGoldenEval.accepted).toBe(true);
+		expect(report.frozenGoldenEval.corpus_hash).toMatch(/^[0-9a-f]{64}$/);
+		expect(report.frozenGoldenEval.labels_snapshot_hash).toBe(report.frozenGoldenEval.corpus_hash);
+		expect(report.frozenGoldenEval.differences).toEqual([]);
+		expect(report.frozenGoldenEval.baseline).toHaveLength(1);
+		expect(report.frozenGoldenEval.baseline[0]?.selection).toEqual(["a.json", "b.json"]);
+		expect(report.frozenGoldenEval.derived).toEqual(report.frozenGoldenEval.baseline);
+	});
+
+	it("frozen selection and budget differences block acceptance", async () => {
+		const baseline = [{ query: "q", selection: ["a", "b"], budget: 100 }];
+		const selectionDifference = compareFrozenSnapshot(baseline, [{ query: "q", selection: ["b", "a"], budget: 100 }]);
+		expect(selectionDifference.accepted).toBe(false);
+		expect(selectionDifference.differences).toContain('selection differs for q: ["a","b"] != ["b","a"]');
+		const budgetDifference = compareFrozenSnapshot(baseline, [{ query: "q", selection: ["a", "b"], budget: 101 }]);
+		expect(budgetDifference.accepted).toBe(false);
+		expect(budgetDifference.differences).toContain("budget differs for q: 100 != 101");
+
+		const failing = await runIssue182Acceptance({
+			workRoot: tempDir(),
+			frozenSelectionMismatch: true,
+			frozenBudgetMismatch: true,
+		});
+		expect(failing.cutover).toBe("blocked");
+		expect(failing.frozenGoldenEval.differences.some((difference) => difference.includes("selection differs"))).toBe(
+			true,
+		);
+		expect(failing.frozenGoldenEval.differences.some((difference) => difference.includes("budget differs"))).toBe(
+			true,
+		);
+		expect(failing.differences.some((difference) => difference.includes("frozen eval: selection differs"))).toBe(
+			true,
+		);
+		expect(failing.liveApplyApproved).toBe(false);
+		expect(failing.liveApplyAttempted).toBe(false);
 	});
 });

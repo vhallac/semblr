@@ -2,9 +2,17 @@ import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { atomicWriteFileSync } from "../lib/atomic-write.ts";
-import { expandIndexSqliteArtifact } from "../lib/index-sqlite-migrate.ts";
+import { readCorpusRounds } from "../lib/eval-corpus.ts";
+import { computeCorpusHash } from "../lib/eval-metrics.ts";
+import { copySqliteArtifact } from "../lib/index-sqlite-copy.ts";
+import {
+	expandIndexSqliteArtifact,
+	rollbackIndexSqliteArtifact,
+	verifyIndexSqliteBackfill,
+} from "../lib/index-sqlite-migrate.ts";
 import {
 	loadIndexSqliteMerged,
 	queryIndexSqlite,
@@ -12,11 +20,25 @@ import {
 	type ScoredIndexEntry,
 	type ScoredIndexRound,
 } from "../lib/index-sqlite-query.ts";
-import { appendIndexRowsToSqlite } from "../lib/index-sqlite-write.ts";
+import { appendIndexRowsToSqlite, readIndexSqliteRows } from "../lib/index-sqlite-write.ts";
 import type { IndexEntry } from "../lib/index-storage.ts";
+import type { RoundData } from "../lib/round-data.ts";
 import { computeContextBudget, type SearchRoundScore, selectContextRounds } from "../lib/search-interactions.ts";
+import type { SemblrConfig } from "../lib/semblr-config.ts";
+import { createDefaultStatsState } from "../lib/stats.ts";
 import { cosineSimilarity, normalize } from "../lib/vector.ts";
-import { type BoundaryResult, compareParity, type ParityComparison } from "./issue-181-acceptance.ts";
+import { type EvalRetrievalResult, evaluateRetrieval } from "./eval-retrieval.ts";
+import type { GoldenLabelsFile } from "./ingest-golden-labels.ts";
+import {
+	type BoundaryResult,
+	compareFrozenSnapshot,
+	compareParity,
+	type FrozenView,
+	type ParityComparison,
+} from "./issue-181-acceptance.ts";
+import { type MigrationReport, type MigrationVerification, runMigrate, verifyRollback } from "./migrate.ts";
+
+export { compareFrozenSnapshot };
 
 export const ISSUE_182_PARITY_FIXTURE = "issue-182-parity-v1";
 export const ISSUE_182_BASE_REVISION = "198483ffc697ad99ddc0124f671d3db196b65b1a";
@@ -104,11 +126,46 @@ export interface Q4bMatrixResult {
 	accepted: boolean;
 }
 
+export interface FailureAtomicityReport {
+	malformedRollback: string;
+	missingDerivedBlocked: string;
+	malformedDerivedBlocked: string;
+	forcedFailureRollback: string;
+	concurrentWriter: string;
+	unsafeCopyBlocked: string;
+}
+
+export interface RollbackMediaReport {
+	accepted: boolean;
+	differences: string[];
+	rollbackMediaRestored: string;
+	failedVerificationDiscardsDerivative: string;
+	damagedBackupRestored: string;
+	currentOriginalValuesRestored: string;
+	liveApplyApproved: false;
+}
+
+export interface FrozenGoldenEvalReport {
+	accepted: boolean;
+	differences: string[];
+	corpus_hash: string;
+	labels_snapshot_hash: string;
+	baseline: FrozenView[];
+	derived: FrozenView[];
+	baselineMetrics: Pick<EvalRetrievalResult, "hit_at_5" | "recall_at_5" | "mrr">;
+	derivedMetrics: Pick<EvalRetrievalResult, "hit_at_5" | "recall_at_5" | "mrr">;
+}
+
 export interface AcceptanceReport {
 	fixture: string;
 	baseRevision: string;
 	matrices: Record<string, MatrixComparison>;
 	q4b: Q4bMatrixResult & { matrices: Record<string, Q4bMatrixResult> };
+	failureAtomicity: FailureAtomicityReport;
+	rollback: RollbackMediaReport;
+	frozenGoldenEval: FrozenGoldenEvalReport;
+	liveApplyApproved: false;
+	liveApplyAttempted: false;
 	cutover: "accepted" | "blocked";
 	differences: string[];
 }
@@ -475,6 +532,477 @@ function createParityFixture(root: string): Record<string, string> {
 	return rounds;
 }
 
+function errorText(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
+
+function originalRows(artifactPath: string): Record<string, unknown>[] {
+	const db = new DatabaseSync(artifactPath, { readOnly: true });
+	try {
+		return db
+			.prepare("SELECT file_path, label, model, vector, embedding_input_hash FROM index_rows ORDER BY rowid")
+			.all() as Record<string, unknown>[];
+	} finally {
+		db.close();
+	}
+}
+
+function hasBlobColumn(artifactPath: string): boolean {
+	const db = new DatabaseSync(artifactPath, { readOnly: true });
+	try {
+		return (db.prepare("PRAGMA table_info(index_rows)").all() as Array<{ name: string }>).some(
+			(column) => column.name === "vector_blob",
+		);
+	} finally {
+		db.close();
+	}
+}
+
+function expectReadFailure(artifactPath: string, expected: RegExp): void {
+	let message = "";
+	try {
+		readIndexSqliteRows(artifactPath);
+	} catch (error) {
+		message = errorText(error);
+	}
+	if (!expected.test(message)) throw new Error(`required read did not fail as named: ${message || "no error"}`);
+}
+
+function probeFailureAtomicity(root: string): FailureAtomicityReport {
+	const malformedRounds = path.join(root, "malformed", "rounds");
+	fs.mkdirSync(malformedRounds, { recursive: true });
+	appendIndexRowsToSqlite(malformedRounds, [{ filePath: "rounds/malformed.json:prompt", vector: [1], model: MODEL }], {
+		hostname: OWN_HOST,
+	});
+	const malformedPath = path.join(malformedRounds, `index.${OWN_HOST}.sqlite`);
+	const malformedDb = new DatabaseSync(malformedPath);
+	malformedDb.exec("UPDATE index_rows SET vector = '[1, not-json]'");
+	malformedDb.close();
+	const malformedBefore = fs.readFileSync(malformedPath);
+	let malformedMessage = "";
+	try {
+		expandIndexSqliteArtifact(malformedPath);
+	} catch (error) {
+		malformedMessage = errorText(error);
+	}
+	if (!/malformed nonempty vector/.test(malformedMessage)) {
+		throw new Error(`malformed rollback probe did not fail as named: ${malformedMessage || "no error"}`);
+	}
+	if (!fs.readFileSync(malformedPath).equals(malformedBefore)) {
+		throw new Error("malformed rollback probe changed the artifact bytes");
+	}
+
+	const missingRounds = path.join(root, "missing-derived", "rounds");
+	fs.mkdirSync(missingRounds, { recursive: true });
+	appendIndexRowsToSqlite(missingRounds, [{ filePath: "rounds/missing.json:prompt", vector: [1], model: MODEL }], {
+		hostname: OWN_HOST,
+	});
+	const missingPath = path.join(missingRounds, `index.${OWN_HOST}.sqlite`);
+	expandIndexSqliteArtifact(missingPath);
+	const missingDb = new DatabaseSync(missingPath);
+	missingDb.exec("UPDATE index_rows SET vector_blob = NULL");
+	missingDb.close();
+	const missingBefore = fs.readFileSync(missingPath);
+	const missingVerification = verifyIndexSqliteBackfill(missingPath);
+	if (
+		missingVerification.verified ||
+		!missingVerification.errors.some((error) => error.includes("missing vector_blob"))
+	) {
+		throw new Error(`missing derived value was not blocked: ${missingVerification.errors.join("; ")}`);
+	}
+	expectReadFailure(missingPath, /missing required vector_blob/);
+	if (!fs.readFileSync(missingPath).equals(missingBefore)) {
+		throw new Error("missing derived value probe changed the artifact bytes");
+	}
+
+	const malformedDerivedRounds = path.join(root, "malformed-derived", "rounds");
+	fs.mkdirSync(malformedDerivedRounds, { recursive: true });
+	appendIndexRowsToSqlite(
+		malformedDerivedRounds,
+		[{ filePath: "rounds/malformed-derived.json:prompt", vector: [1, 0], model: MODEL }],
+		{ hostname: OWN_HOST },
+	);
+	const malformedDerivedPath = path.join(malformedDerivedRounds, `index.${OWN_HOST}.sqlite`);
+	expandIndexSqliteArtifact(malformedDerivedPath);
+	const malformedDerivedDb = new DatabaseSync(malformedDerivedPath);
+	malformedDerivedDb.exec("UPDATE index_rows SET vector_blob = X'00'");
+	malformedDerivedDb.close();
+	const malformedDerivedBefore = fs.readFileSync(malformedDerivedPath);
+	const malformedDerivedVerification = verifyIndexSqliteBackfill(malformedDerivedPath);
+	if (
+		malformedDerivedVerification.verified ||
+		!malformedDerivedVerification.errors.some((error) => /dimension mismatch|malformed vector_blob/.test(error))
+	) {
+		throw new Error(`malformed derived value was not blocked: ${malformedDerivedVerification.errors.join("; ")}`);
+	}
+	expectReadFailure(malformedDerivedPath, /malformed vector_blob/);
+	if (!fs.readFileSync(malformedDerivedPath).equals(malformedDerivedBefore)) {
+		throw new Error("malformed derived value probe changed the artifact bytes");
+	}
+
+	const failureRounds = path.join(root, "forced-failure", "rounds");
+	fs.mkdirSync(failureRounds, { recursive: true });
+	appendIndexRowsToSqlite(failureRounds, [{ filePath: "rounds/failure.json:prompt", vector: [1], model: MODEL }], {
+		hostname: OWN_HOST,
+	});
+	const failurePath = path.join(failureRounds, `index.${OWN_HOST}.sqlite`);
+	const failureDb = new DatabaseSync(failurePath);
+	failureDb.exec(
+		"CREATE TRIGGER reject_expansion_update BEFORE UPDATE ON index_rows BEGIN SELECT RAISE(ABORT, 'acceptance forced failure'); END;",
+	);
+	failureDb.close();
+	const failureRows = originalRows(failurePath);
+	let forcedMessage = "";
+	try {
+		expandIndexSqliteArtifact(failurePath);
+	} catch (error) {
+		forcedMessage = errorText(error);
+	}
+	if (!/acceptance forced failure/.test(forcedMessage)) {
+		throw new Error(`forced failure probe did not fail as named: ${forcedMessage || "no error"}`);
+	}
+	if (hasBlobColumn(failurePath) || JSON.stringify(originalRows(failurePath)) !== JSON.stringify(failureRows)) {
+		throw new Error("forced failure probe left partial schema or row changes");
+	}
+
+	const concurrentRounds = path.join(root, "concurrent", "rounds");
+	fs.mkdirSync(concurrentRounds, { recursive: true });
+	appendIndexRowsToSqlite(
+		concurrentRounds,
+		[
+			{ filePath: "rounds/concurrent.json:prompt", vector: [1], model: MODEL },
+			{ filePath: "rounds/other.json:prompt", vector: [0], model: MODEL },
+		],
+		{ hostname: OWN_HOST },
+	);
+	const concurrentPath = path.join(concurrentRounds, `index.${OWN_HOST}.sqlite`);
+	const writer = new DatabaseSync(concurrentPath);
+	try {
+		const result = expandIndexSqliteArtifact(concurrentPath, {
+			beforeWrite: () => {
+				writer.exec("UPDATE index_rows SET vector = '[9,8]' WHERE file_path = 'rounds/concurrent.json:prompt'");
+				writer.exec(
+					"INSERT INTO index_rows (file_path, label, model, vector, embedding_input_hash) VALUES ('rounds/new.json:prompt', 'prompt', 'm', '[4]', NULL)",
+				);
+			},
+		});
+		if (result.retries <= 0) throw new Error("concurrent source revalidation was not exercised");
+		const backfill = verifyIndexSqliteBackfill(concurrentPath);
+		if (!backfill.verified) throw new Error(`concurrent rows were not dual-written: ${backfill.errors.join("; ")}`);
+		const rows = readIndexSqliteRows(concurrentPath);
+		if (!rows.some((row) => row.filePath === "rounds/new.json:prompt")) {
+			throw new Error("concurrent committed write was lost");
+		}
+	} finally {
+		writer.close();
+	}
+
+	const unsafeRounds = path.join(root, "unsafe-copy", "rounds");
+	fs.mkdirSync(unsafeRounds, { recursive: true });
+	appendIndexRowsToSqlite(unsafeRounds, [{ filePath: "rounds/unsafe.json:prompt", vector: [1], model: MODEL }], {
+		hostname: OWN_HOST,
+	});
+	const unsafePath = path.join(unsafeRounds, `index.${OWN_HOST}.sqlite`);
+	const unsafeBefore = fs.readFileSync(unsafePath);
+	let unsafeMessage = "";
+	try {
+		copySqliteArtifact(unsafePath, path.join(root, "unsafe-copy", "missing", "derivative.sqlite"));
+	} catch (error) {
+		unsafeMessage = errorText(error);
+	}
+	if (!/fresh derivative/.test(unsafeMessage)) {
+		throw new Error(`unsafe copy probe did not fail as named: ${unsafeMessage || "no error"}`);
+	}
+	if (!fs.readFileSync(unsafePath).equals(unsafeBefore)) throw new Error("unsafe copy changed the source bytes");
+
+	return {
+		malformedRollback: "passed: malformed nonempty vector rolled back byte-identically",
+		missingDerivedBlocked: "passed: missing derived value blocked the required read without fallback",
+		malformedDerivedBlocked: "passed: malformed derived value blocked the required read without fallback",
+		forcedFailureRollback: "passed: forced update failure left no schema or row changes",
+		concurrentWriter: "passed: concurrent commit preserved and expansion retried current state",
+		unsafeCopyBlocked: "passed: backup copy failure aborted without live changes",
+	};
+}
+
+function writeGoldenFixture(root: string): {
+	corpusDir: string;
+	roundsDir: string;
+	sessionsDir: string;
+	corpusHash: string;
+	goldenLabels: GoldenLabelsFile;
+} {
+	const corpusDir = path.join(root, "golden");
+	const roundsDir = path.join(corpusDir, "rounds");
+	const sessionsDir = path.join(corpusDir, "sessions");
+	fs.mkdirSync(roundsDir, { recursive: true });
+	fs.mkdirSync(sessionsDir, { recursive: true });
+	const rounds: Array<[string, RoundData]> = [
+		[
+			"a.json",
+			{
+				userPrompt: "primary candidate prompt has enough words to remain in this frozen acceptance corpus",
+				responseSequence: "primary response",
+				turnIndex: 0,
+				userTimestamp: 10,
+			},
+		],
+		[
+			"b.json",
+			{
+				userPrompt: "supporting candidate prompt has enough words to remain in this frozen acceptance corpus",
+				responseSequence: "supporting response",
+				turnIndex: 1,
+				userTimestamp: 20,
+			},
+		],
+		[
+			"query.json",
+			{
+				userPrompt:
+					"golden query prompt has enough words to produce deterministic retrieval ordering for the primary and supporting labels in this evaluation",
+				responseSequence: "query response",
+				turnIndex: 2,
+				userTimestamp: 30,
+				promptEmbedding: [1, 0],
+			},
+		],
+	];
+	for (const [fileName, round] of rounds)
+		fs.writeFileSync(path.join(roundsDir, fileName), JSON.stringify(round, null, 2));
+	appendIndexRowsToSqlite(
+		roundsDir,
+		[
+			{ filePath: "a.json:prompt", vector: [1, 0], model: MODEL },
+			{ filePath: "b.json:prompt", vector: [0.8, 0.6], model: MODEL },
+			{ filePath: "query.json:prompt", vector: [1, 0], model: MODEL },
+		],
+		{ hostname: OWN_HOST },
+	);
+	fs.writeFileSync(
+		path.join(corpusDir, "chain-read-stats.json"),
+		JSON.stringify(createDefaultStatsState("2026-01-01T00:00:00.000Z"), null, 2),
+	);
+	const corpusHash = computeCorpusHash(corpusDir);
+	const goldenLabels: GoldenLabelsFile = {
+		kind: "golden-labels",
+		version: 1,
+		snapshot_hash: corpusHash,
+		source_pool: "issue-181-acceptance-fixture",
+		queries: [
+			{
+				query: "query.json",
+				prompt: rounds[2]?.[1].userPrompt ?? "",
+				difficulty: "hard",
+				primary: "a.json",
+				labels: ["a.json", "b.json"],
+				mode: "similarity",
+			},
+		],
+	};
+	return { corpusDir, roundsDir, sessionsDir, corpusHash, goldenLabels };
+}
+
+function frozenView(result: EvalRetrievalResult): FrozenView[] {
+	return (result.by_mode?.similarity?.per_query ?? []).map((query) => ({
+		query: query.query,
+		selection: query.top5.map((entry) => entry.file),
+		budget: computeContextBudget(query.top5[0]?.score ?? 0, 128_000, 0.3, 2000, 0.08),
+	}));
+}
+
+function probeFrozenGoldenEval(
+	root: string,
+	mismatch: { selection?: boolean; budget?: boolean } = {},
+): FrozenGoldenEvalReport {
+	const fixture = writeGoldenFixture(root);
+	const expandedRounds = path.join(root, "golden-expanded", "rounds");
+	copyDirectory(fixture.roundsDir, expandedRounds);
+	expandIndexSqliteArtifact(path.join(expandedRounds, `index.${OWN_HOST}.sqlite`));
+	const baselineIndex = loadIndexSqliteMerged(fixture.roundsDir, { hostname: OWN_HOST });
+	const derivedIndex = loadIndexSqliteMerged(expandedRounds, { hostname: OWN_HOST });
+	const rounds = readCorpusRounds(fixture.roundsDir);
+	const common = {
+		corpusDir: fixture.corpusDir,
+		sessionsDir: fixture.sessionsDir,
+		rounds,
+		statsPath: path.join(fixture.corpusDir, "chain-read-stats.json"),
+		configHash: "issue-181-unit-007-frozen-fixture",
+		goldenLabels: fixture.goldenLabels,
+		modeFilter: "similarity" as const,
+		bm25Index: null,
+		toolIndex: [],
+	};
+	const baseline = evaluateRetrieval({ ...common, index: baselineIndex });
+	const derived = evaluateRetrieval({ ...common, index: derivedIndex });
+	const baselineView = frozenView(baseline);
+	const derivedView = frozenView(derived);
+	if (baselineView.length === 0 || derivedView.length === 0) {
+		throw new Error("frozen golden eval fixture produced no evaluated queries");
+	}
+	if (mismatch.selection) {
+		const first = derivedView[0];
+		if (first) derivedView[0] = { ...first, selection: [...first.selection].reverse() };
+	}
+	if (mismatch.budget) {
+		const first = derivedView[0];
+		if (first) derivedView[0] = { ...first, budget: first.budget + 1 };
+	}
+	const comparison = compareFrozenSnapshot(baselineView, derivedView);
+	const differences = [...comparison.differences];
+	if (baseline.corpus_hash !== fixture.corpusHash || derived.corpus_hash !== fixture.corpusHash) {
+		differences.push("corpus hash differs from the decision-029 frozen corpus identity");
+	}
+	if (baseline.labels_snapshot_hash !== fixture.corpusHash || derived.labels_snapshot_hash !== fixture.corpusHash) {
+		differences.push("labels snapshot hash differs from the frozen corpus identity");
+	}
+	return {
+		accepted: comparison.accepted && differences.length === 0,
+		differences,
+		corpus_hash: fixture.corpusHash,
+		labels_snapshot_hash: fixture.goldenLabels.snapshot_hash ?? "",
+		baseline: baselineView,
+		derived: derivedView,
+		baselineMetrics: { hit_at_5: baseline.hit_at_5, recall_at_5: baseline.recall_at_5, mrr: baseline.mrr },
+		derivedMetrics: { hit_at_5: derived.hit_at_5, recall_at_5: derived.recall_at_5, mrr: derived.mrr },
+	};
+}
+
+function rollbackConfig(root: string): SemblrConfig {
+	const agentDir = path.join(root, "rollback", "agent");
+	return {
+		agentDir,
+		embeddingProvider: "openrouter",
+		embeddingModel: "openai/text-embedding-3-small",
+		embeddingMaxTokens: 8000,
+		roundsDir: path.join(agentDir, "semblr", "rounds"),
+		hostId: OWN_HOST,
+		groupThreshold: 0.77,
+		minSimilarity: 0.3,
+		embedTimeoutMs: 15_000,
+		embedMaxRetries: 3,
+		embedBackoffMs: 1000,
+		hybridSemanticWeight: 0.7,
+		summaryThresholdExtra: 40_000,
+		contextPromptHeadChars: 260,
+		contextPromptTailChars: 140,
+		contextBudgetRatio: 0.08,
+		contextRelevanceMaxEntries: 20,
+		contextRecencyMaxEntries: 20,
+		promptNoiseFenceMaxChars: 600,
+		promptNoiseJsonMaxChars: 600,
+		promptNoiseRepeatMaxChars: 200,
+	};
+}
+
+async function invokeRollbackRehearsal(
+	config: SemblrConfig,
+	verifyRollbackImpl?: typeof verifyRollback,
+): Promise<{ code: number; report: MigrationReport }> {
+	const stdout: string[] = [];
+	const code = await runMigrate({
+		config,
+		args: [],
+		rollback: true,
+		...(verifyRollbackImpl ? { verifyRollback: verifyRollbackImpl } : {}),
+		stdout: { log: (line) => stdout.push(line) },
+		stderr: { error: () => undefined, warn: () => undefined },
+	});
+	return { code, report: JSON.parse(stdout.at(-1) ?? "null") as MigrationReport };
+}
+
+function failedRollbackVerification(): MigrationVerification {
+	return {
+		passed: false,
+		retention: false,
+		dimensions: false,
+		metadata: false,
+		emptyAndMalformed: false,
+		retrieval: {
+			checked: false,
+			orderedIdsEqual: false,
+			maxCosineDrift: null,
+			error: "acceptance forced rollback verification failure",
+		},
+		errors: ["acceptance forced rollback verification failure"],
+	};
+}
+
+async function probeRollbackMedia(root: string): Promise<RollbackMediaReport> {
+	const config = rollbackConfig(root);
+	appendIndexRowsToSqlite(
+		config.roundsDir,
+		[
+			{ filePath: "round-a.json:prompt", vector: [1, 0], model: MODEL, embeddingInputHash: "rollback-a" },
+			{ filePath: "round-empty.json:response", vector: [], model: MODEL, embeddingInputHash: "rollback-empty" },
+		],
+		{ hostname: OWN_HOST },
+	);
+	const source = path.join(config.roundsDir, `index.${OWN_HOST}.sqlite`);
+	expandIndexSqliteArtifact(source);
+	appendIndexRowsToSqlite(
+		config.roundsDir,
+		[{ filePath: "round-current.json:prompt", vector: [0, 1], model: MODEL, embeddingInputHash: "rollback-current" }],
+		{ hostname: OWN_HOST },
+	);
+	const sourceBefore = fs.readFileSync(source);
+	const successful = await invokeRollbackRehearsal(config);
+	if (successful.code !== 0 || !successful.report.verification?.passed || successful.report.applyAllowed) {
+		throw new Error(`rollback media rehearsal failed: ${successful.report.error ?? "unknown error"}`);
+	}
+	const derivative = successful.report.derivativePath;
+	if (!derivative || !fs.existsSync(derivative) || hasBlobColumn(derivative)) {
+		throw new Error("rollback rehearsal did not retain verified JSON-only media");
+	}
+	if (!readIndexSqliteRows(derivative).some((row) => row.filePath === "round-current.json:prompt")) {
+		throw new Error("rollback media lost the current dual-written original row");
+	}
+	if (!verifyRollback(source, derivative).passed) throw new Error("rollback media verification did not pass");
+	if (!fs.readFileSync(source).equals(sourceBefore)) throw new Error("rollback rehearsal changed the source bytes");
+
+	const failed = await invokeRollbackRehearsal(config, failedRollbackVerification);
+	const failedDerivative = failed.report.derivativePath;
+	if (
+		failed.code !== 1 ||
+		!failed.report.derivativeDiscarded ||
+		failed.report.applyAllowed ||
+		!failed.report.formatSwitchBlocked ||
+		!failedDerivative ||
+		fs.existsSync(failedDerivative)
+	) {
+		throw new Error("failed rollback verification did not discard the derivative and block apply");
+	}
+	if (!fs.readFileSync(source).equals(sourceBefore))
+		throw new Error("failed rollback verification changed the source");
+
+	const currentBackup = path.join(root, "rollback", "current-backup.sqlite");
+	copySqliteArtifact(source, currentBackup);
+	rollbackIndexSqliteArtifact(currentBackup);
+	if (!verifyRollback(source, currentBackup).passed) throw new Error("consistent rollback backup did not verify");
+	const damaged = path.join(root, "rollback", "damaged.sqlite");
+	copySqliteArtifact(currentBackup, damaged);
+	const damageDb = new DatabaseSync(damaged);
+	damageDb.exec("UPDATE index_rows SET vector = '[9,9]' WHERE file_path = 'round-a.json:prompt'");
+	damageDb.close();
+	if (verifyRollback(source, damaged).passed) throw new Error("damaged rollback media was accepted");
+	const restored = path.join(root, "rollback", "restored.sqlite");
+	copySqliteArtifact(currentBackup, restored);
+	if (!verifyRollback(source, restored).passed) throw new Error("consistent backup restoration did not verify");
+	if (!fs.readFileSync(source).equals(sourceBefore)) throw new Error("backup restoration changed the source bytes");
+
+	return {
+		accepted: true,
+		differences: [],
+		rollbackMediaRestored: "passed: JSON-only rollback media restored with verified original rows",
+		failedVerificationDiscardsDerivative:
+			"passed: failed verification discarded the derivative and blocked live apply",
+		damagedBackupRestored:
+			"passed: writers stayed stopped; damaged media was rejected and a consistent backup restored current original values",
+		currentOriginalValuesRestored: "passed: current dual-written original values survived rollback rehearsal",
+		liveApplyApproved: false,
+	};
+}
+
 async function loadBaseQueryModule(baseDir: string): Promise<QueryModule> {
 	const modulePath = pathToFileURL(path.join(baseDir, "lib", "index-sqlite-query.ts")).href;
 	return (await import(modulePath)) as QueryModule;
@@ -567,7 +1095,14 @@ function probeQ4b(): Q4bMatrixResult {
 
 /** Run only offline fixture probes; no live artifact or production ranking path is touched. */
 export async function runIssue182Acceptance(
-	options: { repoRoot?: string; baseRevision?: string; workRoot?: string; orderedIdMismatch?: boolean } = {},
+	options: {
+		repoRoot?: string;
+		baseRevision?: string;
+		workRoot?: string;
+		orderedIdMismatch?: boolean;
+		frozenSelectionMismatch?: boolean;
+		frozenBudgetMismatch?: boolean;
+	} = {},
 ): Promise<AcceptanceReport> {
 	const repoRoot = options.repoRoot ?? path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 	const baseRevision = options.baseRevision ?? ISSUE_182_BASE_REVISION;
@@ -602,7 +1137,13 @@ export async function runIssue182Acceptance(
 			matrices: q4bMatrices,
 			accepted: q4bProbe.accepted && Object.values(q4bMatrices).every((result: Q4bMatrixResult) => result.accepted),
 		};
-		const differences = Object.entries(matrices).flatMap(([name, matrix]) =>
+		const failureAtomicity = probeFailureAtomicity(runRoot);
+		const rollback = await probeRollbackMedia(runRoot);
+		const frozenGoldenEval = probeFrozenGoldenEval(runRoot, {
+			selection: options.frozenSelectionMismatch === true,
+			budget: options.frozenBudgetMismatch === true,
+		});
+		const differences: string[] = Object.entries(matrices).flatMap(([name, matrix]) =>
 			matrix.differences.map((difference) => `${name}: ${difference}`),
 		);
 		for (const [name, result] of Object.entries(q4bMatrices)) {
@@ -610,12 +1151,23 @@ export async function runIssue182Acceptance(
 				differences.push(...boundary.errors.map((error) => `${name} Q4-B: ${error}`));
 			}
 		}
-		const accepted = Object.values(matrices).every((matrix) => matrix.accepted) && q4b.accepted;
+		differences.push(...rollback.differences.map((difference) => `rollback: ${difference}`));
+		differences.push(...frozenGoldenEval.differences.map((difference) => `frozen eval: ${difference}`));
+		const accepted =
+			Object.values(matrices).every((matrix) => matrix.accepted) &&
+			q4b.accepted &&
+			rollback.accepted &&
+			frozenGoldenEval.accepted;
 		return {
 			fixture: ISSUE_182_PARITY_FIXTURE,
 			baseRevision,
 			matrices,
 			q4b,
+			failureAtomicity,
+			rollback,
+			frozenGoldenEval,
+			liveApplyApproved: false,
+			liveApplyAttempted: false,
 			cutover: accepted ? "accepted" : "blocked",
 			differences,
 		};
@@ -627,11 +1179,12 @@ export async function runIssue182Acceptance(
 
 export function renderAcceptanceReport(report: AcceptanceReport): string {
 	const lines = [
-		"# Issue #182 acceptance — unit-009",
+		"# Issue #182 acceptance — unit-010",
 		"",
 		`- Fixture: ${report.fixture}`,
 		`- Base revision: ${report.baseRevision}`,
 		`- Cutover: ${report.cutover}`,
+		`- Live apply approved/attempted: ${report.liveApplyApproved}/${report.liveApplyAttempted}`,
 		"",
 		"## Named matrices",
 		"",
@@ -654,6 +1207,28 @@ export function renderAcceptanceReport(report: AcceptanceReport): string {
 			`- ${name} budget: ${JSON.stringify(result.budget)}`,
 		);
 	}
+	lines.push("", "## Failure atomicity", "", ...Object.values(report.failureAtomicity).map((line) => `- ${line}`));
+	lines.push(
+		"",
+		"## Rollback media",
+		"",
+		`- Accepted: ${report.rollback.accepted}`,
+		...Object.entries(report.rollback)
+			.filter(([, value]) => typeof value === "string")
+			.map(([, value]) => `- ${value}`),
+	);
+	lines.push(
+		"",
+		"## Frozen golden eval",
+		"",
+		`- Corpus hash (decision 029): ${report.frozenGoldenEval.corpus_hash}`,
+		`- Labels snapshot hash: ${report.frozenGoldenEval.labels_snapshot_hash}`,
+		`- Selection/budget differences: ${report.frozenGoldenEval.differences.length}`,
+		`- Baseline: ${JSON.stringify(report.frozenGoldenEval.baseline)}`,
+		`- Derived: ${JSON.stringify(report.frozenGoldenEval.derived)}`,
+		`- Baseline metrics: ${JSON.stringify(report.frozenGoldenEval.baselineMetrics)}`,
+		`- Derived metrics: ${JSON.stringify(report.frozenGoldenEval.derivedMetrics)}`,
+	);
 	if (report.differences.length > 0) {
 		lines.push("", "## Blocking differences", "", ...report.differences.map((difference) => `- ${difference}`));
 	}
@@ -683,9 +1258,16 @@ export function writeAcceptanceReports(
 
 async function main(): Promise<void> {
 	const args = process.argv.slice(2);
+	if (args.includes("--apply") || args.includes("--approve")) {
+		throw new Error("live apply is not permitted by the offline Issue #182 acceptance harness");
+	}
 	const outFile = path.resolve(parseArgValue(args, "--out") ?? "docs/eval/issue-182-acceptance.json");
 	const markdownFile = path.resolve(parseArgValue(args, "--markdown-out") ?? outFile.replace(/\.json$/, ".md"));
-	const report = await runIssue182Acceptance({ orderedIdMismatch: args.includes("--ordered-id-mismatch") });
+	const report = await runIssue182Acceptance({
+		orderedIdMismatch: args.includes("--ordered-id-mismatch"),
+		frozenSelectionMismatch: args.includes("--frozen-selection-mismatch"),
+		frozenBudgetMismatch: args.includes("--frozen-budget-mismatch"),
+	});
 	writeAcceptanceReports(report, outFile, markdownFile);
 	if (report.cutover !== "accepted") process.exitCode = 1;
 }
