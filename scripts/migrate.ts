@@ -502,7 +502,14 @@ function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
 }
 
 function retrievalId(entry: IndexEntry): string {
-	return JSON.stringify([entry.filePath, entry.model ?? "", entry.vector, entry.embeddingInputHash ?? null]);
+	// Derived reads expose float32 lanes; retention and derived-byte checks
+	// separately preserve the original JSON contract.
+	return JSON.stringify([
+		entry.filePath,
+		entry.model ?? "",
+		decodeVectorBlob(encodeVectorBlob(entry.vector)),
+		entry.embeddingInputHash ?? null,
+	]);
 }
 
 /** Compare production retrieval on isolated copies of the old and expanded artifacts. */

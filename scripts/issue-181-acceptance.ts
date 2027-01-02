@@ -8,7 +8,6 @@ import { atomicWriteFileSync } from "../lib/atomic-write.ts";
 import { readCorpusRounds } from "../lib/eval-corpus.ts";
 import { isSqliteArtifactFilename } from "../lib/index-sqlite.ts";
 import { expandIndexSqliteArtifact } from "../lib/index-sqlite-migrate.ts";
-import { decodeVectorBlob } from "../lib/index-sqlite-vector.ts";
 import {
 	loadIndexSqliteMerged,
 	queryIndexSqlite,
@@ -16,6 +15,7 @@ import {
 	type ScoredIndexEntry,
 	type ScoredIndexRound,
 } from "../lib/index-sqlite-query.ts";
+import { decodeVectorBlob } from "../lib/index-sqlite-vector.ts";
 import { appendIndexRowsToSqlite } from "../lib/index-sqlite-write.ts";
 import type { IndexEntry } from "../lib/index-storage.ts";
 import type { RoundData } from "../lib/round-data.ts";
