@@ -510,13 +510,18 @@ describe("cleanPromptNoise JSON-scan depth cap (issue #107 r4 F3)", () => {
 		expect(cleaned).toBe(`data: ${dump}`);
 	});
 
-	it("aborts the per-opener scan on unbalanced opener runs (perf smoke, generous bound)", { tags: ["load"] }, () => {
-		const input = "[".repeat(50_000); // pre-fix this run cost ~2.2s of quadratic per-opener scans
-		const t0 = Date.now();
+	// CPU-bound regression probe: keep this opt-in because host load can affect a timing bound.
+	it("aborts the per-opener scan on unbalanced opener runs (perf smoke, generous bound)", {
+		tags: ["load"],
+		timeout: 15_000,
+	}, () => {
+		// The old quadratic scan takes ~8.8s at this size; the depth-capped scan stays linear.
+		const input = "[".repeat(100_000);
+		const t0 = performance.now();
 		const cleaned = cleanPromptNoise(input);
-		const elapsed = Date.now() - t0;
-		expect(cleaned).toBe("[REPEAT: '[' × 50000]");
-		expect(elapsed).toBeLessThan(500);
+		const elapsed = performance.now() - t0;
+		expect(cleaned).toBe("[REPEAT: '[' × 100000]");
+		expect(elapsed).toBeLessThan(2_000);
 	});
 });
 

@@ -600,6 +600,8 @@ Rounds are stored in a global directory (outside the project tree) so they survi
 
 The `*-full` targets override the default filter so both tagged and untagged tests run.
 
+`npm run test:load` uses one worker so process-lifetime and timing probes do not contend with one another. The remaining load tags are limited to inherently expensive CPU/I/O or wall-clock-sensitive probes.
+
 ### Linting and type checking
 
 ```bash

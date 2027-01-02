@@ -1046,7 +1046,7 @@ describe("digest-all script", () => {
 		expect(fetchImpl).not.toHaveBeenCalled();
 	});
 
-	it("handles embedding API errors gracefully and continues processing", { tags: ["load"] }, async () => {
+	it("handles embedding API errors gracefully and continues processing", async () => {
 		const root = tmpDir();
 		const sessionsDir = path.join(root, "sessions");
 		const s1Dir = path.join(sessionsDir, "--session1");
@@ -2790,6 +2790,8 @@ describe("digest-all empty response recovery", () => {
 	});
 });
 
+// The real CLI signal tests are opt-in: spawning process groups and controlled
+// HTTP servers makes startup, signalling, and cleanup CPU/I/O sensitive.
 describe("interrupted indexing", () => {
 	it("interrupted indexing: fatal round error flushes completed work and preserves the error", async () => {
 		const sessionsDir = tmpDir();
@@ -2974,8 +2976,10 @@ describe("interrupted indexing", () => {
 		if (cli.child.exitCode === null && cli.child.signalCode === null) cli.child.kill(signal);
 	}
 
-	function killIfRunning(cli: ReturnType<typeof startCli> | undefined): void {
+	async function killIfRunning(cli: ReturnType<typeof startCli> | undefined): Promise<void> {
+		if (!cli) return;
 		signalCli(cli, "SIGKILL");
+		await within(cli.closed, 5_000);
 	}
 
 	async function stopServer(controlled: Awaited<ReturnType<typeof startControlledServer>>): Promise<void> {
@@ -3022,8 +3026,8 @@ describe("interrupted indexing", () => {
 			expect(fs.existsSync(path.join(fixture.roundsDir, fixture.roundFiles[2]))).toBe(true);
 		} finally {
 			controlled.release();
-			killIfRunning(firstCli);
-			killIfRunning(secondCli);
+			await killIfRunning(firstCli);
+			await killIfRunning(secondCli);
 			await stopServer(controlled);
 		}
 	});
@@ -3048,7 +3052,7 @@ describe("interrupted indexing", () => {
 			expect(controlled.responseCount()).toBe(0);
 		} finally {
 			controlled.release();
-			killIfRunning(cli);
+			await killIfRunning(cli);
 			await stopServer(controlled);
 		}
 	});

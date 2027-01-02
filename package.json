@@ -14,7 +14,7 @@
     "knip": "knip",
     "test": "vitest run",
     "test-full": "vitest run --tagsFilter=\"* || !*\"",
-    "test:load": "vitest run --tagsFilter=\"load\"",
+    "test:load": "vitest run --tagsFilter=\"load\" --maxWorkers=1",
     "test:coverage": "vitest run --coverage",
     "test:coverage-full": "vitest run --coverage --tagsFilter=\"* || !*\"",
     "check": "npm run typecheck && npm run lint",
