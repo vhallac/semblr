@@ -574,6 +574,20 @@ Rounds are stored in a global directory (outside the project tree) so they survi
 
 ## Developer's Guide
 
+### Testing and verification
+
+`vitest.config.ts` declares the `load` tag for CPU-load and wall-clock-sensitive tests and excludes it by default with `!load`. This default applies to npm test commands, CI, direct Vitest invocations, and Stryker.
+
+| Command | Test scope |
+|---|---|
+| `npm test` / `npm run test:coverage` | Full suite except `load`-tagged tests |
+| `npm run test:load` | Only `load`-tagged tests |
+| `npm run test-full` / `npm run test:coverage-full` | Complete suite, including `load`-tagged tests |
+| `npm run verify` / `just verify` | Typecheck, lint, knip, and filtered coverage |
+| `npm run verify-full` / `just verify-full` | Typecheck, lint, knip, and complete coverage |
+
+The `*-full` targets override the default filter so both tagged and untagged tests run.
+
 ### Linting and type checking
 
 ```bash

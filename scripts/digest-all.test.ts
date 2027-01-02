@@ -1045,7 +1045,7 @@ describe("digest-all script", () => {
 		expect(fetchImpl).not.toHaveBeenCalled();
 	});
 
-	it("handles embedding API errors gracefully and continues processing", async () => {
+	it("handles embedding API errors gracefully and continues processing", { tags: ["load"] }, async () => {
 		const root = tmpDir();
 		const sessionsDir = path.join(root, "sessions");
 		const s1Dir = path.join(sessionsDir, "--session1");
@@ -2958,7 +2958,10 @@ describe("interrupted indexing", () => {
 		await new Promise<void>((resolve) => controlled.server.close(() => resolve()));
 	}
 
-	it("interrupted indexing: one SIGINT through just index flushes settled work and exits 130", async () => {
+	it("interrupted indexing: one SIGINT through just index flushes settled work and exits 130", {
+		tags: ["load"],
+		timeout: 30_000,
+	}, async () => {
 		const fixture = makeCliFixture([
 			{ userPrompt: "first round completes before the interrupt", responseSequence: "first response" },
 			{ userPrompt: "second round is in flight when the interrupt arrives", responseSequence: "second response" },
@@ -2998,9 +3001,9 @@ describe("interrupted indexing", () => {
 			killIfRunning(secondCli);
 			await stopServer(controlled);
 		}
-	}, 30_000);
+	});
 
-	it("interrupted indexing: second SIGINT forces immediate exit", async () => {
+	it("interrupted indexing: second SIGINT forces immediate exit", { tags: ["load"], timeout: 15_000 }, async () => {
 		const fixture = makeCliFixture([
 			{
 				userPrompt: "one round held in flight for the double interrupt",
@@ -3023,5 +3026,5 @@ describe("interrupted indexing", () => {
 			killIfRunning(cli);
 			await stopServer(controlled);
 		}
-	}, 15_000);
+	});
 });

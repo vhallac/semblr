@@ -510,7 +510,7 @@ describe("cleanPromptNoise JSON-scan depth cap (issue #107 r4 F3)", () => {
 		expect(cleaned).toBe(`data: ${dump}`);
 	});
 
-	it("aborts the per-opener scan on unbalanced opener runs (perf smoke, generous bound)", () => {
+	it("aborts the per-opener scan on unbalanced opener runs (perf smoke, generous bound)", { tags: ["load"] }, () => {
 		const input = "[".repeat(50_000); // pre-fix this run cost ~2.2s of quadratic per-opener scans
 		const t0 = Date.now();
 		const cleaned = cleanPromptNoise(input);

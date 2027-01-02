@@ -414,7 +414,7 @@ describe("digest-session script", () => {
 		expect(fs.readFileSync(legacyPath, "utf8")).toBe(legacyContent);
 	});
 
-	it("surfaces embedding setup and API failures", async () => {
+	it("surfaces embedding setup and API failures", { tags: ["load"] }, async () => {
 		await expect(embed("text", { apiKey: "" })).rejects.toThrow("OPENROUTER_API_KEY");
 
 		const fetchImpl = vi.fn(async () => new Response("bad", { status: 500 })) as typeof fetch;

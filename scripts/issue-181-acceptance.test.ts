@@ -11,6 +11,7 @@ import {
 } from "./issue-181-acceptance.ts";
 
 const dirs: string[] = [];
+const loadOptions = { tags: ["load"] };
 
 function tempDir(): string {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "issue-181-acceptance-test-"));
@@ -36,7 +37,7 @@ describe("Issue #181 offline acceptance", () => {
 	//   When verification runs
 	//   Then retention, dimensions, metadata, empty and malformed handling, and retrieval parity are reported
 	//   And any failed check prevents live apply
-	it("runs the named fixture A/B, atomicity, Q4-B, and frozen golden acceptance probes", async () => {
+	it("runs the named fixture A/B, atomicity, Q4-B, and frozen golden acceptance probes", loadOptions, async () => {
 		const report = await runIssue181Acceptance({ workRoot: tempDir() });
 
 		expect(report.fixture).toBe("issue-181-parity-v1");
@@ -128,7 +129,7 @@ describe("Issue #181 offline acceptance", () => {
 	// claim: issue-181-EXT-17/E5b/atomic-report-snapshots
 	// claim text: JSON and Markdown acceptance reports are published with tmp+rename, preserve the prior complete target on a failed write, and replace same-target reports with the latest complete snapshot
 	// scenario: an acceptance report write fails with an existing report, then a later report is written to the same paths
-	it("writes acceptance reports atomically without tearing prior snapshots", async () => {
+	it("writes acceptance reports atomically without tearing prior snapshots", loadOptions, async () => {
 		const report = await runIssue181Acceptance({ workRoot: tempDir() });
 		const outputDir = tempDir();
 		const outFile = path.join(outputDir, "acceptance.json");

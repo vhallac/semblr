@@ -13,9 +13,13 @@
     "lint:fix": "biome check --write",
     "knip": "knip",
     "test": "vitest run",
+    "test-full": "vitest run --tagsFilter=\"* || !*\"",
+    "test:load": "vitest run --tagsFilter=\"load\"",
     "test:coverage": "vitest run --coverage",
+    "test:coverage-full": "vitest run --coverage --tagsFilter=\"* || !*\"",
     "check": "npm run typecheck && npm run lint",
-    "verify": "npm run typecheck && npm run lint && npm run knip && npm run test:coverage"
+    "verify": "npm run typecheck && npm run lint && npm run knip && npm run test:coverage",
+    "verify-full": "npm run typecheck && npm run lint && npm run knip && npm run test:coverage-full"
   },
   "keywords": [],
   "author": "",

@@ -6,9 +6,13 @@
 # or set SEMBLR_ROUNDS_DIR in the environment.
 SEMBLR_ROUNDS_DIR := env_var_or_default("SEMBLR_ROUNDS_DIR", "")
 
-# Run the local verification suite
+# Run the local verification suite (excluding load-sensitive tests)
 verify:
     npm run verify
+
+# Run the complete verification suite, including load-sensitive tests
+verify-full:
+    npm run verify-full
 
 # Run mutation testing against src/core/
 # Slow — runs ~8 minutes, tests thousands of mutants
